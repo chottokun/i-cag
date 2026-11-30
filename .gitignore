@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Virtual env (uv)
+.venv/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Runtime data / models / KV snapshots
+data/
+models/
+snapshots/
+*.gguf
+*.bin
+*.db
+*.db-wal
+*.db-shm
+
+# Local config & secrets (use config.example.yaml as template)
+config.yaml
+.env
+.env.*
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
