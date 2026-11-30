@@ -35,14 +35,17 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 
 ## ローカル実行・テスト（uv）
 
-[uv](https://docs.astral.sh/uv/) で依存関係と仮想環境を管理しています（`uv.lock` をコミット済み）。
+Python 3.12 以上が必要です（標準ターゲットおよびコンテナ環境は Python 3.14）。[uv](https://docs.astral.sh/uv/) で依存関係と仮想環境を管理しています（`uv.lock` をコミット済み）。
 
 ```bash
 uv sync                      # .venv を作成し、依存と開発用ツールをインストール
 uv run pytest -v --cov       # テストとカバレッジ
 uv run ruff check .          # Lint
 uv run ruff format .         # フォーマット
+uv run mypy src              # 型チェック
 CAG_LLAMA_URL=http://127.0.0.1:8086 uv run cag-gateway
+# uvicorn を直接起動する場合（factory モード）:
+# CAG_LLAMA_URL=http://127.0.0.1:8086 uv run uvicorn cag_gateway.main:create_app --factory --host 0.0.0.0 --port 8090
 ```
 
 依存の追加・更新は `uv add <pkg>` / `uv add --dev <pkg>` / `uv lock --upgrade` で行います。
