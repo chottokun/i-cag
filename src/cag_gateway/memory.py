@@ -305,9 +305,12 @@ class MemoryEngine:
             return res
 
     async def _finalize_stream_turn(self, uid: str, last_u: str) -> None:
-        async with self.slot_lock:
-            await self.llama.chat_slot_action("save", {"filename": self.store.snapshot_name(uid)})
-            await self._post_turn_memory_update_unlocked(uid, last_u)
+        try:
+            async with self.slot_lock:
+                await self.llama.chat_slot_action("save", {"filename": self.store.snapshot_name(uid)})
+                await self._post_turn_memory_update_unlocked(uid, last_u)
+        except Exception:
+            logger.exception("Background stream finalization failed for user=%s", uid)
 
     async def wait_background_tasks(self) -> None:
         if self._bg_tasks:
@@ -324,6 +327,7 @@ class MemoryEngine:
     ) -> AsyncIterator[bytes]:
         uid = sanitize_user_id(user_id)
         last_u = ""
+        stream_failed = False
         try:
             async with self.slot_lock:
                 if self._on_cancel_idle:
@@ -339,10 +343,14 @@ class MemoryEngine:
                     extra_params=extra_params,
                 ):
                     yield chunk
+        except Exception:
+            stream_failed = True
+            raise
         finally:
-            # OpenAI SDK closes the stream immediately on [DONE], triggering GeneratorExit.
-            # Schedule snapshot save + user-only extraction in a detached task so it always runs.
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(self._finalize_stream_turn(uid, last_u), name=f"finalize-stream-{uid}")
-            self._bg_tasks.add(task)
-            task.add_done_callback(self._bg_tasks.discard)
+            if not stream_failed:
+                # OpenAI SDK closes the stream immediately on [DONE], triggering GeneratorExit.
+                # Schedule snapshot save + user-only extraction in a detached task so it always runs.
+                loop = asyncio.get_running_loop()
+                task = loop.create_task(self._finalize_stream_turn(uid, last_u), name=f"finalize-stream-{uid}")
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
