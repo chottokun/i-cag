@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -13,7 +13,7 @@ OverflowPolicy = Literal["defer_to_idle_or_batch", "dream_now"]
 class GatewayConfig(BaseModel):
     llama_url: str = Field(default="http://127.0.0.1:8086")
     model_id: str = Field(default="gemma-4-e4b-cag-bot")
-    api_key: Optional[str] = Field(default=None)
+    api_key: str | None = Field(default=None)
 
     data_dir: Path = Field(default=Path("./data"))
     snapshot_dir: Path = Field(default=Path("./data/snapshots"))
@@ -30,13 +30,13 @@ class GatewayConfig(BaseModel):
     request_timeout_sec: float = Field(default=120.0, gt=0.0)
 
     @model_validator(mode="after")
-    def _validate_distinct_slots(self) -> "GatewayConfig":
+    def _validate_distinct_slots(self) -> GatewayConfig:
         if self.chat_slot == self.extract_slot:
             raise ValueError("chat_slot and extract_slot must be distinct to prevent KV cache pollution.")
         return self
 
     @classmethod
-    def load(cls, config_path: Optional[str | Path] = None) -> "GatewayConfig":
+    def load(cls, config_path: str | Path | None = None) -> GatewayConfig:
         data: dict = {}
         cfg_file = config_path or os.environ.get("CAG_CONFIG_PATH")
         if cfg_file:

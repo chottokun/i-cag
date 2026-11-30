@@ -34,9 +34,7 @@ class LlamaSlotClient:
 
     def _validate_slot(self, slot: int) -> None:
         if slot not in (self.config.chat_slot, self.config.extract_slot):
-            raise ValueError(
-                f"Invalid slot={slot}. Allowed: chat_slot={self.config.chat_slot}, extract_slot={self.config.extract_slot}"
-            )
+            raise ValueError(f"Invalid slot={slot}. Allowed: chat_slot={self.config.chat_slot}, extract_slot={self.config.extract_slot}")
 
     async def complete(
         self,
