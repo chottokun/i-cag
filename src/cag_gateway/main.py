@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+from typing import Any
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -23,21 +23,21 @@ class ChatMessage(BaseModel):
 
 
 class ChatCompletionRequest(BaseModel):
-    model: Optional[str] = None
+    model: str | None = None
     messages: list[ChatMessage]
-    user: Optional[str] = None
+    user: str | None = None
     temperature: float = 0.2
     max_tokens: int = 512
     stream: bool = False
-    top_p: Optional[float] = None
-    stop: Optional[Any] = None
+    top_p: float | None = None
+    stop: Any | None = None
 
 
 class ConfigUpdateRequest(BaseModel):
-    overflow_policy: Optional[OverflowPolicy] = None
-    idle_dream_sec: Optional[float] = Field(default=None, ge=0.0)
-    max_hot_keys: Optional[int] = Field(default=None, ge=1)
-    max_buffer_items: Optional[int] = Field(default=None, ge=1)
+    overflow_policy: OverflowPolicy | None = None
+    idle_dream_sec: float | None = Field(default=None, ge=0.0)
+    max_hot_keys: int | None = Field(default=None, ge=1)
+    max_buffer_items: int | None = Field(default=None, ge=1)
 
 
 class BatchDreamRequest(BaseModel):
@@ -69,7 +69,7 @@ def create_app(
     app.state.engine = engine
     app.state.scheduler = scheduler
 
-    def verify_api_key(authorization: Optional[str] = Header(default=None)) -> None:
+    def verify_api_key(authorization: str | None = Header(default=None)) -> None:
         if not cfg.api_key:
             return
         if not authorization or not authorization.startswith("Bearer "):
@@ -107,7 +107,7 @@ def create_app(
     async def chat_completions(
         req: ChatCompletionRequest,
         request: Request,
-        x_user_id: Optional[str] = Header(default=None),
+        x_user_id: str | None = Header(default=None),
     ) -> Any:
         uid = x_user_id or req.user or "default_user"
         msgs = [{"role": m.role, "content": m.content} for m in req.messages]

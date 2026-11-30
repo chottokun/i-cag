@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -9,6 +10,8 @@ from typing import Any
 from .config import GatewayConfig
 from .llama_client import LlamaSlotClient
 from .store import SQLiteMemoryStore, sanitize_user_id
+
+logger = logging.getLogger(__name__)
 
 BOT_SYSTEM_PROMPT = (
     "あなたは親しみやすく頼りになる日本語の個人向け会話アシスタントです。"
@@ -34,7 +37,6 @@ DREAM_CONSOLIDATOR_PROMPT = (
     "出力フォーマット（JSONオブジェクトのみ、余計な解説禁止）:\n"
     '{{"hot_base": {{"キー": "値"}}, "demote_to_rag": [{{"key": "キー", "value": "値"}}]}}'
 )
-
 
 
 def extract_text_content(content: Any) -> str:
@@ -182,7 +184,7 @@ class MemoryEngine:
                         clean_demote.append({"key": old_k, "value": clean_base.pop(old_k)})
                     return clean_base, clean_demote, "llm_consolidate"
         except Exception:
-            pass
+            logger.warning("LLM consolidation failed; using deterministic fallback", exc_info=True)
 
         # Deterministic fallback when LLM output is malformed or unavailable
         merged = dict(base)

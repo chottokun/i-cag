@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-import pytest
 from fastapi.testclient import TestClient
 
 from cag_gateway.config import GatewayConfig
@@ -227,7 +225,13 @@ def test_deterministic_fallback_and_nightly_batch_and_user_isolation(tmp_path: P
     app = create_app(config=cfg, llama_client=fake)
 
     with TestClient(app) as client:
-        client.post("/v1/chat/completions", json={"user": "alice", "messages": [{"role": "user", "content": "東京に住んでいます。趣味はコーヒーです。好きな食べ物はサーモンのお寿司です。"}]})
+        client.post(
+            "/v1/chat/completions",
+            json={
+                "user": "alice",
+                "messages": [{"role": "user", "content": "東京に住んでいます。趣味はコーヒーです。好きな食べ物はサーモンのお寿司です。"}],
+            },
+        )
         client.post("/v1/chat/completions", json={"user": "bob", "messages": [{"role": "user", "content": "福岡に住んでいます。"}]})
 
         batch = client.post("/admin/dream_all", json={"force": False}).json()["batch_results"]
