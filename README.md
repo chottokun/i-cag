@@ -179,6 +179,17 @@ CAG_LLAMA_URL=http://127.0.0.1:8086 uv run cag-gateway
 └── tests/                     # 単体・結合テスト群
 ```
 
+## 参考・謝辞（References / Acknowledgements）
+
+- [llama.cpp](https://github.com/ggml-org/llama.cpp)（MIT License）— `--swa-full`、KV キャッシュ量子化、`/slots/{id}?action=save|restore` による状態永続化バックエンド
+- [unsloth/gemma-4-E4B-it-qat-GGUF](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF)（Apache 2.0 License）— 既定の動作確認モデル
+- [Brian J. Chan et al. (2024) Don't Do RAG: When Cache-Augmented Generation is All You Need for Knowledge Tasks](https://arxiv.org/abs/2412.15605) — CAG（Cache-Augmented Generation）の着想元
+- [Zhiyu Li et al. (2026) MemT-1.0: Towards Memory-Native Evolution](https://arxiv.org/abs/2610.26825) — 重みの外側に記憶状態を持つ設計の着想元
+- 検証記事・再現用ノートブック: [Incremental CAG と Dreaming の実証ブログ](https://bwgift.hatenadiary.jp/entry/2026/11/30/224849) / [Colab 再現ノート（Gist）](https://gist.github.com/chottokun/a768d1374f8c20564fa24e60373d187e)
+
 ## ライセンス
 
 [MIT License](LICENSE)
+
+> [!NOTE]
+> MIT License は本リポジトリに含まれるソースコードおよび設定ファイルにのみ適用されます。実行時に別途取得するモデル（例: [Gemma 4](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF) は Apache 2.0 License）や推論バックエンド（[llama.cpp](https://github.com/ggml-org/llama.cpp) は MIT License）には、それぞれのライセンスが適用されます。本リポジトリにはモデルの重みファイルや推論バイナリは同梱していません。
