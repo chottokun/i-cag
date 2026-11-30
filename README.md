@@ -1,48 +1,146 @@
-# cag-memory-gateway
+# cag-memory-gateway (`i-cag`)
 
-OpenAI API 互換（`/v1/chat/completions`, `/v1/models`, `stream: true` 対応）の個人向け会話ボットゲートウェイです。`llama-server`（`-np 2 --swa-full`）の前段に配置し、ユーザーごとの記憶管理（Incremental CAG + ハイブリッド Dreaming + Cold RAG 蓄積）を提供します。
+[![CI](https://github.com/chottokun/i-cag/actions/workflows/ci.yml/badge.svg)](https://github.com/chottokun/i-cag/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.12%2B-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
+
+OpenAI API 互換（`/v1/chat/completions`, `/v1/models`, `stream: true` 対応）の個人向け会話ボットゲートウェイです。  
+`llama-server`（`-np 2 --swa-full`）の前段に配置し、ユーザーごとの長期記憶管理（**Incremental CAG + ハイブリッド Dreaming + Cold RAG 蓄積**）を提供します。
+
+---
+
+## アーキテクチャ概要
+
+```mermaid
+flowchart LR
+    Client["OpenAI互換クライアント<br/>(Open WebUI / SDK / curl)"]
+    GW["cag-memory-gateway<br/>(FastAPI / MemoryEngine)"]
+    DB[("SQLite (WAL)<br/>hot_memory / append_buffer<br/>cold_rag_archive / dream_logs")]
+    Snap[("KV Snapshots<br/>user_&lt;id&gt;_current.bin")]
+    Slot0["llama-server Slot 0<br/>(CHAT_SLOT: 会話・KV復元/保存)"]
+    Slot1["llama-server Slot 1<br/>(EXTRACT_SLOT: 事実抽出・Dreaming整理)"]
+
+    Client -->|"POST /v1/chat/completions"| GW
+    GW <-->|"会話・KVキャッシュ"| Slot0
+    GW -->|"ユーザー発言のみ送信"| Slot1
+    GW <-->|"記憶の読み書き・退避"| DB
+    GW <-->|"save / restore"| Snap
+    Slot0 <-->|"KVダンプ"| Snap
+```
 
 ## 主な特徴
 
-- **「参考にする」個人ボット設計**: 記憶を自然に踏まえつつ、一般的な質問や雑談にもそのまま回答します。
-- **自己汚染の遮断**: 事実抽出にはユーザー自身の発言のみを渡し、アシスタント応答（幻覚や復唱）の取り込みを構造的に防ぎます。
-- **`-np 2` スロット役割分離**: `CHAT_SLOT=0`（会話・KV スナップショット・Dreaming pre-warm）と `EXTRACT_SLOT=1`（事実抽出・Dreaming LLM 整理）をラッパーで強制分離します。
+- **「参考にする」個人ボット設計**: 記憶を自然に踏まえつつ、記憶にない一般的な質問や雑談にもそのまま回答します。
+- **自己汚染の構造的遮断**: 事実抽出には**ユーザー自身の発言のみ**を渡し、アシスタント応答（幻覚や復唱）の取り込みを防ぎます（Open WebUI のタイトル生成などのメタタスクも自動スキップ）。
+- **`-np 2` スロット役割分離**: `chat_slot=0`（会話・KV スナップショット・Dreaming 後の pre-warm）と `extract_slot=1`（事実抽出・Dreaming LLM 整理）をクライアント層で強制分離します。
 - **ハイブリッド Dreaming + Cold RAG 蓄積**:
-  - 会話中は `append_buffer` への純粋追記のみ（待ち時間ゼロ）。
-  - アイドル検知（デフォルト 15 分）または夜間バッチ（`POST /admin/dream_all`）、あるいは `overflow_policy: "dream_now"` 時に LLM で表記揺れ統合・矛盾削除・重要度剪定を実行し、溢れた低優先度記憶を SQLite の `cold_rag_archive` へ退避蓄積します。
-- **SQLite (WAL モード) 永続化**: 異常終了に強く、将来的な RAG 検索（FTS5 / ベクトル列）への拡張が容易です。
+  - 会話中は `append_buffer` への追記のみで待ち時間を発生させません（`overflow_policy: "defer_to_idle_or_batch"` 時）。
+  - アイドル検知（デフォルト 15 分）、夜間バッチ（`POST /admin/dream_all`）、または上限超過時の即時整理（`overflow_policy: "dream_now"`）で LLM による表記揺れ統合・矛盾削除・優先度剪定を実行します。
+  - LLM 出力が不正な場合でも決定論的フォールバックが動作し、`max_hot_keys` を超えた記憶は SQLite の `cold_rag_archive` へ退避蓄積されます。
+- **SQLite (WAL モード) 永続化**: 異常終了に強く、将来の RAG 検索（FTS5 / ベクトル検索等）へ拡張しやすい構成です。
+
+---
 
 ## クイックスタート（Docker Compose）
 
-1. `./models/` ディレクトリに GGUF モデル（例: `gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf`）を配置します。
-2. 起動します:
+### 1. モデルの配置
+
+`./models/` ディレクトリに GGUF モデル（[docker-compose.yml](docker-compose.yml) の既定値では `gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf`）を配置します。
+
+> [!NOTE]
+> GPU を使わない CPU 環境の場合は、[docker-compose.yml](docker-compose.yml) の `llama-server` イメージを `ghcr.io/ggml-org/llama.cpp:server` に変更し、`deploy` セクションを外してください。
+
+### 2. コンテナの起動
 
 ```bash
 docker compose up -d --build
 ```
 
-3. OpenAI 互換 API として呼び出します（Open WebUI 等からは Base URL に `http://<host>:8090/v1` を指定）:
+ヘルスチェック:
+
+```bash
+curl http://127.0.0.1:8090/health
+```
+
+### 3. OpenAI 互換 API として呼び出す
+
+Open WebUI 等から接続する場合は、Base URL に `http://<host>:8090/v1` を指定します。  
+ユーザー識別には `X-User-Id` ヘッダー（優先）またはリクエストボディの `user` フィールドを使用します（未指定時は `default_user`）。
 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "X-User-Id: alice" \
   -d '{
     "model": "gemma-4-e4b-cag-bot",
-    "user": "alice",
     "messages": [{"role": "user", "content": "松江市に住んでいます。"}]
   }'
 ```
 
-## ローカル実行・テスト（uv）
+---
 
-Python 3.12 以上が必要です（標準ターゲットおよびコンテナ環境は Python 3.14）。[uv](https://docs.astral.sh/uv/) で依存関係と仮想環境を管理しています（`uv.lock` をコミット済み）。
+## 設定リファレンス
+
+設定は YAML ファイル（`CAG_CONFIG_PATH` でパス指定）および環境変数（`CAG_*`）で指定できます。環境変数が YAML より優先されます。サンプルは [config.example.yaml](config.example.yaml) を参照してください。
+
+| 環境変数 | YAML キー | デフォルト値 | 説明 |
+|---|---|---|---|
+| `CAG_LLAMA_URL` | `llama_url` | `http://127.0.0.1:8086` | `llama-server` の URL |
+| `CAG_MODEL_ID` | `model_id` | `gemma-4-e4b-cag-bot` | `/v1/models` 等で返すモデル ID |
+| `CAG_API_KEY` | `api_key` | `null` | 設定時は `Authorization: Bearer <key>` を必須化 |
+| `CAG_DATA_DIR` | `data_dir` | `./data` | SQLite DB (`cag_memory.db`) の格納先 |
+| `CAG_SNAPSHOT_DIR` | `snapshot_dir` | `./data/snapshots` | KV スナップショットの格納先（`llama-server` と共有） |
+| `CAG_CHAT_SLOT` | `chat_slot` | `0` | 会話用スロット番号（`extract_slot` と重複不可） |
+| `CAG_EXTRACT_SLOT` | `extract_slot` | `1` | 抽出・整理用スロット番号 |
+| `CAG_MAX_HOT_KEYS` | `max_hot_keys` | `30` | ホット記憶（`hot_base`）の最大キー数 |
+| `CAG_MAX_BUFFER_ITEMS` | `max_buffer_items` | `10` | 追記バッファ（`append_buffer`）の上限件数 |
+| `CAG_IDLE_DREAM_SEC` | `idle_dream_sec` | `900.0` | 会話停止後に自動 Dreaming する秒数（`0` で無効） |
+| `CAG_OVERFLOW_POLICY` | `overflow_policy` | `defer_to_idle_or_batch` | `defer_to_idle_or_batch` または `dream_now` |
+| `CAG_HISTORY_CHECKPOINT_TURNS` | `history_checkpoint_turns` | `0` | `0` は履歴そのまま、`N > 0` は N ターン単位で窓切り |
+| `CAG_REQUEST_TIMEOUT_SEC` | `request_timeout_sec` | `120.0` | `llama-server` へのリクエストタイムアウト秒数 |
+
+サーバー待受設定（CLI 起動時）: `CAG_HOST`（既定 `0.0.0.0`）、`CAG_PORT`（既定 `8090`）
+
+---
+
+## エンドポイント一覧
+
+`CAG_API_KEY` が設定されている場合、`/health` 以外のすべてのエンドポイントに `Authorization: Bearer <api_key>` が必要です。
+
+### OpenAI 互換 API
+
+- `GET /v1/models` — 利用可能モデル一覧の取得
+- `POST /v1/chat/completions` — 会話生成（`stream: true` による SSE ストリーミング対応）
+
+### 管理・運用 API
+
+- `GET /health` — ゲートウェイおよび `llama-server` の稼働状態確認（認証不要）
+- `GET /admin/memory/{user_id}` — `hot_base` / `buffer` / `cold_rag` の参照
+- `GET /admin/memory/{user_id}/cold_rag.jsonl` — Cold RAG 蓄積データの JSONL エクスポート
+- `POST /admin/dream/{user_id}` — 指定ユーザーの即時 Dreaming 実行
+- `POST /admin/dream_all` — 未整理ユーザーの一括 Dreaming 実行（`{"force": true}` で全ユーザー対象）
+- `GET /admin/dream_log?limit=50` — Dreaming 実行履歴ログの取得（`limit` は `1`〜`500`）
+- `POST /admin/config` — `overflow_policy` / `idle_dream_sec` / `max_hot_keys` / `max_buffer_items` の動的変更
+
+---
+
+## ローカル開発・テスト（uv）
+
+Python 3.12 以上が必要です（標準ターゲットおよびコンテナ環境は Python 3.14）。パッケージ・仮想環境管理には [uv](https://docs.astral.sh/uv/) を使用しています（`uv.lock` をコミット済み）。
 
 ```bash
-uv sync                      # .venv を作成し、依存と開発用ツールをインストール
-uv run pytest -v --cov       # テストとカバレッジ
-uv run ruff check .          # Lint
-uv run ruff format .         # フォーマット
-uv run mypy src              # 型チェック
+# 1. 仮想環境の構築と開発用依存のインストール
+uv sync
+
+# 2. テスト・カバレッジ（警告はエラー扱い、カバレッジ85%未満で失敗）
+uv run pytest -v --cov
+
+# 3. Lint・フォーマット・型チェック
+uv run ruff check .
+uv run ruff format .
+uv run mypy src
+
+# 4. ローカル起動（別途 llama-server が起動している状態で）
 CAG_LLAMA_URL=http://127.0.0.1:8086 uv run cag-gateway
 # uvicorn を直接起動する場合（factory モード）:
 # CAG_LLAMA_URL=http://127.0.0.1:8086 uv run uvicorn cag_gateway.main:create_app --factory --host 0.0.0.0 --port 8090
@@ -50,15 +148,26 @@ CAG_LLAMA_URL=http://127.0.0.1:8086 uv run cag-gateway
 
 依存の追加・更新は `uv add <pkg>` / `uv add --dev <pkg>` / `uv lock --upgrade` で行います。
 
-## 管理エンドポイント
+---
 
-- `GET /health` — ゲートウェイおよび `llama-server` の稼働状態確認
-- `GET /admin/memory/{user_id}` — `hot_base` / `buffer` / `cold_rag` の参照
-- `GET /admin/memory/{user_id}/cold_rag.jsonl` — Cold RAG 蓄積データの JSONL エクスポート
-- `POST /admin/dream/{user_id}` — 指定ユーザーの即時 Dreaming 実行
-- `POST /admin/dream_all` — 未整理ユーザーの一括 Dreaming 実行（Cron 夜間バッチ向け）
-- `GET /admin/dream_log` — Dreaming 実行履歴ログ
-- `POST /admin/config` — `overflow_policy` / `idle_dream_sec` / `max_hot_keys` の動的変更
+## プロジェクト構成
+
+```text
+.
+├── .github/workflows/ci.yml   # CI (Python 3.12-3.14 ruff/mypy/pytest + Docker build)
+├── Dockerfile                 # python:3.14-slim + uv ベースのコンテナ定義
+├── docker-compose.yml         # llama-server + cag-gateway 構成
+├── config.example.yaml        # 設定ファイルサンプル
+├── pyproject.toml             # プロジェクト・ruff・mypy・pytest 設定
+├── src/cag_gateway/
+│   ├── config.py              # 設定ロード・バリデーション
+│   ├── llama_client.py        # スロット分離強制 HTTP クライアント
+│   ├── main.py                # FastAPI アプリファクトリ・エンドポイント
+│   ├── memory.py              # 事実抽出・Dreaming 整理・会話制御エンジン
+│   ├── scheduler.py           # アイドルタイマー・夜間バッチスケジューラ
+│   └── store.py               # SQLite (WAL) 永続化ストア
+└── tests/                     # 単体・結合テスト群
+```
 
 ## ライセンス
 
