@@ -14,24 +14,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
         with:
           enable-cache: true
+      - name: Check lockfile
+        run: uv lock --check
       - name: Install dependencies
         run: uv sync --locked --python ${{ matrix.python-version }}
       - name: Lint
         run: |
           uv run ruff check .
           uv run ruff format --check .
+      - name: Type check
+        run: uv run mypy src
       - name: Test
         run: uv run pytest -v --cov --cov-report=term-missing --cov-fail-under=85
 
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build image
         run: docker build -t cag-memory-gateway:ci .
+      - name: Smoke test image
+        run: docker run --rm cag-memory-gateway:ci python -c "from cag_gateway.main import create_app; print('ok')"
