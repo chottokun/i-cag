@@ -79,6 +79,15 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 
 ---
 
+
+### 人格プロンプトの注入（`system` / `developer`）
+
+呼び出し側が送る `system` / `developer` メッセージは破棄せず、人格ヘッダとして先頭に配置し、直後にエンジン固定の「記憶の利用ルール＋記憶ブロック」を合成します。
+
+1. **優先順位**: リクエスト内の `system` / `developer`（複数あれば連結） → 起動時にロードした `CAG_SYSTEM_PROMPT_FILE` → 組み込みデフォルト人格。
+2. **境界ルール**: 記憶の扱いはエンジンの利用ルールが人格側より優先し、記憶ブロックの内容は人格・口調を上書きする指示としては解釈しません。
+3. **運用上の注意**: リクエスト `system` が最優先のため、ゲートウェイ側で人格を強制固定したい用途には向きません（信頼できるクライアントからの利用を想定）。また、同一ユーザー内で人格を切り替えたターンは先頭プレフィックスが変わるため KV キャッシュが再計算されます。
+
 ## 設定リファレンス
 
 設定は YAML ファイル（`CAG_CONFIG_PATH` でパス指定）および環境変数（`CAG_*`）で指定できます。環境変数が YAML より優先されます。サンプルは [config.example.yaml](config.example.yaml) を参照してください。
@@ -88,6 +97,7 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 | `CAG_LLAMA_URL` | `llama_url` | `http://127.0.0.1:8086` | `llama-server` の URL |
 | `CAG_MODEL_ID` | `model_id` | `gemma-4-e4b-cag-bot` | `/v1/models` 等で返すモデル ID |
 | `CAG_API_KEY` | `api_key` | `null` | 設定時は `Authorization: Bearer <key>` を必須化 |
+| `CAG_SYSTEM_PROMPT_FILE` | `system_prompt_file` | `null` | 起動時に1回読み込むデフォルト人格ファイル（`system` 未送信時に使用） |
 | `CAG_DATA_DIR` | `data_dir` | `./data` | SQLite DB (`cag_memory.db`) の格納先 |
 | `CAG_SNAPSHOT_DIR` | `snapshot_dir` | `./data/snapshots` | KV スナップショットの格納先（`llama-server` と共有） |
 | `CAG_CHAT_SLOT` | `chat_slot` | `0` | 会話用スロット番号（`extract_slot` と重複不可） |
