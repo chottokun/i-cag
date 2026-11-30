@@ -6,12 +6,11 @@ from typing import Any
 from cag_gateway.memory import MemoryEngine, extract_text_content, is_client_meta_task
 from cag_gateway.scheduler import DreamScheduler
 from cag_gateway.store import SQLiteMemoryStore
-
-from test_gateway import FakeLlamaSlotClient, _make_config
+from tests.fakes import FakeLlamaSlotClient, make_config
 
 
 def _engine(tmp_path, fake_cls=FakeLlamaSlotClient, **cfg_over: Any) -> tuple[MemoryEngine, Any]:
-    cfg = _make_config(tmp_path, **cfg_over)
+    cfg = make_config(tmp_path, **cfg_over)
     store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
     fake = fake_cls(cfg.snapshot_dir)
     return MemoryEngine(cfg, store, fake), fake
