@@ -111,7 +111,14 @@ class MemoryEngine:
         base = self.store.get_hot_base(user_id)
         buf = self.store.get_buffer(user_id)
         base_txt = "\n".join(f"- {k}: {v}" for k, v in base.items()) if base else "（まだ記録はありません）"
-        parts = [header, "", MEMORY_CONTRACT_PROMPT, "", "### ユーザーに関する参考記憶（すべてユーザー本人の事実。あなたの属性ではない）", base_txt]
+        parts = [
+            header,
+            "",
+            MEMORY_CONTRACT_PROMPT,
+            "",
+            "### ユーザーに関する参考記憶（すべてユーザー本人の事実。あなたの属性ではない）",
+            base_txt,
+        ]
         if buf:
             parts.append("")
             parts.append("### 最新の追記（すべてユーザー本人の事実。下にあるほど最新）")
