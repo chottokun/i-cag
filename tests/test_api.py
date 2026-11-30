@@ -80,3 +80,49 @@ def test_dream_log_limit_bounds(tmp_path) -> None:
 
 def test_main_module_has_no_import_time_app() -> None:
     assert not hasattr(main_mod, "app")
+
+
+def test_dream_all_accepts_empty_body_and_max_completion_tokens(tmp_path) -> None:
+    app, _ = _app(tmp_path)
+    fake = app.state.llama
+    with TestClient(app) as c:
+        r = c.post(
+            "/v1/chat/completions",
+            json={
+                "user": "alice",
+                "max_completion_tokens": 77,
+                "presence_penalty": 0.1,  # unknown extra field should be ignored
+                "messages": [{"role": "user", "content": "東京に住んでいます"}],
+            },
+        )
+        assert r.status_code == 200
+        # Empty body POST /admin/dream_all (common for cron jobs)
+        b = c.post("/admin/dream_all")
+        assert b.status_code == 200
+        assert len(b.json()["batch_results"]) == 1
+    assert fake.closed is True
+
+
+def test_upstream_errors_return_openai_json(tmp_path) -> None:
+    import httpx
+
+    class FailingLlama(FakeLlamaSlotClient):
+        def __init__(self, snapshot_dir, exc: Exception) -> None:
+            super().__init__(snapshot_dir)
+            self._exc = exc
+
+        async def complete(self, messages, **kw):  # type: ignore[override]
+            raise self._exc
+
+    cfg = make_config(tmp_path, idle_dream_sec=0.0)
+    app_timeout = create_app(config=cfg, llama_client=FailingLlama(cfg.snapshot_dir, httpx.ReadTimeout("slow")))
+    with TestClient(app_timeout) as c:
+        r = c.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 504
+        assert r.json()["error"]["type"] == "upstream_timeout"
+
+    app_err = create_app(config=cfg, llama_client=FailingLlama(cfg.snapshot_dir, httpx.ConnectError("down")))
+    with TestClient(app_err) as c:
+        r = c.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 502
+        assert r.json()["error"]["type"] == "upstream_error"

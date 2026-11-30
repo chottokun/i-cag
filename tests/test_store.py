@@ -82,3 +82,15 @@ def test_user_isolation(store: SQLiteMemoryStore) -> None:
     store.append_facts("alice", [{"key": "k", "value": "secret"}])
     assert store.get_buffer("bob") == []
     assert store.get_hot_base("bob") == {}
+
+
+def test_sanitize_user_id_truncates_long_ids() -> None:
+    from cag_gateway.store import MAX_USER_ID_LEN
+
+    long_a = "u" * 120 + "_a"
+    long_b = "u" * 120 + "_b"
+    sa = sanitize_user_id(long_a)
+    sb = sanitize_user_id(long_b)
+    assert len(sa) <= MAX_USER_ID_LEN
+    assert len(sb) <= MAX_USER_ID_LEN
+    assert sa != sb

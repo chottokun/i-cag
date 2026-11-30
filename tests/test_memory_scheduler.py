@@ -123,3 +123,20 @@ async def test_scheduler_force_batch_includes_all_users(tmp_path) -> None:
     assert await sched.dream_all_pending(force=False) == []
     res = await sched.dream_all_pending(force=True)
     assert [r["user_id"] for r in res] == ["carol"]
+
+
+async def test_stream_error_skips_snapshot_and_extraction(tmp_path) -> None:
+    import pytest
+
+    class BrokenStreamLlama(FakeLlamaSlotClient):
+        async def stream_chat(self, messages, **kw):  # type: ignore[override]
+            raise RuntimeError("upstream reset")
+            yield b""  # pragma: no cover
+
+    eng, fake = _engine(tmp_path, fake_cls=BrokenStreamLlama, idle_dream_sec=0.0)
+    with pytest.raises(RuntimeError, match="upstream reset"):
+        async for _ in eng.chat_stream("alice", [{"role": "user", "content": "東京に住んでいます"}]):
+            pass
+    await eng.wait_background_tasks()
+    assert eng.store.get_buffer("alice") == []
+    assert not any(a == "save" for a, _ in fake.slot_actions)
