@@ -33,13 +33,19 @@ curl http://127.0.0.1:8090/v1/chat/completions \
   }'
 ```
 
-## ローカル実行・テスト
+## ローカル実行・テスト（uv）
+
+[uv](https://docs.astral.sh/uv/) で依存関係と仮想環境を管理しています（`uv.lock` をコミット済み）。
 
 ```bash
-pip install -e ".[dev]"
-pytest -v
-CAG_LLAMA_URL=http://127.0.0.1:8086 cag-gateway
+uv sync                      # .venv を作成し、依存と開発用ツールをインストール
+uv run pytest -v --cov       # テストとカバレッジ
+uv run ruff check .          # Lint
+uv run ruff format .         # フォーマット
+CAG_LLAMA_URL=http://127.0.0.1:8086 uv run cag-gateway
 ```
+
+依存の追加・更新は `uv add <pkg>` / `uv add --dev <pkg>` / `uv lock --upgrade` で行います。
 
 ## 管理エンドポイント
 
@@ -50,3 +56,7 @@ CAG_LLAMA_URL=http://127.0.0.1:8086 cag-gateway
 - `POST /admin/dream_all` — 未整理ユーザーの一括 Dreaming 実行（Cron 夜間バッチ向け）
 - `GET /admin/dream_log` — Dreaming 実行履歴ログ
 - `POST /admin/config` — `overflow_policy` / `idle_dream_sec` / `max_hot_keys` の動的変更
+
+## ライセンス
+
+[MIT License](LICENSE)
