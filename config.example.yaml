@@ -1,0 +1,26 @@
+# cag-memory-gateway 設定サンプル
+# 環境変数 (CAG_*) で上書き可能 (例: CAG_LLAMA_URL, CAG_OVERFLOW_POLICY)
+
+llama_url: "http://127.0.0.1:8086"
+model_id: "gemma-4-e4b-cag-bot"
+# 設定した場合のみ Authorization: Bearer <api_key> を必須化
+api_key: null
+
+data_dir: "./data"
+snapshot_dir: "./data/snapshots"
+
+# llama-server の -np 2 スロット役割分離 (変更非推奨)
+chat_slot: 0
+extract_slot: 1
+
+# 記憶予算と Dreaming トリガー設定
+max_hot_keys: 30
+max_buffer_items: 10
+# 会話停止後に裏で Dreaming を発火させる待機秒数 (900秒 = 15分 / 0以下で無効)
+idle_dream_sec: 900.0
+# "defer_to_idle_or_batch" (会話中の待ち時間ゼロ) または "dream_now" (上限超過で即時整理)
+overflow_policy: "defer_to_idle_or_batch"
+
+# 0 = クライアント送信履歴をそのまま使用 / N > 0 = N ターン単位のチェックポイントで窓切り
+history_checkpoint_turns: 0
+request_timeout_sec: 120.0

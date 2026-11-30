@@ -1,0 +1,73 @@
+services:
+  llama-server:
+    # GPU 環境: ghcr.io/ggml-org/llama.cpp:server-cuda
+    # CPU 環境: ghcr.io/ggml-org/llama.cpp:server に変更し deploy セクションを外してください
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    container_name: cag-llama-server
+    restart: unless-stopped
+    volumes:
+      - ./models:/models:ro
+      - cag_snapshots:/snapshots
+    command:
+      - "-m"
+      - "/models/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"
+      - "-ngl"
+      - "99"
+      - "-c"
+      - "8192"
+      - "-np"
+      - "2"
+      - "-fa"
+      - "on"
+      - "-ctk"
+      - "q8_0"
+      - "-ctv"
+      - "q8_0"
+      - "--swa-full"
+      - "--cache-prompt"
+      - "--slot-prompt-similarity"
+      - "0.10"
+      - "--slot-save-path"
+      - "/snapshots"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8086"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  cag-gateway:
+    build: .
+    container_name: cag-memory-gateway
+    restart: unless-stopped
+    depends_on:
+      - llama-server
+    ports:
+      - "8090:8090"
+    volumes:
+      - cag_data:/data
+      - cag_snapshots:/snapshots
+      # 設定ファイルを使う場合は以下を有効化:
+      # - ./config.yaml:/app/config.yaml:ro
+    environment:
+      CAG_LLAMA_URL: "http://llama-server:8086"
+      CAG_MODEL_ID: "gemma-4-e4b-cag-bot"
+      CAG_DATA_DIR: "/data"
+      CAG_SNAPSHOT_DIR: "/snapshots"
+      CAG_CHAT_SLOT: "0"
+      CAG_EXTRACT_SLOT: "1"
+      CAG_MAX_HOT_KEYS: "30"
+      CAG_MAX_BUFFER_ITEMS: "10"
+      CAG_IDLE_DREAM_SEC: "900"
+      CAG_OVERFLOW_POLICY: "defer_to_idle_or_batch"
+      # 認証を有効にする場合は任意のキーを設定:
+      # CAG_API_KEY: "your-secret-key"
+
+volumes:
+  cag_data:
+  cag_snapshots:
