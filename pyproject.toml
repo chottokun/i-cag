@@ -33,6 +33,7 @@ cag-gateway = "cag_gateway.main:cli"
 
 [dependency-groups]
 dev = [
+    # Required by Starlette 1.10+ TestClient under filterwarnings=["error"]
     "httpx2>=2.16",
     "mypy>=1.14",
     "types-PyYAML>=6.0.12",
