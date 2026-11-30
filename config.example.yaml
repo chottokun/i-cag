@@ -5,6 +5,8 @@ llama_url: "http://127.0.0.1:8086"
 model_id: "gemma-4-e4b-cag-bot"
 # 設定した場合のみ Authorization: Bearer <api_key> を必須化
 api_key: null
+# 起動時に読み込むデフォルト人格プロンプトファイル (未指定時は組み込みデフォルトを使用)
+system_prompt_file: null
 
 data_dir: "./data"
 snapshot_dir: "./data/snapshots"
