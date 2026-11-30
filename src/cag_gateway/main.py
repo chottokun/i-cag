@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import os
+import secrets
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from . import __version__
 from .config import GatewayConfig, OverflowPolicy
 from .llama_client import LlamaSlotClient
 from .memory import MemoryEngine
@@ -55,14 +58,14 @@ def create_app(
     scheduler = DreamScheduler(engine)
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI):
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
             yield
         finally:
             await scheduler.shutdown()
             await llama.aclose()
 
-    app = FastAPI(title="cag-memory-gateway", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="cag-memory-gateway", version=__version__, lifespan=lifespan)
     app.state.config = cfg
     app.state.store = store
     app.state.llama = llama
@@ -75,7 +78,7 @@ def create_app(
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
         token = authorization.split(" ", 1)[1].strip()
-        if token != cfg.api_key:
+        if not secrets.compare_digest(token, cfg.api_key):
             raise HTTPException(status_code=401, detail="Invalid API key")
 
     @app.get("/health")
@@ -106,7 +109,6 @@ def create_app(
     @app.post("/v1/chat/completions", dependencies=[Depends(verify_api_key)])
     async def chat_completions(
         req: ChatCompletionRequest,
-        request: Request,
         x_user_id: str | None = Header(default=None),
     ) -> Any:
         uid = x_user_id or req.user or "default_user"
@@ -159,7 +161,7 @@ def create_app(
         return {"batch_results": await scheduler.dream_all_pending(force=req.force)}
 
     @app.get("/admin/dream_log", dependencies=[Depends(verify_api_key)])
-    async def get_dream_log(limit: int = 50) -> dict[str, Any]:
+    async def get_dream_log(limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
         return {"dream_log": store.get_dream_logs(limit=limit)}
 
     @app.post("/admin/config", dependencies=[Depends(verify_api_key)])
@@ -183,10 +185,7 @@ def create_app(
     return app
 
 
-app = create_app()
-
-
 def cli() -> None:
     host = os.environ.get("CAG_HOST", "0.0.0.0")
     port = int(os.environ.get("CAG_PORT", "8090"))
-    uvicorn.run("cag_gateway.main:app", host=host, port=port, reload=False)
+    uvicorn.run("cag_gateway.main:create_app", factory=True, host=host, port=port, reload=False)
