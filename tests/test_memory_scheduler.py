@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from cag_gateway.memory import MemoryEngine, extract_text_content, is_client_meta_task
+from cag_gateway.scheduler import DreamScheduler
+from cag_gateway.store import SQLiteMemoryStore
+
+from test_gateway import FakeLlamaSlotClient, _make_config
+
+
+def _engine(tmp_path, fake_cls=FakeLlamaSlotClient, **cfg_over: Any) -> tuple[MemoryEngine, Any]:
+    cfg = _make_config(tmp_path, **cfg_over)
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    fake = fake_cls(cfg.snapshot_dir)
+    return MemoryEngine(cfg, store, fake), fake
+
+
+class GarbageExtractor(FakeLlamaSlotClient):
+    """Returns malformed JSON / no array from the extractor."""
+
+    def __init__(self, snapshot_dir, reply: str = "[{broken") -> None:
+        super().__init__(snapshot_dir)
+        self.reply = reply
+
+    async def complete(self, messages, **kw):  # type: ignore[override]
+        if "JSON抽出器" in messages[0]["content"]:
+            return {"choices": [{"message": {"content": self.reply}}], "timings": {}}
+        return await super().complete(messages, **kw)
+
+
+def test_extract_text_content_variants() -> None:
+    assert extract_text_content("x") == "x"
+    assert extract_text_content([{"type": "text", "text": "a"}, {"type": "image_url"}, {"type": "text", "text": "b"}]) == "a\nb"
+    assert extract_text_content(None) == ""
+    assert extract_text_content(123) == "123"
+
+
+def test_is_client_meta_task() -> None:
+    assert is_client_meta_task("  ### Task: title")
+    assert is_client_meta_task("Create a concise, 3-5 word title for")
+    assert not is_client_meta_task("松江市に住んでいます")
+
+
+def test_history_checkpoint_boundaries(tmp_path) -> None:
+    eng, _ = _engine(tmp_path, history_checkpoint_turns=2)
+    msgs = [{"role": "user", "content": str(i)} for i in range(9)]
+    assert eng.apply_history_checkpoint(msgs[:4]) == msgs[:4]
+    assert eng.apply_history_checkpoint(msgs[:8]) == msgs[4:8]
+    assert eng.apply_history_checkpoint(msgs) == msgs[8:]
+    eng.config.history_checkpoint_turns = 0
+    assert eng.apply_history_checkpoint(msgs) == msgs
+
+
+async def test_extractor_handles_malformed_output(tmp_path) -> None:
+    eng, _ = _engine(tmp_path, fake_cls=GarbageExtractor)
+    facts, _ = await eng.extract_facts_from_user_only("松江市に住んでいます")
+    assert facts == []
+    eng.llama.reply = "no json here"
+    facts, _ = await eng.extract_facts_from_user_only("松江市に住んでいます")
+    assert facts == []
+    assert await eng.extract_facts_from_user_only("   ") == ([], {})
+
+
+async def test_dream_now_policy_triggers_immediately(tmp_path) -> None:
+    eng, fake = _engine(tmp_path, overflow_policy="dream_now", max_buffer_items=1, idle_dream_sec=0.0)
+    res = await eng.chat("alice", [{"role": "user", "content": "松江市に住んでいます"}])
+    dream = res["x_cag_meta"]["dream_triggered"]
+    assert dream is not None and dream["trigger"] == "overflow_dream_now"
+    assert eng.store.get_buffer("alice") == []
+    assert ("save", {"filename": "user_alice_current.bin"}) in fake.slot_actions
+
+
+async def test_switching_user_erases_and_restores_snapshot(tmp_path) -> None:
+    eng, fake = _engine(tmp_path, idle_dream_sec=0.0)
+    await eng.chat("alice", [{"role": "user", "content": "hello"}])
+    await eng.chat("bob", [{"role": "user", "content": "hello"}])
+    fake.slot_actions.clear()
+    await eng.chat("alice", [{"role": "user", "content": "again"}])
+    actions = [a for a, _ in fake.slot_actions]
+    assert actions[:2] == ["erase", "restore"]
+    # same user again -> no erase/restore
+    fake.slot_actions.clear()
+    await eng.chat("alice", [{"role": "user", "content": "again"}])
+    assert [a for a, _ in fake.slot_actions] == ["save"]
+
+
+async def test_scheduler_debounce_cancel_and_shutdown(tmp_path) -> None:
+    eng, _ = _engine(tmp_path, idle_dream_sec=0.05)
+    sched = DreamScheduler(eng)
+    eng.store.append_facts("alice", [{"key": "k", "value": "v"}])
+
+    sched.schedule_idle("alice")
+    first = sched._tasks["alice"]
+    sched.schedule_idle("alice")  # debounce: replaces the first timer
+    await asyncio.sleep(0)
+    assert first.cancelled()
+
+    sched.cancel_idle("alice")
+    assert "alice" not in sched._tasks
+
+    sched.schedule_idle("alice")
+    await asyncio.sleep(0.15)
+    assert eng.store.get_buffer("alice") == []
+    assert eng.store.get_dream_logs()[-1]["trigger"] == "idle_timer"
+
+    sched.schedule_idle("bob")
+    await sched.shutdown()
+    assert sched._tasks == {}
+
+
+async def test_scheduler_disabled_when_idle_is_zero(tmp_path) -> None:
+    eng, _ = _engine(tmp_path, idle_dream_sec=0.0)
+    sched = DreamScheduler(eng)
+    sched.schedule_idle("alice")
+    assert sched._tasks == {}
+
+
+async def test_scheduler_force_batch_includes_all_users(tmp_path) -> None:
+    eng, _ = _engine(tmp_path, idle_dream_sec=0.0)
+    sched = DreamScheduler(eng)
+    eng.store.commit_dream_result("carol", {"a": "1"}, [], trigger="t", mode="m", merged_buf_items=0)
+    assert await sched.dream_all_pending(force=False) == []
+    res = await sched.dream_all_pending(force=True)
+    assert [r["user_id"] for r in res] == ["carol"]
