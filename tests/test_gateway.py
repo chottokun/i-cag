@@ -1,157 +1,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
 
 from fastapi.testclient import TestClient
 
-from cag_gateway.config import GatewayConfig
 from cag_gateway.main import create_app
-
-
-class FakeLlamaSlotClient:
-    """In-memory mock of LlamaSlotClient that records every slot call for strict assertions."""
-
-    def __init__(self, snapshot_dir: Path, fail_consolidate_json: bool = False) -> None:
-        self.snapshot_dir = snapshot_dir
-        self.fail_consolidate_json = fail_consolidate_json
-        self.calls: list[dict[str, Any]] = []
-        self.slot_actions: list[tuple[str, dict[str, Any]]] = []
-        self.closed = False
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-    async def health(self) -> bool:
-        return True
-
-    async def chat_slot_action(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        self.slot_actions.append((action, payload or {}))
-        if action == "save" and payload and payload.get("filename"):
-            (self.snapshot_dir / payload["filename"]).write_bytes(b"FAKE_KV_SNAPSHOT")
-        return {"ok": True}
-
-    async def complete(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        slot: int,
-        cache_prompt: bool,
-        max_tokens: int,
-        temperature: float,
-        extra_params: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        self.calls.append(
-            {
-                "kind": "complete",
-                "slot": slot,
-                "cache_prompt": cache_prompt,
-                "messages": messages,
-            }
-        )
-        sys_msg = messages[0]["content"] if messages else ""
-        user_msg = messages[-1]["content"] if messages else ""
-
-        # 1) Fact extractor on EXTRACT_SLOT
-        if "JSON抽出器" in sys_msg:
-            facts = []
-            if "松江市" in user_msg:
-                facts.append({"key": "居住地", "value": "松江市"})
-            if "組み込み" in user_msg:
-                facts.append({"key": "職業", "value": "組み込みエンジニア"})
-            if "クラウド" in user_msg:
-                facts.append({"key": "仕事", "value": "クラウドAI基盤"})
-            if "サーモンのお寿司" in user_msg:
-                facts.append({"key": "好きな食べ物", "value": "サーモンのお寿司"})
-            if "アレルギー" in user_msg:
-                facts.append({"key": "アレルギー", "value": "魚介アレルギー"})
-            if "コーヒー" in user_msg:
-                facts.append({"key": "趣味", "value": "コーヒー"})
-            if "福岡" in user_msg:
-                facts.append({"key": "居住地", "value": "福岡"})
-            content = json.dumps(facts, ensure_ascii=False)
-            return {
-                "id": "ext-1",
-                "object": "chat.completion",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
-                "timings": {"cache_n": 160, "prompt_n": 20},
-            }
-
-        # 2) Dreaming LLM consolidator on EXTRACT_SLOT
-        if "記憶整理（Dreaming）エンジン" in sys_msg:
-            if self.fail_consolidate_json:
-                content = "NOT_VALID_JSON"
-            else:
-                content = json.dumps(
-                    {
-                        "hot_base": {
-                            "居住地": "松江市",
-                            "仕事": "クラウドAI基盤",
-                            "アレルギー": "魚介アレルギー",
-                        },
-                        "demote_to_rag": [
-                            {"key": "趣味", "value": "コーヒー"},
-                        ],
-                    },
-                    ensure_ascii=False,
-                )
-            return {
-                "id": "dream-1",
-                "object": "chat.completion",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
-                "timings": {"cache_n": 0, "prompt_n": 120},
-            }
-
-        # 3) Chat completion on CHAT_SLOT
-        reply = f"承知しました。記憶を参照して回答します。(sys_len={len(sys_msg)})"
-        return {
-            "id": "chat-1",
-            "object": "chat.completion",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
-            "timings": {"cache_n": 128, "prompt_n": 24},
-        }
-
-    async def stream_chat(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        cache_prompt: bool = True,
-        max_tokens: int = 512,
-        temperature: float = 0.2,
-        extra_params: dict[str, Any] | None = None,
-    ) -> AsyncIterator[bytes]:
-        self.calls.append(
-            {
-                "kind": "stream",
-                "slot": 0,
-                "cache_prompt": cache_prompt,
-                "messages": messages,
-            }
-        )
-        yield b'data: {"id":"s1","choices":[{"delta":{"content":"\xe3\x81\x93\xe3\x82\x93\xe3\x81\xab\xe3\x81\xa1\xe3\x81\xaf"}}]}\n\n'
-        yield b"data: [DONE]\n\n"
-
-
-def _make_config(tmp_path: Path, **overrides: Any) -> GatewayConfig:
-    defaults: dict[str, Any] = {
-        "data_dir": tmp_path / "data",
-        "snapshot_dir": tmp_path / "snapshots",
-        "max_hot_keys": 3,
-        "max_buffer_items": 3,
-        "idle_dream_sec": 0.15,
-        "overflow_policy": "defer_to_idle_or_batch",
-    }
-    defaults.update(overrides)
-    cfg = GatewayConfig(**defaults)
-    cfg.data_dir.mkdir(parents=True, exist_ok=True)
-    cfg.snapshot_dir.mkdir(parents=True, exist_ok=True)
-    return cfg
+from tests.fakes import FakeLlamaSlotClient, make_config
 
 
 def test_slot_separation_and_user_only_extraction(tmp_path: Path) -> None:
-    cfg = _make_config(tmp_path, idle_dream_sec=0.0)
+    cfg = make_config(tmp_path, idle_dream_sec=0.0)
     fake = FakeLlamaSlotClient(cfg.snapshot_dir)
     app = create_app(config=cfg, llama_client=fake)
 
@@ -180,7 +39,7 @@ def test_slot_separation_and_user_only_extraction(tmp_path: Path) -> None:
 
 
 def test_idle_dreaming_consolidation_and_cold_rag_export(tmp_path: Path) -> None:
-    cfg = _make_config(tmp_path, idle_dream_sec=0.1, overflow_policy="defer_to_idle_or_batch")
+    cfg = make_config(tmp_path, idle_dream_sec=0.1, overflow_policy="defer_to_idle_or_batch")
     fake = FakeLlamaSlotClient(cfg.snapshot_dir)
     app = create_app(config=cfg, llama_client=fake)
 
@@ -220,7 +79,7 @@ def test_idle_dreaming_consolidation_and_cold_rag_export(tmp_path: Path) -> None
 
 
 def test_deterministic_fallback_and_nightly_batch_and_user_isolation(tmp_path: Path) -> None:
-    cfg = _make_config(tmp_path, idle_dream_sec=0.0, max_hot_keys=2)
+    cfg = make_config(tmp_path, idle_dream_sec=0.0, max_hot_keys=2)
     fake = FakeLlamaSlotClient(cfg.snapshot_dir, fail_consolidate_json=True)
     app = create_app(config=cfg, llama_client=fake)
 
@@ -247,7 +106,7 @@ def test_deterministic_fallback_and_nightly_batch_and_user_isolation(tmp_path: P
 
 
 def test_streaming_sse_and_api_key_auth(tmp_path: Path) -> None:
-    cfg = _make_config(tmp_path, idle_dream_sec=0.0, api_key="secret-token")
+    cfg = make_config(tmp_path, idle_dream_sec=0.0, api_key="secret-token")
     fake = FakeLlamaSlotClient(cfg.snapshot_dir)
     app = create_app(config=cfg, llama_client=fake)
 
@@ -277,7 +136,7 @@ def test_streaming_sse_and_api_key_auth(tmp_path: Path) -> None:
 
 
 def test_history_checkpoint_windowing_and_config_update(tmp_path: Path) -> None:
-    cfg = _make_config(tmp_path, idle_dream_sec=0.0, history_checkpoint_turns=2)
+    cfg = make_config(tmp_path, idle_dream_sec=0.0, history_checkpoint_turns=2)
     fake = FakeLlamaSlotClient(cfg.snapshot_dir)
     app = create_app(config=cfg, llama_client=fake)
 
@@ -295,7 +154,7 @@ def test_history_checkpoint_windowing_and_config_update(tmp_path: Path) -> None:
 
 
 def test_openwebui_meta_task_and_multimodal_content(tmp_path: Path) -> None:
-    cfg = _make_config(tmp_path, idle_dream_sec=0.0)
+    cfg = make_config(tmp_path, idle_dream_sec=0.0)
     fake = FakeLlamaSlotClient(cfg.snapshot_dir)
     app = create_app(config=cfg, llama_client=fake)
 

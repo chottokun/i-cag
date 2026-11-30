@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
+import cag_gateway.main as main_mod
 from cag_gateway.main import create_app
-
-from test_gateway import FakeLlamaSlotClient, _make_config
+from tests.fakes import FakeLlamaSlotClient, make_config
 
 
 def _app(tmp_path, **over):
-    cfg = _make_config(tmp_path, idle_dream_sec=0.0, **over)
+    cfg = make_config(tmp_path, idle_dream_sec=0.0, **over)
     return create_app(config=cfg, llama_client=FakeLlamaSlotClient(cfg.snapshot_dir)), cfg
 
 
@@ -68,3 +68,15 @@ def test_x_user_id_header_takes_precedence_and_is_sanitized(tmp_path) -> None:
         )
         assert r.json()["x_cag_meta"]["user_id"] == ".._evil"
         assert c.get("/admin/memory/alice").json()["buffer"] == []
+
+
+def test_dream_log_limit_bounds(tmp_path) -> None:
+    app, _ = _app(tmp_path)
+    with TestClient(app) as c:
+        assert c.get("/admin/dream_log?limit=0").status_code == 422
+        assert c.get("/admin/dream_log?limit=501").status_code == 422
+        assert c.get("/admin/dream_log?limit=1").status_code == 200
+
+
+def test_main_module_has_no_import_time_app() -> None:
+    assert not hasattr(main_mod, "app")
