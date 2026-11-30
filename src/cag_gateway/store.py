@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -14,9 +15,17 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+MAX_USER_ID_LEN = 64
+
+
 def sanitize_user_id(user_id: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", (user_id or "default_user").strip())
-    return cleaned or "default_user"
+    if not cleaned:
+        return "default_user"
+    if len(cleaned) > MAX_USER_ID_LEN:
+        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
+        return f"{cleaned[:48]}_{digest}"
+    return cleaned
 
 
 class SQLiteMemoryStore:

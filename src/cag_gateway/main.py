@@ -5,12 +5,13 @@ import secrets
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
+import httpx
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
 from .config import GatewayConfig, OverflowPolicy
@@ -26,11 +27,14 @@ class ChatMessage(BaseModel):
 
 
 class ChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     model: str | None = None
     messages: list[ChatMessage]
     user: str | None = None
     temperature: float = 0.2
-    max_tokens: int = 512
+    max_tokens: int = Field(default=512, ge=1)
+    max_completion_tokens: int | None = Field(default=None, ge=1)
     stream: bool = False
     top_p: float | None = None
     stop: Any | None = None
@@ -71,6 +75,32 @@ def create_app(
     app.state.llama = llama
     app.state.engine = engine
     app.state.scheduler = scheduler
+
+    @app.exception_handler(httpx.TimeoutException)
+    async def handle_upstream_timeout(_request: Request, exc: httpx.TimeoutException) -> JSONResponse:
+        return JSONResponse(
+            status_code=504,
+            content={
+                "error": {
+                    "message": f"Upstream llama-server timed out: {exc}",
+                    "type": "upstream_timeout",
+                    "code": "upstream_timeout",
+                }
+            },
+        )
+
+    @app.exception_handler(httpx.HTTPError)
+    async def handle_upstream_http_error(_request: Request, exc: httpx.HTTPError) -> JSONResponse:
+        return JSONResponse(
+            status_code=502,
+            content={
+                "error": {
+                    "message": f"Upstream llama-server request failed: {exc}",
+                    "type": "upstream_error",
+                    "code": "upstream_error",
+                }
+            },
+        )
 
     def verify_api_key(authorization: str | None = Header(default=None)) -> None:
         if not cfg.api_key:
@@ -119,12 +149,14 @@ def create_app(
         if req.stop is not None:
             extra["stop"] = req.stop
 
+        effective_max_tokens = req.max_completion_tokens if req.max_completion_tokens is not None else req.max_tokens
+
         if req.stream:
             return StreamingResponse(
                 engine.chat_stream(
                     uid,
                     msgs,
-                    max_tokens=req.max_tokens,
+                    max_tokens=effective_max_tokens,
                     temperature=req.temperature,
                     extra_params=extra,
                 ),
@@ -135,7 +167,7 @@ def create_app(
         return await engine.chat(
             uid,
             msgs,
-            max_tokens=req.max_tokens,
+            max_tokens=effective_max_tokens,
             temperature=req.temperature,
             extra_params=extra,
         )
@@ -157,8 +189,9 @@ def create_app(
         return await engine.dream_compact(user_id, trigger="manual_endpoint")
 
     @app.post("/admin/dream_all", dependencies=[Depends(verify_api_key)])
-    async def trigger_dream_all(req: BatchDreamRequest) -> dict[str, Any]:
-        return {"batch_results": await scheduler.dream_all_pending(force=req.force)}
+    async def trigger_dream_all(req: Annotated[BatchDreamRequest | None, Body()] = None) -> dict[str, Any]:
+        force = req.force if req is not None else False
+        return {"batch_results": await scheduler.dream_all_pending(force=force)}
 
     @app.get("/admin/dream_log", dependencies=[Depends(verify_api_key)])
     async def get_dream_log(limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
