@@ -96,12 +96,17 @@ class LlamaSlotClient:
                 if chunk:
                     yield chunk
 
-    async def chat_slot_action(self, action: SlotAction, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Snapshot save/restore/erase is strictly restricted to chat_slot."""
+    async def slot_action(self, slot: int, action: SlotAction, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Snapshot save/restore/erase for an arbitrary slot (chat_slot_action stays chat-only)."""
+        self._validate_slot(slot)
         if action not in ("erase", "save", "restore"):
             raise ValueError(f"Unsupported slot action: {action}")
-        resp = await self._client.post(f"/slots/{self.config.chat_slot}?action={action}", json=payload or {})
+        resp = await self._client.post(f"/slots/{slot}?action={action}", json=payload or {})
         resp.raise_for_status()
         if not resp.text.strip():
             return {}
         return resp.json()
+
+    async def chat_slot_action(self, action: SlotAction, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Snapshot save/restore/erase restricted to chat_slot (wrapper over slot_action)."""
+        return await self.slot_action(self.config.chat_slot, action, payload)
