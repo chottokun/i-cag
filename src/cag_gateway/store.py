@@ -92,6 +92,19 @@ class SQLiteMemoryStore:
                     demoted_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS correction_flags (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    value TEXT,
+                    source TEXT NOT NULL DEFAULT 'trailing_judgment',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    applied_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_correction_flags_user ON correction_flags (user_id, status, id);
                 """
             )
 
@@ -244,6 +257,8 @@ class SQLiteMemoryStore:
                 SELECT DISTINCT user_id FROM append_buffer
                 UNION
                 SELECT user_id FROM hot_memory GROUP BY user_id HAVING COUNT(*) > ?
+                UNION
+                SELECT DISTINCT user_id FROM correction_flags WHERE status = 'pending'
                 ORDER BY user_id ASC
                 """,
                 (max_hot_keys,),
@@ -272,3 +287,142 @@ class SQLiteMemoryStore:
             }
             for r in reversed(rows)
         ]
+
+    # --- correction flags (trailing-judgment review loop) ---
+    def record_correction_flags(self, user_id: str, corrections: list[dict[str, Any]], source: str = "trailing_judgment") -> dict[str, Any]:
+        uid = sanitize_user_id(user_id)
+        now = utc_now_iso()
+        rows = []
+        for c in corrections:
+            if not isinstance(c, dict):
+                continue
+            raw_key = c.get("key")
+            action = c.get("action")
+            if not isinstance(raw_key, str) or not isinstance(action, str):
+                continue
+            key = raw_key.strip()
+            action = action.strip()
+            if not key or action not in ("retract", "replace"):
+                continue
+            value: str | None = None
+            if action == "replace":
+                raw_val = c.get("value")
+                if not isinstance(raw_val, str):
+                    continue
+                value = raw_val.strip()
+                if not value:
+                    continue
+            rows.append((uid, key, action, value, source, now))
+        if not rows:
+            return {"recorded": 0, "dropped": []}
+        # Diff gate (design A): a correction that changes nothing is a
+        # restatement, not a correction. Compare against the effective
+        # state = hot memory overridden by the latest buffer values, with
+        # already-pending flags folded in (in order), so sequential
+        # corrections across turns are gated against the latest intent.
+        effective: dict[str, str] = dict(self.get_hot_base(uid))
+        for item in self.get_buffer(uid):
+            effective[str(item["key"])] = str(item["value"])
+        for f in self.list_pending_flags(uid):
+            if f["action"] == "retract":
+                effective.pop(f["key"], None)
+            elif f["action"] == "replace" and f["value"]:
+                effective[f["key"]] = f["value"]
+        kept = []
+        dropped: list[dict[str, Any]] = []
+        for row in rows:
+            key, action, value = row[1], row[2], row[3]
+            cur = effective.get(key)
+            if cur is None:
+                dropped.append({"key": key, "action": action, "reason": "key_absent"})
+                continue
+            if action == "replace" and cur == value:
+                dropped.append({"key": key, "action": action, "reason": "same_value"})
+                continue
+            kept.append(row)
+            if action == "retract":
+                effective.pop(key, None)
+            else:
+                effective[key] = str(value)
+        if kept:
+            with self._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO correction_flags (user_id, key, action, value, source, status, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                    kept,
+                )
+        return {"recorded": len(kept), "dropped": dropped}
+
+    def has_pending_flags(self, user_id: str) -> bool:
+        uid = sanitize_user_id(user_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM correction_flags WHERE user_id = ? AND status = 'pending' LIMIT 1",
+                (uid,),
+            ).fetchone()
+        return row is not None
+
+    def list_pending_flags(self, user_id: str) -> list[dict[str, Any]]:
+        uid = sanitize_user_id(user_id)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, key, action, value, source, created_at FROM correction_flags WHERE user_id = ? AND status = 'pending' ORDER BY id ASC",
+                (uid,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def resolve_flags_for_base(
+        self,
+        user_id: str,
+        new_base: dict[str, str],
+        buf: list[dict[str, Any]],
+        max_hot_keys: int,
+        demoted: list[dict[str, str]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Dreaming review phase: fold pending correction flags into the
+        consolidated base BEFORE it is committed, so the dream log and the
+        stored state stay consistent.
+
+        A flag is superseded (skipped) when the buffer being consolidated
+        holds a NEWER statement about the same key than the flag itself:
+        the user's later words win over an older correction. Mutates
+        new_base and demoted in place; returns (applied, skipped).
+        """
+        uid = sanitize_user_id(user_id)
+        pending = self.list_pending_flags(uid)
+        if not pending:
+            return [], []
+        latest_buf_ts: dict[str, str] = {}
+        for item in buf:
+            k = str(item["key"])
+            ts = str(item.get("ts", ""))
+            if ts > latest_buf_ts.get(k, ""):
+                latest_buf_ts[k] = ts
+        now = utc_now_iso()
+        applied: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        status_updates: list[tuple[str, str | None, int]] = []
+        for f in pending:
+            key = f["key"]
+            if latest_buf_ts.get(key, "") > str(f["created_at"]):
+                skipped.append({"key": key, "action": f["action"], "reason": "superseded_by_newer_append"})
+                status_updates.append(("superseded", None, f["id"]))
+                continue
+            if f["action"] == "retract":
+                new_base.pop(key, None)
+            elif f["action"] == "replace" and f["value"]:
+                new_base[key] = f["value"]
+            else:
+                skipped.append({"key": key, "action": f["action"], "reason": "invalid_flag"})
+                status_updates.append(("superseded", None, f["id"]))
+                continue
+            applied.append({"key": key, "action": f["action"], "value": f["value"]})
+            status_updates.append(("applied", now, f["id"]))
+        while len(new_base) > max_hot_keys:
+            old_k = next(iter(new_base))
+            demoted.append({"key": old_k, "value": new_base.pop(old_k)})
+        with self._connect() as conn:
+            conn.executemany(
+                "UPDATE correction_flags SET status = ?, applied_at = ? WHERE id = ?",
+                status_updates,
+            )
+        return applied, skipped

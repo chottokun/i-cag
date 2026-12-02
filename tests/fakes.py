@@ -11,9 +11,15 @@ from cag_gateway.config import GatewayConfig
 class FakeLlamaSlotClient:
     """In-memory mock of LlamaSlotClient that records every slot call for strict assertions."""
 
-    def __init__(self, snapshot_dir: Path, fail_consolidate_json: bool = False) -> None:
+    def __init__(
+        self,
+        snapshot_dir: Path,
+        fail_consolidate_json: bool = False,
+        chat_reply: str | None = None,
+    ) -> None:
         self.snapshot_dir = snapshot_dir
         self.fail_consolidate_json = fail_consolidate_json
+        self.chat_reply = chat_reply
         self.calls: list[dict[str, Any]] = []
         self.slot_actions: list[tuple[str, dict[str, Any]]] = []
         self.closed = False
@@ -23,6 +29,15 @@ class FakeLlamaSlotClient:
 
     async def health(self) -> bool:
         return True
+
+    async def slot_action(self, slot: int, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.slot_actions.append((action, payload or {}))
+        if action == "save" and payload and payload.get("filename"):
+            (self.snapshot_dir / payload["filename"]).write_bytes(b"FAKE_KV_SNAPSHOT")
+        if action == "restore" and payload and payload.get("filename"):
+            if not (self.snapshot_dir / payload["filename"]).exists():
+                raise RuntimeError("snapshot not found")
+        return {"ok": True}
 
     async def chat_slot_action(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         self.slot_actions.append((action, payload or {}))
@@ -102,7 +117,7 @@ class FakeLlamaSlotClient:
             }
 
         # 3) Chat completion on CHAT_SLOT
-        reply = f"承知しました。記憶を参照して回答します。(sys_len={len(sys_msg)})"
+        reply = self.chat_reply if self.chat_reply is not None else f"承知しました。記憶を参照して回答します。(sys_len={len(sys_msg)})"
         return {
             "id": "chat-1",
             "object": "chat.completion",
