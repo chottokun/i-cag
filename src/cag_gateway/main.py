@@ -178,6 +178,17 @@ def create_app(
             "hot_base": store.get_hot_base(user_id),
             "buffer": store.get_buffer(user_id),
             "cold_rag": store.get_cold_rag(user_id),
+            "pending_flags": [
+                {
+                    "key": f["key"],
+                    "action": f["action"],
+                    "value": f["value"],
+                    "source": f["source"],
+                    "evidence_text": f["evidence_text"],
+                    "created_at": f["created_at"],
+                }
+                for f in store.list_pending_flags(user_id)
+            ],
         }
 
     @app.get("/admin/memory/{user_id}/cold_rag.jsonl", dependencies=[Depends(verify_api_key)])

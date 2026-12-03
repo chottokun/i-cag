@@ -189,3 +189,20 @@ def test_missing_or_empty_system_prompt_file_falls_back_to_default(tmp_path) -> 
     empty_file.write_text("   \n", encoding="utf-8")
     eng_empty, _ = _engine(tmp_path / "m2", system_prompt_file=empty_file)
     assert eng_empty.build_system_prompt("alice").startswith(DEFAULT_PERSONA_PROMPT)
+
+
+async def test_scheduler_idle_worker_triggers_when_only_flags_pending(tmp_path) -> None:
+    eng, _ = _engine(tmp_path, idle_dream_sec=0.05, max_hot_keys=5)
+    sched = DreamScheduler(eng)
+    eng.store.commit_dream_result("alice", {"居住地": "東京"}, [], trigger="t", mode="m", merged_buf_items=0)
+    eng.store.record_correction_flags("alice", [{"key": "居住地", "action": "replace", "value": "大阪"}])
+    assert eng.store.get_buffer("alice") == []
+    assert eng.store.has_pending_flags("alice") is True
+
+    sched.schedule_idle("alice")
+    await asyncio.sleep(0.15)
+
+    assert eng.store.has_pending_flags("alice") is False
+    assert eng.store.get_hot_base("alice")["居住地"] == "大阪"
+    assert eng.store.get_dream_logs()[-1]["trigger"] == "idle_timer"
+    await sched.shutdown()

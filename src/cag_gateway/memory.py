@@ -10,7 +10,7 @@ from typing import Any
 
 from .config import GatewayConfig
 from .llama_client import LlamaSlotClient
-from .store import SQLiteMemoryStore, sanitize_user_id
+from .store import SQLiteMemoryStore, sanitize_user_id, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +93,7 @@ class MemoryEngine:
         llama: LlamaSlotClient,
         on_schedule_idle: Callable[[str], None] | None = None,
         on_cancel_idle: Callable[[str], None] | None = None,
+        now_fn: Callable[[], str] = utc_now_iso,
     ) -> None:
         self.config = config
         self.store = store
@@ -104,6 +105,7 @@ class MemoryEngine:
         self._last_persona: dict[str, str] = {}
         self._on_schedule_idle = on_schedule_idle
         self._on_cancel_idle = on_cancel_idle
+        self._now_fn = now_fn
 
     @staticmethod
     def _load_default_persona(config: GatewayConfig) -> str:
@@ -348,10 +350,10 @@ class MemoryEngine:
         async with self.slot_lock:
             return await self._dream_compact_unlocked(uid, trigger=trigger)
 
-    async def _post_turn_memory_update_unlocked(self, uid: str, last_user_msg: str) -> dict[str, Any]:
+    async def _post_turn_memory_update_unlocked(self, uid: str, last_user_msg: str, *, turn_ts: str | None = None) -> dict[str, Any]:
         extracted, ext_timings = await self.extract_facts_from_user_only(last_user_msg)
         if extracted:
-            self.store.append_facts(uid, extracted, provenance="user_stated")
+            self.store.append_facts(uid, extracted, provenance="user_stated", created_at=turn_ts)
 
         buf_len = len(self.store.get_buffer(uid))
         hot_len = len(self.store.get_hot_base(uid))
@@ -400,14 +402,26 @@ class MemoryEngine:
         if not sep:
             return {"present": False}
         msg["content"] = head.rstrip()
-        raw = tail.strip().splitlines()[0] if tail.strip() else ""
+        tail_stripped = tail.strip()
+        candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", tail_stripped, flags=re.IGNORECASE).strip()
+        parsed: Any = None
+        parsed_ok = False
         try:
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
-                return {"present": True, "ok": False, "error": "judgment_not_object", "content": head}
-            return {"present": True, "ok": True, "judgment": parsed}
-        except (json.JSONDecodeError, IndexError):
-            return {"present": True, "ok": False, "raw": raw[:200]}
+            parsed = json.loads(candidate)
+            parsed_ok = True
+        except json.JSONDecodeError:
+            idx = candidate.find("{")
+            if idx != -1:
+                try:
+                    parsed, _ = json.JSONDecoder().raw_decode(candidate, idx)
+                    parsed_ok = True
+                except json.JSONDecodeError:
+                    pass
+        if not parsed_ok:
+            return {"present": True, "ok": False, "raw": candidate[:200]}
+        if not isinstance(parsed, dict):
+            return {"present": True, "ok": False, "error": "judgment_not_object", "content_len": len(head)}
+        return {"present": True, "ok": True, "judgment": parsed}
 
     async def chat(
         self,
@@ -420,6 +434,7 @@ class MemoryEngine:
     ) -> dict[str, Any]:
         uid = sanitize_user_id(user_id)
         async with self.slot_lock:
+            turn_ts = self._now_fn()
             if self._on_cancel_idle:
                 self._on_cancel_idle(uid)
             await self._ensure_chat_slot_for_user(uid)
@@ -441,11 +456,11 @@ class MemoryEngine:
                 if not isinstance(_corr, list):
                     _corr = []
                 if _corr:
-                    _rec = self.store.record_correction_flags(uid, _corr)
+                    _rec = self.store.record_correction_flags(uid, _corr, evidence_text=last_u, created_at=turn_ts)
                     _judge["flags_recorded"] = _rec["recorded"]
                     _judge["flags_dropped"] = _rec["dropped"]
             await self.llama.chat_slot_action("save", {"filename": self.store.snapshot_name(uid)})
-            meta = await self._post_turn_memory_update_unlocked(uid, last_u)
+            meta = await self._post_turn_memory_update_unlocked(uid, last_u, turn_ts=turn_ts)
             res["model"] = self.config.model_id
             res["x_cag_meta"] = meta
             return res

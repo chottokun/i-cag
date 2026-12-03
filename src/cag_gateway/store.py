@@ -100,6 +100,7 @@ class SQLiteMemoryStore:
                     action TEXT NOT NULL,
                     value TEXT,
                     source TEXT NOT NULL DEFAULT 'trailing_judgment',
+                    evidence_text TEXT,
                     status TEXT NOT NULL DEFAULT 'pending',
                     created_at TEXT NOT NULL,
                     applied_at TEXT
@@ -107,6 +108,9 @@ class SQLiteMemoryStore:
                 CREATE INDEX IF NOT EXISTS idx_correction_flags_user ON correction_flags (user_id, status, id);
                 """
             )
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(correction_flags)").fetchall()}
+            if "evidence_text" not in cols:
+                conn.execute("ALTER TABLE correction_flags ADD COLUMN evidence_text TEXT")
 
     def snapshot_name(self, user_id: str) -> str:
         return f"user_{sanitize_user_id(user_id)}_current.bin"
@@ -141,11 +145,18 @@ class SQLiteMemoryStore:
             for r in rows
         ]
 
-    def append_facts(self, user_id: str, facts: list[dict[str, str]], provenance: str = "user_stated") -> int:
+    def append_facts(
+        self,
+        user_id: str,
+        facts: list[dict[str, str]],
+        provenance: str = "user_stated",
+        *,
+        created_at: str | None = None,
+    ) -> int:
         if not facts:
             return 0
         uid = sanitize_user_id(user_id)
-        now = utc_now_iso()
+        now = created_at or utc_now_iso()
         with self._connect() as conn:
             conn.executemany(
                 "INSERT INTO append_buffer (user_id, key, value, provenance, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -289,9 +300,17 @@ class SQLiteMemoryStore:
         ]
 
     # --- correction flags (trailing-judgment review loop) ---
-    def record_correction_flags(self, user_id: str, corrections: list[dict[str, Any]], source: str = "trailing_judgment") -> dict[str, Any]:
+    def record_correction_flags(
+        self,
+        user_id: str,
+        corrections: list[dict[str, Any]],
+        source: str = "trailing_judgment",
+        *,
+        evidence_text: str | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
         uid = sanitize_user_id(user_id)
-        now = utc_now_iso()
+        now = created_at or utc_now_iso()
         rows = []
         for c in corrections:
             if not isinstance(c, dict):
@@ -312,7 +331,7 @@ class SQLiteMemoryStore:
                 value = raw_val.strip()
                 if not value:
                     continue
-            rows.append((uid, key, action, value, source, now))
+            rows.append((uid, key, action, value, source, evidence_text, now))
         if not rows:
             return {"recorded": 0, "dropped": []}
         # Diff gate (design A): a correction that changes nothing is a
@@ -347,7 +366,7 @@ class SQLiteMemoryStore:
         if kept:
             with self._connect() as conn:
                 conn.executemany(
-                    "INSERT INTO correction_flags (user_id, key, action, value, source, status, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                    "INSERT INTO correction_flags (user_id, key, action, value, source, evidence_text, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
                     kept,
                 )
         return {"recorded": len(kept), "dropped": dropped}
@@ -365,7 +384,7 @@ class SQLiteMemoryStore:
         uid = sanitize_user_id(user_id)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, key, action, value, source, created_at FROM correction_flags WHERE user_id = ? AND status = 'pending' ORDER BY id ASC",
+                "SELECT id, key, action, value, source, evidence_text, created_at FROM correction_flags WHERE user_id = ? AND status = 'pending' ORDER BY id ASC",
                 (uid,),
             ).fetchall()
         return [dict(r) for r in rows]

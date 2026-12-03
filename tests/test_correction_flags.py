@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -148,12 +149,14 @@ def test_split_judgment_variants() -> None:
     assert res_ok["choices"][0]["message"]["content"] == "承知しました。"
 
     # 3) Non-dict JSON
-    res_list: dict[str, Any] = {"choices": [{"message": {"content": f"回答\n{JUDGE_DELIMITER}\n[1, 2, 3]"}}]}
+    res_list: dict[str, Any] = {"choices": [{"message": {"content": f"秘密の本文\n{JUDGE_DELIMITER}\n[1, 2, 3]"}}]}
     out_list = MemoryEngine._split_judgment(res_list)
     assert out_list["present"] is True
     assert out_list["ok"] is False
     assert out_list["error"] == "judgment_not_object"
-    assert res_list["choices"][0]["message"]["content"] == "回答"
+    assert "content" not in out_list
+    assert out_list["content_len"] == len("秘密の本文\n")
+    assert res_list["choices"][0]["message"]["content"] == "秘密の本文"
 
     # 4) Broken JSON
     res_bad: dict[str, Any] = {"choices": [{"message": {"content": f"回答\n{JUDGE_DELIMITER}\n{{not-json"}}]}
@@ -162,6 +165,50 @@ def test_split_judgment_variants() -> None:
     assert out_bad["ok"] is False
     assert out_bad["raw"] == "{not-json"
     assert res_bad["choices"][0]["message"]["content"] == "回答"
+
+    # 5) Fenced and multiline JSON object
+    res_fenced: dict[str, Any] = {
+        "choices": [
+            {
+                "message": {
+                    "content": (
+                        f"承知しました。\n{JUDGE_DELIMITER}\n"
+                        "```json\n"
+                        "{\n"
+                        '  "corrections": [\n'
+                        '    {"key": "居住地", "action": "replace", "value": "大阪"}\n'
+                        "  ]\n"
+                        "}\n"
+                        "```"
+                    )
+                }
+            }
+        ]
+    }
+    out_fenced = MemoryEngine._split_judgment(res_fenced)
+    assert out_fenced == {
+        "present": True,
+        "ok": True,
+        "judgment": {"corrections": [{"key": "居住地", "action": "replace", "value": "大阪"}]},
+    }
+    assert res_fenced["choices"][0]["message"]["content"] == "承知しました。"
+
+    # 6) Multiline JSON object without fence
+    res_multiline: dict[str, Any] = {
+        "choices": [
+            {
+                "message": {
+                    "content": (f'承知しました。\n{JUDGE_DELIMITER}\n{{\n  "corrections": [{{"key": "趣味", "action": "retract"}}]\n}}')
+                }
+            }
+        ]
+    }
+    out_multiline = MemoryEngine._split_judgment(res_multiline)
+    assert out_multiline == {
+        "present": True,
+        "ok": True,
+        "judgment": {"corrections": [{"key": "趣味", "action": "retract"}]},
+    }
 
 
 def test_chat_integration_records_flag_and_applies_on_dream(tmp_path: Path) -> None:
@@ -195,11 +242,25 @@ def test_chat_integration_records_flag_and_applies_on_dream(tmp_path: Path) -> N
         assert body["x_cag_judgment"]["flags_recorded"] == 1
         assert body["x_cag_judgment"]["flags_dropped"] == []
 
+        # Pending flag with evidence_text is visible via /admin/memory/{user_id} before Dreaming
+        mem_before = client.get("/admin/memory/alice").json()
+        assert mem_before["pending_flags"] == [
+            {
+                "key": "居住地",
+                "action": "replace",
+                "value": "大阪",
+                "source": "trailing_judgment",
+                "evidence_text": "大阪に引っ越しました。",
+                "created_at": mem_before["pending_flags"][0]["created_at"],
+            }
+        ]
+
         # Dreaming applies the pending flag to hot_base
         dream_res = client.post("/admin/dream/alice")
         assert dream_res.status_code == 200
         mem = client.get("/admin/memory/alice").json()
         assert mem["hot_base"]["居住地"] == "大阪"
+        assert mem["pending_flags"] == []
 
 
 def test_stream_prompt_excludes_judge_contract(tmp_path: Path) -> None:
@@ -249,3 +310,92 @@ def test_dream_prefix_snapshot_saved_and_restored(tmp_path: Path) -> None:
         assert d2.status_code == 200
         assert ("restore", {"filename": prefix_name}) in fake.slot_actions
         assert ("save", {"filename": prefix_name}) not in fake.slot_actions
+
+
+async def test_same_turn_append_does_not_supersede_same_turn_flag_even_when_clock_advances(tmp_path: Path) -> None:
+    clock = ["2026-12-03T12:00:00Z"]
+
+    class AdvancingClockLlama(FakeLlamaSlotClient):
+        async def complete(self, messages: list[dict[str, Any]], **kw: Any) -> dict[str, Any]:
+            if "JSON抽出器" in messages[0]["content"]:
+                # Simulate extraction finishing 5 seconds after chat turn started
+                clock[0] = "2026-12-03T12:00:05Z"
+                return {
+                    "choices": [{"message": {"content": '[{"key": "居住地", "value": "東京周辺"}]'}}],
+                    "timings": {"cache_n": 0, "prompt_n": 10},
+                }
+            return await super().complete(messages, **kw)
+
+    cfg = make_config(tmp_path, idle_dream_sec=0.0)
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    store.commit_dream_result("alice", {"居住地": "東京"}, [], trigger="t", mode="m", merged_buf_items=0)
+    fake = AdvancingClockLlama(cfg.snapshot_dir)
+    fake.chat_reply = (
+        f'大阪への転居ですね。\n{JUDGE_DELIMITER}\n{{"corrections": [{{"key": "居住地", "action": "replace", "value": "大阪"}}]}}'
+    )
+    eng = MemoryEngine(cfg, store, fake, now_fn=lambda: clock[0])
+
+    # Same turn: flag & append share turn_ts=12:00:00Z despite extractor advancing clock to 12:00:05Z
+    await eng.chat("alice", [{"role": "user", "content": "大阪に引っ越しました。"}])
+    buf = store.get_buffer("alice")
+    flags = store.list_pending_flags("alice")
+    assert len(buf) == 1
+    assert len(flags) == 1
+    assert buf[0]["ts"] == flags[0]["created_at"] == "2026-12-03T12:00:00Z"
+
+    # Dreaming applies the same-turn flag instead of superseding it
+    await eng.dream_compact("alice", trigger="manual")
+    assert store.get_hot_base("alice")["居住地"] == "大阪"
+    assert store.has_pending_flags("alice") is False
+
+    # Subsequent turn append (later turn_ts) DOES supersede an older pending flag
+    clock[0] = "2026-12-03T12:00:10Z"
+    store.record_correction_flags(
+        "alice",
+        [{"key": "居住地", "action": "replace", "value": "名古屋"}],
+        created_at="2026-12-03T12:00:10Z",
+    )
+    fake.chat_reply = "了解しました。"
+    clock[0] = "2026-12-03T12:00:20Z"
+    await eng.chat("alice", [{"role": "user", "content": "やっぱり東京周辺に戻りました。"}])
+    await eng.dream_compact("alice", trigger="manual")
+    # The flag must NOT apply (superseded by the later append). The fake
+    # consolidator returns a fixed base, so assert non-application rather
+    # than the appended value landing in hot.
+    assert store.get_hot_base("alice")["居住地"] != "名古屋"
+    assert store.has_pending_flags("alice") is False
+
+
+def test_correction_flags_evidence_text_migration_is_idempotent(tmp_path: Path) -> None:
+    db_path = tmp_path / "db" / "legacy.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE correction_flags (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            action TEXT NOT NULL,
+            value TEXT,
+            source TEXT NOT NULL DEFAULT 'trailing_judgment',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            applied_at TEXT
+        );
+        INSERT INTO correction_flags (user_id, key, action, value, source, status, created_at)
+        VALUES ('alice', '居住地', 'replace', '大阪', 'trailing_judgment', 'pending', '2026-12-03T00:00:00Z');
+        """
+    )
+    conn.close()
+
+    # First init migrates the existing table without losing rows
+    store1 = SQLiteMemoryStore(db_path=db_path, snapshot_dir=tmp_path / "snap")
+    flags = store1.list_pending_flags("alice")
+    assert len(flags) == 1
+    assert flags[0]["key"] == "居住地"
+    assert flags[0]["evidence_text"] is None
+
+    # Second init is idempotent
+    store2 = SQLiteMemoryStore(db_path=db_path, snapshot_dir=tmp_path / "snap")
+    assert len(store2.list_pending_flags("alice")) == 1

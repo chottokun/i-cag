@@ -40,8 +40,10 @@ class DreamScheduler:
         try:
             await asyncio.sleep(delay)
             self._tasks.pop(uid, None)
-            has_pending = bool(self.engine.store.get_buffer(uid)) or (
-                len(self.engine.store.get_hot_base(uid)) > self.engine.config.max_hot_keys
+            has_pending = (
+                bool(self.engine.store.get_buffer(uid))
+                or (len(self.engine.store.get_hot_base(uid)) > self.engine.config.max_hot_keys)
+                or self.engine.store.has_pending_flags(uid)
             )
             if has_pending:
                 await self.engine.dream_compact(uid, trigger="idle_timer")
