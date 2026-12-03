@@ -22,6 +22,8 @@ max_buffer_items: 10
 idle_dream_sec: 900.0
 # "defer_to_idle_or_batch" (会話中の待ち時間ゼロ) または "dream_now" (上限超過で即時整理)
 overflow_policy: "defer_to_idle_or_batch"
+# Dreaming 統合でモデルの思考 (thinking) を有効化 (保持精度が上がる代わりに時間はかかる)
+dream_thinking: true
 
 # 0 = クライアント送信履歴をそのまま使用 / N > 0 = N ターン単位のチェックポイントで窓切り
 history_checkpoint_turns: 0

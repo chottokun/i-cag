@@ -109,6 +109,7 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 | `CAG_OVERFLOW_POLICY` | `overflow_policy` | `defer_to_idle_or_batch` | `defer_to_idle_or_batch` または `dream_now` |
 | `CAG_HISTORY_CHECKPOINT_TURNS` | `history_checkpoint_turns` | `0` | `0` は履歴そのまま、`N > 0` は N ターン単位で窓切り |
 | `CAG_REQUEST_TIMEOUT_SEC` | `request_timeout_sec` | `120.0` | `llama-server` へのリクエストタイムアウト秒数 |
+| `CAG_DREAM_THINKING` | `dream_thinking` | `true` | Dreaming 統合でモデルの思考 (thinking) を有効化。保持精度が上がる代わりに統合が長くなる。CPU 環境では統合が `request_timeout_sec` を超える場合があるため、その場合は `CAG_REQUEST_TIMEOUT_SEC` の引き上げ (例: `600`) を推奨 |
 
 サーバー待受設定（CLI 起動時）: `CAG_HOST`（既定 `0.0.0.0`）、`CAG_PORT`（既定 `8090`）
 

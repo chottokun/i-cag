@@ -199,7 +199,7 @@ class MemoryEngine:
 
     def _dream_snapshot_name(self) -> str:
         prompt = DREAM_CONSOLIDATOR_PROMPT.format(max_keys=self.config.max_hot_keys)
-        digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:10]
+        digest = hashlib.sha256(f"{prompt}|think={self.config.dream_thinking}".encode()).hexdigest()[:10]
         return f"dream_prefix_{digest}.bin"
 
     async def _ensure_dream_prefix(self) -> bool:
@@ -232,6 +232,7 @@ class MemoryEngine:
             cache_prompt=True,
             max_tokens=1,
             temperature=0.0,
+            extra_params={"chat_template_kwargs": {"enable_thinking": self.config.dream_thinking}},
         )
         await self.llama.slot_action(slot, "save", {"filename": name})
         for stale in self.store.snapshot_dir.glob("dream_prefix_*.bin"):
@@ -262,8 +263,9 @@ class MemoryEngine:
                 ],
                 slot=self.config.extract_slot,
                 cache_prompt=use_cache,
-                max_tokens=400,
+                max_tokens=1600 if self.config.dream_thinking else 400,
                 temperature=0.0,
+                extra_params={"chat_template_kwargs": {"enable_thinking": self.config.dream_thinking}},
             )
             txt = res["choices"][0]["message"]["content"].strip()
             m = re.search(r"\{.*\}", txt, re.S)

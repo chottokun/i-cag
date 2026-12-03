@@ -1,13 +1,23 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
 OverflowPolicy = Literal["defer_to_idle_or_batch", "dream_now"]
+
+
+def _parse_bool(val: str) -> bool:
+    lowered = val.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean value: {val!r}")
 
 
 class GatewayConfig(BaseModel):
@@ -26,6 +36,7 @@ class GatewayConfig(BaseModel):
     max_buffer_items: int = Field(default=10, ge=1)
     idle_dream_sec: float = Field(default=900.0, ge=0.0)
     overflow_policy: OverflowPolicy = Field(default="defer_to_idle_or_batch")
+    dream_thinking: bool = Field(default=True)
 
     history_checkpoint_turns: int = Field(default=0, ge=0)
     request_timeout_sec: float = Field(default=120.0, gt=0.0)
@@ -47,7 +58,7 @@ class GatewayConfig(BaseModel):
                 if isinstance(loaded, dict):
                     data.update(loaded)
 
-        env_map = {
+        env_map: dict[str, tuple[str, Callable[[str], Any]]] = {
             "CAG_LLAMA_URL": ("llama_url", str),
             "CAG_MODEL_ID": ("model_id", str),
             "CAG_API_KEY": ("api_key", str),
@@ -60,6 +71,7 @@ class GatewayConfig(BaseModel):
             "CAG_MAX_BUFFER_ITEMS": ("max_buffer_items", int),
             "CAG_IDLE_DREAM_SEC": ("idle_dream_sec", float),
             "CAG_OVERFLOW_POLICY": ("overflow_policy", str),
+            "CAG_DREAM_THINKING": ("dream_thinking", _parse_bool),
             "CAG_HISTORY_CHECKPOINT_TURNS": ("history_checkpoint_turns", int),
             "CAG_REQUEST_TIMEOUT_SEC": ("request_timeout_sec", float),
         }
