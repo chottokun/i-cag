@@ -60,6 +60,8 @@ class FakeLlamaSlotClient:
                 "kind": "complete",
                 "slot": slot,
                 "cache_prompt": cache_prompt,
+                "max_tokens": max_tokens,
+                "extra_params": extra_params,
                 "messages": messages,
             }
         )
