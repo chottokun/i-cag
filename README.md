@@ -33,7 +33,7 @@ flowchart LR
 - **「参考にする」個人ボット設計**: 記憶を自然に踏まえつつ、記憶にない一般的な質問や雑談にもそのまま回答します。
 - **自己汚染の構造的遮断**: 事実抽出には**ユーザー自身の発言のみ**を渡し、アシスタント応答（幻覚や復唱）の取り込みを防ぎます（Open WebUI のタイトル生成などのメタタスクも自動スキップ）。
 - **`-np 2` スロット役割分離**: `chat_slot=0`（会話・KV スナップショット・Dreaming 後の pre-warm）と `extract_slot=1`（事実抽出・Dreaming LLM 整理）をクライアント層で強制分離します。
-- **自己訂正ループ（末尾判定 → 訂正フラグ）**: 非ストリーム応答の末尾判定から訂正・撤回を `correction_flags` として記録し、有効状態と変わらない訂正を差分ゲートで除外したうえで Dreaming 時の見直しフェーズで `hot_memory` へ反映します（判定の欠落・破損やエラー時は無言で素通りする fail-silent 設計）。
+- **自己訂正ループ（末尾判定 + 抽出スロットバックストップ → 訂正フラグ）**: 非ストリーム応答の末尾判定に加え、抽出スロット（`extract_slot`）へターン開始前の有効状態とユーザー発言を渡して訂正・撤回を同時検出（`source="extract_backstop"`）します。末尾判定の欠落・破損やストリーミング経路でも訂正を取りこぼさず、同一ターン重複・衝突（先着の末尾判定を優先）と差分ゲートでフィルタしたうえで Dreaming 時の見直しフェーズで `hot_memory` へ反映します。
 - **ハイブリッド Dreaming + Cold RAG 蓄積**:
   - 会話中は `append_buffer` への追記のみで待ち時間を発生させません（`overflow_policy: "defer_to_idle_or_batch"` 時）。
   - アイドル検知（デフォルト 15 分）、夜間バッチ（`POST /admin/dream_all`）、または上限超過時の即時整理（`overflow_policy: "dream_now"`）で LLM による表記揺れ統合・矛盾削除・優先度剪定を実行します。統合指示文の KV キャッシュを prefix スナップショット（`dream_prefix_<hash>.bin`）として作り置きして再利用し、指示変更時はハッシュの変化で自動再生成します。
@@ -122,7 +122,7 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 ### OpenAI 互換 API
 
 - `GET /v1/models` — 利用可能モデル一覧の取得
-- `POST /v1/chat/completions` — 会話生成（`stream: true` による SSE ストリーミング対応）。非ストリーム応答には末尾判定結果 `x_cag_judgment` が付く場合があり、ストリーム応答には判定は含まれません
+- `POST /v1/chat/completions` — 会話生成（`stream: true` による SSE ストリーミング対応）。非ストリーム応答には末尾判定結果 `x_cag_judgment` と記憶更新メタ `x_cag_meta`（`backstop_corrections` / `backstop_flags_recorded` / `backstop_flags_dropped` を含む）が付き、ストリーム応答には末尾判定は含まれません（バックストップ抽出はバックグラウンドで実行されます）
 
 ### 管理・運用 API
 

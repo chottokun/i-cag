@@ -35,13 +35,23 @@ JUDGE_CONTRACT_PROMPT = (
     '- 訂正・撤回でない場合は {"corrections": []} と書いてください。'
 )
 
+EXTRACT_MAX_TOKENS = 320
+
 EXTRACTOR_PROMPT = (
-    "あなたはユーザーの発言のみから、ユーザー自身に関する永続的な事実（居住地、ペット、好み、趣味、仕事、アレルギー、予定、過去の訂正・撤回など）を抽出するJSON抽出器です。"
-    "以下の『ユーザー発言』に、ユーザー自身が明言した新しい事実または訂正・撤回が含まれる場合のみ、"
-    'JSON配列 [{"key": "項目名", "value": "値"}] として出力してください。'
-    "アシスタント自身の名前・口調・役割に関する指示（例: これからサラと呼ぶね）は抽出しないでください。"
-    "ユーザーの発言が単なる質問や雑談・一時的な体調（眠い等）のみで永続的な事実の表明を含まない場合は、必ず空配列 [] のみを出力してください。"
-    "余計な説明は一切書かず、JSON配列のみを出力してください。"
+    "あなたはユーザーの発言のみから、ユーザー自身に関する永続的な事実の抽出と『現在の記憶』に対する訂正・撤回の検出を行うJSON抽出器です。\n"
+    "入力の『現在の記憶』と『ユーザー発言』を読み、必ず次のJSONオブジェクト形式のみを出力してください（余計な説明は禁止、factsを先に出力）:\n"
+    '{"facts": [{"key": "項目名", "value": "値"}], "corrections": [{"key": "現在の記憶のキー名", "action": "replace" | "retract", "value": "新しい値（retract時は省略可）"}]}\n'
+    "ルール:\n"
+    "1. 『ユーザー発言』にユーザー自身が明言した新しい永続的事実（居住地、ペット、好み、趣味、仕事、アレルギー、予定など）がある場合のみ facts に追加する。\n"
+    "2. 『現在の記憶』にすでにある未変更のエントリを facts にコピーしない。\n"
+    "3. 『ユーザー発言』が『現在の記憶』の事実を訂正・変更（replace）または撤回・否定（retract）している場合のみ corrections に追加する。訂正・撤回以外は必ず corrections: [] とする。\n"
+    "4. corrections の key には必ず『現在の記憶』にあるキー名をそのまま使う。置き換え時は facts にも新しい値を含める。\n"
+    "5. アシスタント自身の名前・口調・役割に関する指示（例: これからサラと呼ぶね）や、単なる質問・雑談・一時的な体調（眠い等）は抽出しない。\n"
+    "例:\n"
+    '- 新規事実: {"facts": [{"key": "趣味", "value": "コーヒー"}], "corrections": []}\n'
+    '- 訂正（記憶に 居住地: 東京 がある場合）: {"facts": [{"key": "居住地", "value": "大阪"}], "corrections": [{"key": "居住地", "action": "replace", "value": "大阪"}]}\n'
+    '- 撤回（記憶に ペット: 猫のソラ がある場合）: {"facts": [], "corrections": [{"key": "ペット", "action": "retract"}]}\n'
+    '- 該当なし: {"facts": [], "corrections": []}'
 )
 
 DREAM_CONSOLIDATOR_PROMPT = (
@@ -169,35 +179,146 @@ class MemoryEngine:
                 await self.llama.chat_slot_action("restore", {"filename": self.store.snapshot_name(uid)})
             self.active_user = uid
 
-    async def extract_facts_from_user_only(self, user_msg: str) -> tuple[list[dict[str, str]], dict[str, Any]]:
-        """Extract durable facts strictly from user_msg on extract_slot with prompt caching."""
+    @staticmethod
+    def _format_extractor_user_message(user_msg: str, existing_memory: dict[str, str] | None = None) -> str:
+        if existing_memory:
+            lines = []
+            for k, v in existing_memory.items():
+                clean_k = re.sub(r"[\r\n]+", " ", str(k)).strip()
+                clean_v = re.sub(r"[\r\n]+", " ", str(v)).strip()
+                lines.append(f"- {clean_k}: {clean_v}")
+            mem_block = "\n".join(lines)
+        else:
+            mem_block = "（なし）"
+        return f"現在の記憶:\n{mem_block}\n\nユーザー発言: {user_msg}"
+
+    @staticmethod
+    def _validate_facts_list(raw: Any) -> list[dict[str, str]]:
+        if not isinstance(raw, list):
+            return []
+        facts: list[dict[str, str]] = []
+        for x in raw:
+            if not isinstance(x, dict) or "action" in x:
+                continue
+            raw_key = x.get("key")
+            raw_val = x.get("value")
+            if not isinstance(raw_key, str) or raw_val is None:
+                continue
+            key = raw_key.strip()
+            if not key:
+                continue
+            facts.append({"key": key, "value": str(raw_val).strip()})
+        return facts
+
+    @classmethod
+    def _parse_extraction_output(cls, txt: str) -> tuple[list[dict[str, str]], list[dict[str, Any]], bool]:
+        """Parse extractor output with multi-stage fallback; returns (facts, corrections, had_warning)."""
+        stripped = txt.strip()
+        if not stripped:
+            return [], [], True
+        candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", stripped, flags=re.IGNORECASE).strip()
+
+        parsed: Any = None
+        parsed_ok = False
+        try:
+            parsed = json.loads(candidate)
+            parsed_ok = True
+        except json.JSONDecodeError:
+            starts = [i for i in (candidate.find("{"), candidate.find("[")) if i != -1]
+            if starts:
+                try:
+                    parsed, _ = json.JSONDecoder().raw_decode(candidate, min(starts))
+                    parsed_ok = True
+                except json.JSONDecodeError:
+                    pass
+
+        if parsed_ok:
+            if isinstance(parsed, dict):
+                raw_facts = parsed.get("facts")
+                raw_corr = parsed.get("corrections")
+                warn = (raw_facts is not None and not isinstance(raw_facts, list)) or (
+                    raw_corr is not None and not isinstance(raw_corr, list)
+                )
+                facts = cls._validate_facts_list(raw_facts)
+                corrections = [x for x in raw_corr if isinstance(x, dict)] if isinstance(raw_corr, list) else []
+                return facts, corrections, warn
+            if isinstance(parsed, list):
+                return cls._validate_facts_list(parsed), [], False
+            logger.warning("Extraction output parsed to unexpected type %s: %s", type(parsed).__name__, stripped[:200])
+            return [], [], True
+
+        # Partial rescue for truncated or partially malformed JSON objects
+        facts = []
+        corrections = []
+        rescued_any = False
+        decoder = json.JSONDecoder()
+
+        m_facts = re.search(r'"facts"\s*:\s*\[', candidate)
+        if m_facts:
+            try:
+                arr, _ = decoder.raw_decode(candidate, m_facts.end() - 1)
+                if isinstance(arr, list):
+                    facts = cls._validate_facts_list(arr)
+                    rescued_any = True
+            except json.JSONDecodeError:
+                pass
+
+        m_corr = re.search(r'"corrections"\s*:\s*\[', candidate)
+        if m_corr:
+            try:
+                arr, _ = decoder.raw_decode(candidate, m_corr.end() - 1)
+                if isinstance(arr, list):
+                    corrections = [x for x in arr if isinstance(x, dict)]
+                    rescued_any = True
+            except json.JSONDecodeError:
+                pass
+
+        if not rescued_any:
+            idx = candidate.find("[")
+            if idx != -1:
+                try:
+                    arr, _ = decoder.raw_decode(candidate, idx)
+                    if isinstance(arr, list):
+                        facts = cls._validate_facts_list(arr)
+                        rescued_any = True
+                except json.JSONDecodeError:
+                    pass
+
+        if rescued_any:
+            logger.warning("Partially rescued extraction output: %s", stripped[:200])
+            return facts, corrections, True
+
+        logger.warning("Failed to parse extraction output: %s", stripped[:200])
+        return [], [], True
+
+    async def extract_facts_and_corrections(
+        self,
+        user_msg: str,
+        existing_memory: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, str]], list[dict[str, Any]], dict[str, Any]]:
+        """Extract durable facts and corrections strictly from user_msg + existing_memory on extract_slot."""
         if not user_msg.strip() or is_client_meta_task(user_msg):
-            return [], {}
+            return [], [], {}
+        user_content = self._format_extractor_user_message(user_msg, existing_memory)
         res = await self.llama.complete(
             messages=[
                 {"role": "system", "content": EXTRACTOR_PROMPT},
-                {"role": "user", "content": f"ユーザー発言: {user_msg}"},
+                {"role": "user", "content": user_content},
             ],
             slot=self.config.extract_slot,
             cache_prompt=True,
-            max_tokens=180,
+            max_tokens=EXTRACT_MAX_TOKENS,
             temperature=0.0,
         )
         timings = res.get("timings", {})
         txt = res["choices"][0]["message"]["content"].strip()
-        m = re.search(r"\[.*\]", txt, re.S)
-        if not m:
-            return [], timings
-        try:
-            arr = json.loads(m.group(0))
-            facts = [
-                {"key": str(x["key"]).strip(), "value": str(x["value"]).strip()}
-                for x in arr
-                if isinstance(x, dict) and x.get("key") and x.get("value") is not None
-            ]
-            return facts, timings
-        except Exception:
-            return [], timings
+        facts, corrections, _warn = self._parse_extraction_output(txt)
+        return facts, corrections, timings
+
+    async def extract_facts_from_user_only(self, user_msg: str) -> tuple[list[dict[str, str]], dict[str, Any]]:
+        """Extract durable facts strictly from user_msg on extract_slot with prompt caching."""
+        facts, _corrections, timings = await self.extract_facts_and_corrections(user_msg)
+        return facts, timings
 
     def _dream_snapshot_name(self) -> str:
         prompt = DREAM_CONSOLIDATOR_PROMPT.format(max_keys=self.config.max_hot_keys)
@@ -350,10 +471,36 @@ class MemoryEngine:
         async with self.slot_lock:
             return await self._dream_compact_unlocked(uid, trigger=trigger)
 
-    async def _post_turn_memory_update_unlocked(self, uid: str, last_user_msg: str, *, turn_ts: str | None = None) -> dict[str, Any]:
-        extracted, ext_timings = await self.extract_facts_from_user_only(last_user_msg)
+    async def _post_turn_memory_update_unlocked(
+        self,
+        uid: str,
+        last_user_msg: str,
+        *,
+        turn_ts: str | None = None,
+        memory_context: dict[str, str] | None = None,
+        same_turn_flags: dict[str, tuple[str, str | None]] | None = None,
+    ) -> dict[str, Any]:
+        effective_turn_ts = turn_ts or self._now_fn()
+        ctx = memory_context if memory_context is not None else self.store.get_effective_state(uid)
+        extracted, backstop_corrections, ext_timings = await self.extract_facts_and_corrections(
+            last_user_msg,
+            existing_memory=ctx,
+        )
+        # CRITICAL ORDER: record backstop correction flags BEFORE append_facts so the diff gate
+        # evaluates against pre-append buffer state and does not drop valid replacements as same_value.
+        backstop_rec: dict[str, Any] = {"recorded": 0, "dropped": []}
+        if backstop_corrections:
+            backstop_rec = self.store.record_correction_flags(
+                uid,
+                backstop_corrections,
+                source="extract_backstop",
+                evidence_text=last_user_msg,
+                created_at=effective_turn_ts,
+                same_turn_flags=same_turn_flags,
+            )
+            logger.info("cag backstop judgment user=%s: %s", uid, backstop_rec)
         if extracted:
-            self.store.append_facts(uid, extracted, provenance="user_stated", created_at=turn_ts)
+            self.store.append_facts(uid, extracted, provenance="user_stated", created_at=effective_turn_ts)
 
         buf_len = len(self.store.get_buffer(uid))
         hot_len = len(self.store.get_hot_base(uid))
@@ -374,6 +521,9 @@ class MemoryEngine:
             "extract_cache_n": ext_timings.get("cache_n"),
             "extract_prompt_n": ext_timings.get("prompt_n"),
             "extracted_facts": extracted,
+            "backstop_corrections": backstop_corrections,
+            "backstop_flags_recorded": backstop_rec["recorded"],
+            "backstop_flags_dropped": backstop_rec["dropped"],
             "hot_base_keys": list(self.store.get_hot_base(uid).keys()),
             "buffer_len": len(self.store.get_buffer(uid)),
             "cold_rag_count": len(self.store.get_cold_rag(uid)),
@@ -437,6 +587,7 @@ class MemoryEngine:
             turn_ts = self._now_fn()
             if self._on_cancel_idle:
                 self._on_cancel_idle(uid)
+            pre_turn_state = self.store.get_effective_state(uid)
             await self._ensure_chat_slot_for_user(uid)
             req_msgs, last_u = self._prepare_messages(uid, messages)
 
@@ -451,25 +602,36 @@ class MemoryEngine:
             res["x_cag_judgment"] = self._split_judgment(res)
             logger.info("cag judgment user=%s: %s", uid, res["x_cag_judgment"])
             _judge = res["x_cag_judgment"]
+            same_turn_flags: dict[str, tuple[str, str | None]] | None = None
             if _judge.get("ok"):
                 _corr = (_judge.get("judgment") or {}).get("corrections") or []
                 if not isinstance(_corr, list):
                     _corr = []
                 if _corr:
+                    before_ids = {f["id"] for f in self.store.list_pending_flags(uid)}
                     _rec = self.store.record_correction_flags(uid, _corr, evidence_text=last_u, created_at=turn_ts)
                     _judge["flags_recorded"] = _rec["recorded"]
                     _judge["flags_dropped"] = _rec["dropped"]
+                    new_flags = [f for f in self.store.list_pending_flags(uid) if f["id"] not in before_ids]
+                    if new_flags:
+                        same_turn_flags = {str(f["key"]): (str(f["action"]), f["value"]) for f in new_flags}
             await self.llama.chat_slot_action("save", {"filename": self.store.snapshot_name(uid)})
-            meta = await self._post_turn_memory_update_unlocked(uid, last_u, turn_ts=turn_ts)
+            meta = await self._post_turn_memory_update_unlocked(
+                uid,
+                last_u,
+                turn_ts=turn_ts,
+                memory_context=pre_turn_state,
+                same_turn_flags=same_turn_flags,
+            )
             res["model"] = self.config.model_id
             res["x_cag_meta"] = meta
             return res
 
-    async def _finalize_stream_turn(self, uid: str, last_u: str) -> None:
+    async def _finalize_stream_turn(self, uid: str, last_u: str, *, turn_ts: str | None = None) -> None:
         try:
             async with self.slot_lock:
                 await self.llama.chat_slot_action("save", {"filename": self.store.snapshot_name(uid)})
-                await self._post_turn_memory_update_unlocked(uid, last_u)
+                await self._post_turn_memory_update_unlocked(uid, last_u, turn_ts=turn_ts)
         except Exception:
             logger.exception("Background stream finalization failed for user=%s", uid)
 
@@ -488,9 +650,11 @@ class MemoryEngine:
     ) -> AsyncIterator[bytes]:
         uid = sanitize_user_id(user_id)
         last_u = ""
+        turn_ts: str | None = None
         stream_failed = False
         try:
             async with self.slot_lock:
+                turn_ts = self._now_fn()
                 if self._on_cancel_idle:
                     self._on_cancel_idle(uid)
                 await self._ensure_chat_slot_for_user(uid)
@@ -512,6 +676,6 @@ class MemoryEngine:
                 # OpenAI SDK closes the stream immediately on [DONE], triggering GeneratorExit.
                 # Schedule snapshot save + user-only extraction in a detached task so it always runs.
                 loop = asyncio.get_running_loop()
-                task = loop.create_task(self._finalize_stream_turn(uid, last_u), name=f"finalize-stream-{uid}")
+                task = loop.create_task(self._finalize_stream_turn(uid, last_u, turn_ts=turn_ts), name=f"finalize-stream-{uid}")
                 self._bg_tasks.add(task)
                 task.add_done_callback(self._bg_tasks.discard)

@@ -16,10 +16,16 @@ class FakeLlamaSlotClient:
         snapshot_dir: Path,
         fail_consolidate_json: bool = False,
         chat_reply: str | None = None,
+        extract_corrections: list[dict[str, Any]] | None = None,
+        extract_facts: list[dict[str, str]] | None = None,
+        extract_raw_reply: str | None = None,
     ) -> None:
         self.snapshot_dir = snapshot_dir
         self.fail_consolidate_json = fail_consolidate_json
         self.chat_reply = chat_reply
+        self.extract_corrections = extract_corrections
+        self.extract_facts = extract_facts
+        self.extract_raw_reply = extract_raw_reply
         self.calls: list[dict[str, Any]] = []
         self.slot_actions: list[tuple[str, dict[str, Any]]] = []
         self.closed = False
@@ -70,22 +76,31 @@ class FakeLlamaSlotClient:
 
         # 1) Fact extractor on EXTRACT_SLOT
         if "JSON抽出器" in sys_msg:
-            facts = []
-            if "東京" in user_msg:
-                facts.append({"key": "居住地", "value": "東京"})
-            if "組み込み" in user_msg:
-                facts.append({"key": "職業", "value": "組み込みエンジニア"})
-            if "クラウド" in user_msg:
-                facts.append({"key": "仕事", "value": "クラウドAI基盤"})
-            if "サーモンのお寿司" in user_msg:
-                facts.append({"key": "好きな食べ物", "value": "サーモンのお寿司"})
-            if "アレルギー" in user_msg:
-                facts.append({"key": "アレルギー", "value": "魚介アレルギー"})
-            if "コーヒー" in user_msg:
-                facts.append({"key": "趣味", "value": "コーヒー"})
-            if "福岡" in user_msg:
-                facts.append({"key": "居住地", "value": "福岡"})
-            content = json.dumps(facts, ensure_ascii=False)
+            if self.extract_raw_reply is not None:
+                content = self.extract_raw_reply
+            else:
+                _, sep, utterance = user_msg.partition("ユーザー発言:")
+                target_msg = utterance if sep else user_msg
+                if self.extract_facts is not None:
+                    facts = list(self.extract_facts)
+                else:
+                    facts = []
+                    if "東京" in target_msg:
+                        facts.append({"key": "居住地", "value": "東京"})
+                    if "組み込み" in target_msg:
+                        facts.append({"key": "職業", "value": "組み込みエンジニア"})
+                    if "クラウド" in target_msg:
+                        facts.append({"key": "仕事", "value": "クラウドAI基盤"})
+                    if "サーモンのお寿司" in target_msg:
+                        facts.append({"key": "好きな食べ物", "value": "サーモンのお寿司"})
+                    if "アレルギー" in target_msg:
+                        facts.append({"key": "アレルギー", "value": "魚介アレルギー"})
+                    if "コーヒー" in target_msg:
+                        facts.append({"key": "趣味", "value": "コーヒー"})
+                    if "福岡" in target_msg:
+                        facts.append({"key": "居住地", "value": "福岡"})
+                corrections = list(self.extract_corrections) if self.extract_corrections is not None else []
+                content = json.dumps({"facts": facts, "corrections": corrections}, ensure_ascii=False)
             return {
                 "id": "ext-1",
                 "object": "chat.completion",
