@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import sqlite3
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -19,6 +20,42 @@ def utc_now_iso() -> str:
 
 
 MAX_USER_ID_LEN = 64
+
+UNKNOWN_VALUE_MARKERS: frozenset[str] = frozenset(
+    {
+        # 日本語の未知・欠損マーカー（NFKC 正規化後）
+        "不明",
+        "不詳",
+        "未確認",
+        "未設定",
+        "情報なし",
+        "わからない",
+        "分からない",
+        "(不明)",  # 「（不明）」も NFKC で一致
+        "(なし)",  # EXTRACTOR_PROMPT 入力テンプレートの「（なし）」エコー対策
+        # 英語・JSON の欠損マーカー（casefold 後）
+        "unknown",
+        "n/a",
+        "none",
+        "null",
+        "undefined",
+        "nil",
+        "unset",
+        # 記号プレースホルダ（NFKC 正規化後）
+        "?",  # 「？」も NFKC で一致
+        "-",
+        "--",
+        "---",
+        "—",
+        "―",
+    }
+)
+
+
+def is_unknown_value(value: str) -> bool:
+    """Return True if value is empty or an exact-match unknown/placeholder marker."""
+    normalized = unicodedata.normalize("NFKC", value).strip().casefold()
+    return not normalized or normalized in UNKNOWN_VALUE_MARKERS
 
 
 def sanitize_user_id(user_id: str) -> str:
@@ -160,12 +197,22 @@ class SQLiteMemoryStore:
             return 0
         uid = sanitize_user_id(user_id)
         now = created_at or utc_now_iso()
+        valid_rows: list[tuple[str, str, str, str, str]] = []
+        for f in facts:
+            key = str(f["key"]).strip()
+            val = str(f["value"]).strip()
+            if not key or is_unknown_value(val):
+                logger.info("append_facts dropped unknown_value user=%s key=%s value=%r", uid, key, val)
+                continue
+            valid_rows.append((uid, key, val, provenance, now))
+        if not valid_rows:
+            return 0
         with self._connect() as conn:
             conn.executemany(
                 "INSERT INTO append_buffer (user_id, key, value, provenance, created_at) VALUES (?, ?, ?, ?, ?)",
-                [(uid, str(f["key"]), str(f["value"]), provenance, now) for f in facts],
+                valid_rows,
             )
-        return len(facts)
+        return len(valid_rows)
 
     def get_cold_rag(self, user_id: str) -> list[dict[str, Any]]:
         uid = sanitize_user_id(user_id)
@@ -303,18 +350,34 @@ class SQLiteMemoryStore:
         ]
 
     # --- correction flags (trailing-judgment review loop) ---
-    def get_effective_state(self, user_id: str) -> dict[str, str]:
-        """Return the effective memory state: hot_base overridden by append_buffer and pending flags."""
-        uid = sanitize_user_id(user_id)
-        effective: dict[str, str] = dict(self.get_hot_base(uid))
-        for item in self.get_buffer(uid):
+    @staticmethod
+    def _fold_effective_state(
+        base: dict[str, str],
+        buf: list[dict[str, Any]],
+        pending: list[dict[str, Any]],
+        *,
+        exclude_flag_id: int | None = None,
+    ) -> dict[str, str]:
+        effective: dict[str, str] = dict(base)
+        for item in buf:
             effective[str(item["key"])] = str(item["value"])
-        for f in self.list_pending_flags(uid):
+        for f in pending:
+            if exclude_flag_id is not None and f["id"] == exclude_flag_id:
+                continue
             if f["action"] == "retract":
                 effective.pop(f["key"], None)
             elif f["action"] == "replace" and f["value"]:
                 effective[f["key"]] = f["value"]
         return effective
+
+    def get_effective_state(self, user_id: str) -> dict[str, str]:
+        """Return the effective memory state: hot_base overridden by append_buffer and pending flags."""
+        uid = sanitize_user_id(user_id)
+        return self._fold_effective_state(
+            self.get_hot_base(uid),
+            self.get_buffer(uid),
+            self.list_pending_flags(uid),
+        )
 
     def record_correction_flags(
         self,
@@ -356,16 +419,33 @@ class SQLiteMemoryStore:
         # state = hot memory overridden by the latest buffer values, with
         # already-pending flags folded in (in order), so sequential
         # corrections across turns are gated against the latest intent.
-        effective = self.get_effective_state(uid)
+        base = self.get_hot_base(uid)
+        buf = self.get_buffer(uid)
+        pending = self.list_pending_flags(uid)
+        effective = self._fold_effective_state(base, buf, pending)
         kept = []
         dropped: list[dict[str, Any]] = []
+        supersede_ids: list[int] = []
+        overridden: list[dict[str, Any]] = []
+        handled_same_turn_keys: set[str] = set()
         for row in rows:
             key, action, value = row[1], row[2], row[3]
-            if same_turn_flags is not None and key in same_turn_flags:
+            if action == "replace" and value is not None and is_unknown_value(value):
+                dropped.append({"key": key, "action": "replace", "reason": "unknown_value"})
+                logger.info(
+                    "correction_flag dropped unknown_value user=%s source=%s key=%s value=%r",
+                    uid,
+                    source,
+                    key,
+                    value,
+                )
+                continue
+            if same_turn_flags is not None and key in same_turn_flags and key not in handled_same_turn_keys:
                 first_action, first_value = same_turn_flags[key]
                 if (action, value) == (first_action, first_value):
                     dropped.append({"key": key, "action": action, "reason": "same_turn_duplicate"})
-                else:
+                    continue
+                if action == first_action:
                     dropped.append({"key": key, "action": action, "reason": "same_turn_conflict"})
                     logger.info(
                         "correction_flag same_turn_conflict user=%s key=%s first=(%s, %r) backstop=(%s, %r)",
@@ -376,6 +456,52 @@ class SQLiteMemoryStore:
                         action,
                         value,
                     )
+                    continue
+                target_flag = next(
+                    (f for f in reversed(pending) if f["key"] == key and f["action"] == first_action and f["value"] == first_value),
+                    None,
+                )
+                if target_flag is not None:
+                    pre_cur = self._fold_effective_state(
+                        base,
+                        buf,
+                        pending,
+                        exclude_flag_id=target_flag["id"],
+                    ).get(key)
+                else:
+                    pre_cur = effective.get(key)
+                if pre_cur is None:
+                    dropped.append({"key": key, "action": action, "reason": "key_absent"})
+                    continue
+                if action == "replace" and pre_cur == value:
+                    dropped.append({"key": key, "action": action, "reason": "same_value"})
+                    continue
+                if target_flag is not None:
+                    supersede_ids.append(int(target_flag["id"]))
+                kept.append(row)
+                if action == "retract":
+                    effective.pop(key, None)
+                else:
+                    effective[key] = str(value)
+                handled_same_turn_keys.add(key)
+                overridden.append(
+                    {
+                        "key": key,
+                        "action": action,
+                        "superseded_action": first_action,
+                        "superseded_value": first_value,
+                    }
+                )
+                logger.info(
+                    "correction_flag same_turn_action_override user=%s key=%s superseded=(id=%s, %s, %r) adopted=(%s, %r)",
+                    uid,
+                    key,
+                    target_flag["id"] if target_flag is not None else None,
+                    first_action,
+                    first_value,
+                    action,
+                    value,
+                )
                 continue
             cur = effective.get(key)
             if cur is None:
@@ -389,13 +515,22 @@ class SQLiteMemoryStore:
                 effective.pop(key, None)
             else:
                 effective[key] = str(value)
-        if kept:
+        if supersede_ids or kept:
             with self._connect() as conn:
-                conn.executemany(
-                    "INSERT INTO correction_flags (user_id, key, action, value, source, evidence_text, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
-                    kept,
-                )
-        return {"recorded": len(kept), "dropped": dropped}
+                if supersede_ids:
+                    conn.executemany(
+                        "UPDATE correction_flags SET status = 'superseded' WHERE id = ?",
+                        [(fid,) for fid in supersede_ids],
+                    )
+                if kept:
+                    conn.executemany(
+                        "INSERT INTO correction_flags (user_id, key, action, value, source, evidence_text, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+                        kept,
+                    )
+        result: dict[str, Any] = {"recorded": len(kept), "dropped": dropped}
+        if overridden:
+            result["overridden"] = overridden
+        return result
 
     def has_pending_flags(self, user_id: str) -> bool:
         uid = sanitize_user_id(user_id)

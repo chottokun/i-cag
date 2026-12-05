@@ -504,8 +504,10 @@ class MemoryEngine:
                 same_turn_flags=same_turn_flags,
             )
             logger.info("cag backstop judgment user=%s: %s", uid, backstop_rec)
+        facts_dropped_count = 0
         if extracted:
-            self.store.append_facts(uid, extracted, provenance="user_stated", created_at=effective_turn_ts)
+            appended = self.store.append_facts(uid, extracted, provenance="user_stated", created_at=effective_turn_ts)
+            facts_dropped_count = len(extracted) - appended
 
         buf_len = len(self.store.get_buffer(uid))
         hot_len = len(self.store.get_hot_base(uid))
@@ -518,7 +520,7 @@ class MemoryEngine:
             if self._on_schedule_idle:
                 self._on_schedule_idle(uid)
 
-        return {
+        meta: dict[str, Any] = {
             "user_id": uid,
             "overflow_policy": self.config.overflow_policy,
             "chat_slot": self.config.chat_slot,
@@ -534,6 +536,11 @@ class MemoryEngine:
             "cold_rag_count": len(self.store.get_cold_rag(uid)),
             "dream_triggered": dream_info,
         }
+        if backstop_rec.get("overridden"):
+            meta["backstop_flags_overridden"] = backstop_rec["overridden"]
+        if facts_dropped_count > 0:
+            meta["facts_dropped_count"] = facts_dropped_count
+        return meta
 
     def _prepare_messages(self, uid: str, messages: list[dict[str, Any]], include_judge: bool = True) -> tuple[list[dict[str, Any]], str]:
         persona_parts = [extract_text_content(m.get("content", "")).strip() for m in messages if m.get("role") in ("system", "developer")]
