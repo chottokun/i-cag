@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from cag_gateway.store import SQLiteMemoryStore, sanitize_user_id
+from cag_gateway.store import SQLiteMemoryStore, is_unknown_value, sanitize_user_id
 
 
 @pytest.fixture()
@@ -94,3 +94,73 @@ def test_sanitize_user_id_truncates_long_ids() -> None:
     assert len(sa) <= MAX_USER_ID_LEN
     assert len(sb) <= MAX_USER_ID_LEN
     assert sa != sb
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "不明",
+        " 不明 ",
+        "（不明）",
+        "(不明)",
+        "不詳",
+        "未確認",
+        "未設定",
+        "情報なし",
+        "わからない",
+        "分からない",
+        "（なし）",
+        "unknown",
+        "Unknown",
+        "N/A",
+        "Ｎ／Ａ",
+        "none",
+        "null",
+        "undefined",
+        "nil",
+        "unset",
+        "?",
+        "？",
+        "-",
+        "--",
+        "",
+        "   ",
+    ],
+)
+def test_is_unknown_value_matches_markers(value: str) -> None:
+    assert is_unknown_value(value) is True
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "不明な点が多い",
+        "正体不明の小説",
+        "なし",
+        "アレルギーなし",
+        "未定",
+        "NA",
+        "大阪",
+        "猫のソラ",
+    ],
+)
+def test_is_unknown_value_allows_legitimate_values(store: SQLiteMemoryStore, value: str) -> None:
+    assert is_unknown_value(value) is False
+    assert store.append_facts("alice", [{"key": "テスト", "value": value}]) == 1
+    buf = store.get_buffer("alice")
+    assert len(buf) == 1
+    assert buf[0]["value"] == value
+
+
+def test_append_facts_drops_unknown_values_and_empty_keys(store: SQLiteMemoryStore) -> None:
+    inserted = store.append_facts(
+        "alice",
+        [
+            {"key": "   ", "value": "東京"},
+            {"key": "趣味", "value": "不明"},
+            {"key": "仕事", "value": "エンジニア"},
+        ],
+    )
+    assert inserted == 1
+    assert [(b["key"], b["value"]) for b in store.get_buffer("alice")] == [("仕事", "エンジニア")]
+    assert store.append_facts("alice", [{"key": "趣味", "value": "unknown"}]) == 0
