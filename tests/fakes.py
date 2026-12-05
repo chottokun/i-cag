@@ -20,6 +20,10 @@ class FakeLlamaSlotClient:
         extract_facts: list[dict[str, str]] | None = None,
         extract_raw_reply: str | None = None,
         consolidate_output: dict[str, Any] | Callable[[str], dict[str, Any]] | None = None,
+        doc_snapshot_size_fn: Callable[[str], int] | None = None,
+        fail_doc_prefill: bool = False,
+        fail_chat_slot_restore: bool = False,
+        simulate_lcp_cache: bool = False,
     ) -> None:
         self.snapshot_dir = snapshot_dir
         self.fail_consolidate_json = fail_consolidate_json
@@ -28,6 +32,12 @@ class FakeLlamaSlotClient:
         self.extract_facts = extract_facts
         self.extract_raw_reply = extract_raw_reply
         self.consolidate_output = consolidate_output
+        self.doc_snapshot_size_fn = doc_snapshot_size_fn
+        self.fail_doc_prefill = fail_doc_prefill
+        self.fail_chat_slot_restore = fail_chat_slot_restore
+        self.simulate_lcp_cache = simulate_lcp_cache
+        self.chat_slot_prompt: str = ""
+        self.saved_prompts: dict[str, str] = {}
         self.calls: list[dict[str, Any]] = []
         self.slot_actions: list[tuple[str, dict[str, Any]]] = []
         self.closed = False
@@ -49,8 +59,21 @@ class FakeLlamaSlotClient:
 
     async def chat_slot_action(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         self.slot_actions.append((action, payload or {}))
-        if action == "save" and payload and payload.get("filename"):
-            (self.snapshot_dir / payload["filename"]).write_bytes(b"FAKE_KV_SNAPSHOT")
+        if action == "erase":
+            self.chat_slot_prompt = ""
+        elif action == "save" and payload and payload.get("filename"):
+            fname = str(payload["filename"])
+            if self.doc_snapshot_size_fn is not None and fname.startswith("doc_"):
+                size = max(1, self.doc_snapshot_size_fn(self.chat_slot_prompt))
+                (self.snapshot_dir / fname).write_bytes(b"K" * size)
+            else:
+                (self.snapshot_dir / fname).write_bytes(b"FAKE_KV_SNAPSHOT")
+            self.saved_prompts[fname] = self.chat_slot_prompt
+        elif action == "restore" and payload and payload.get("filename"):
+            if self.fail_chat_slot_restore:
+                raise RuntimeError("simulated chat_slot restore failure")
+            fname = str(payload["filename"])
+            self.chat_slot_prompt = self.saved_prompts.get(fname, "")
         return {"ok": True}
 
     async def complete(
@@ -143,12 +166,25 @@ class FakeLlamaSlotClient:
             }
 
         # 3) Chat completion on CHAT_SLOT
+        if self.fail_doc_prefill and sys_msg.endswith("(knowledge standby)"):
+            raise RuntimeError("simulated doc prefill failure")
+        if self.simulate_lcp_cache:
+            lcp = 0
+            for a, b in zip(self.chat_slot_prompt, sys_msg, strict=False):
+                if a != b:
+                    break
+                lcp += 1
+            self.chat_slot_prompt = sys_msg
+            timings = {"cache_n": lcp, "prompt_n": max(1, len(sys_msg) - lcp)}
+        else:
+            self.chat_slot_prompt = sys_msg
+            timings = {"cache_n": 128, "prompt_n": 24}
         reply = self.chat_reply if self.chat_reply is not None else f"承知しました。記憶を参照して回答します。(sys_len={len(sys_msg)})"
         return {
             "id": "chat-1",
             "object": "chat.completion",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
-            "timings": {"cache_n": 128, "prompt_n": 24},
+            "timings": timings,
         }
 
     async def stream_chat(
