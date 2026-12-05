@@ -6,6 +6,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from cag_gateway.main import create_app
+from cag_gateway.memory import EXTRACT_MAX_TOKENS, EXTRACTOR_PROMPT
 from tests.fakes import FakeLlamaSlotClient, make_config
 
 
@@ -28,13 +29,18 @@ def test_slot_separation_and_user_only_extraction(tmp_path: Path) -> None:
         assert body["x_cag_meta"]["chat_slot"] == 0
         assert body["x_cag_meta"]["extract_slot"] == 1
         assert len(body["x_cag_meta"]["extracted_facts"]) == 2
+        assert body["x_cag_meta"]["backstop_corrections"] == []
+        assert body["x_cag_meta"]["backstop_flags_recorded"] == 0
+        assert body["x_cag_meta"]["backstop_flags_dropped"] == []
         assert body["x_cag_meta"]["dream_triggered"] is None
 
         # Verify strict slot assignment & that assistant reply was NEVER passed to extractor
         chat_calls = [c for c in fake.calls if "JSON抽出器" not in c["messages"][0]["content"]]
         ext_calls = [c for c in fake.calls if "JSON抽出器" in c["messages"][0]["content"]]
         assert all(c["slot"] == 0 and c["cache_prompt"] is True for c in chat_calls)
-        assert all(c["slot"] == 1 and c["cache_prompt"] is True for c in ext_calls)
+        assert all(c["slot"] == 1 and c["cache_prompt"] is True and c["max_tokens"] == EXTRACT_MAX_TOKENS for c in ext_calls)
+        assert ext_calls[0]["messages"][0]["content"] == EXTRACTOR_PROMPT
+        assert "現在の記憶:" in ext_calls[0]["messages"][-1]["content"]
         assert "アシスタント応答" not in ext_calls[0]["messages"][-1]["content"]
 
 

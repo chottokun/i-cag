@@ -8,7 +8,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cag_gateway.main import create_app
-from cag_gateway.memory import JUDGE_DELIMITER, MemoryEngine
+from cag_gateway.memory import EXTRACT_MAX_TOKENS, EXTRACTOR_PROMPT, JUDGE_DELIMITER, MemoryEngine
+from cag_gateway.scheduler import DreamScheduler
 from cag_gateway.store import SQLiteMemoryStore
 from tests.fakes import FakeLlamaSlotClient, make_config
 
@@ -399,3 +400,398 @@ def test_correction_flags_evidence_text_migration_is_idempotent(tmp_path: Path) 
     # Second init is idempotent
     store2 = SQLiteMemoryStore(db_path=db_path, snapshot_dir=tmp_path / "snap")
     assert len(store2.list_pending_flags("alice")) == 1
+
+
+# --- Task 1: get_effective_state & same_turn_flags unit tests ---
+
+
+def test_get_effective_state_combines_hot_buffer_and_pending_flags(store: SQLiteMemoryStore) -> None:
+    store.commit_dream_result("alice", {"居住地": "東京", "ペット": "猫"}, [], trigger="t", mode="m", merged_buf_items=0)
+    store.append_facts("alice", [{"key": "趣味", "value": "茶"}, {"key": "居住地", "value": "横浜"}])
+    store.record_correction_flags(
+        "alice",
+        [
+            {"key": "ペット", "action": "retract"},
+            {"key": "趣味", "action": "replace", "value": "コーヒー"},
+        ],
+    )
+    assert store.get_effective_state("alice") == {"居住地": "横浜", "趣味": "コーヒー"}
+
+
+def test_record_correction_flags_same_turn_duplicate_and_conflict(store: SQLiteMemoryStore) -> None:
+    store.commit_dream_result(
+        "alice",
+        {"居住地": "東京", "ペット": "猫", "趣味": "茶"},
+        [],
+        trigger="t",
+        mode="m",
+        merged_buf_items=0,
+    )
+    # Simulate trailing_judgment already recorded 居住地=replace(大阪) and ペット=retract
+    store.record_correction_flags(
+        "alice",
+        [
+            {"key": "居住地", "action": "replace", "value": "大阪"},
+            {"key": "ペット", "action": "retract"},
+        ],
+        source="trailing_judgment",
+    )
+    same_turn = {"居住地": ("replace", "大阪"), "ペット": ("retract", None)}
+
+    res = store.record_correction_flags(
+        "alice",
+        [
+            {"key": "居住地", "action": "replace", "value": "大阪"},  # same_turn_duplicate
+            {"key": "ペット", "action": "retract"},  # same_turn_duplicate
+            {"key": "趣味", "action": "replace", "value": "コーヒー"},  # different key -> recorded
+        ],
+        source="extract_backstop",
+        same_turn_flags=same_turn,
+    )
+    assert res["recorded"] == 1
+    assert res["dropped"] == [
+        {"key": "居住地", "action": "replace", "reason": "same_turn_duplicate"},
+        {"key": "ペット", "action": "retract", "reason": "same_turn_duplicate"},
+    ]
+
+    # Conflicts on same turn: replace V1 vs replace V2, replace V1 vs retract, retract vs replace V1
+    res_conflict = store.record_correction_flags(
+        "alice",
+        [
+            {"key": "居住地", "action": "replace", "value": "大阪市"},
+            {"key": "居住地", "action": "retract"},
+            {"key": "ペット", "action": "replace", "value": "犬"},
+        ],
+        source="extract_backstop",
+        same_turn_flags=same_turn,
+    )
+    assert res_conflict["recorded"] == 0
+    assert res_conflict["dropped"] == [
+        {"key": "居住地", "action": "replace", "reason": "same_turn_conflict"},
+        {"key": "居住地", "action": "retract", "reason": "same_turn_conflict"},
+        {"key": "ペット", "action": "replace", "reason": "same_turn_conflict"},
+    ]
+
+
+# --- Viewpoint (a): Backstop rescue when trailing judgment is missing or malformed ---
+
+
+async def test_backstop_rescues_missing_and_malformed_trailing_judgment(tmp_path: Path) -> None:
+    for bad_reply in ("大阪に引っ越しました。猫はもういません。", f"了解です。\n{JUDGE_DELIMITER}\n{{broken"):
+        sub = tmp_path / ("missing" if "<<<" not in bad_reply else "broken")
+        cfg = make_config(sub, idle_dream_sec=0.0)
+        store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+        store.commit_dream_result(
+            "alice",
+            {"居住地": "東京", "ペット": "猫のソラ"},
+            [],
+            trigger="t",
+            mode="m",
+            merged_buf_items=0,
+        )
+        fake = FakeLlamaSlotClient(
+            cfg.snapshot_dir,
+            chat_reply=bad_reply,
+            extract_facts=[{"key": "居住地", "value": "大阪"}],
+            extract_corrections=[
+                {"key": "居住地", "action": "replace", "value": "大阪"},
+                {"key": "ペット", "action": "retract"},
+            ],
+        )
+        eng = MemoryEngine(cfg, store, fake)
+
+        res = await eng.chat("alice", [{"role": "user", "content": "大阪に引っ越しました。猫はもう飼っていません。"}])
+        meta = res["x_cag_meta"]
+        assert meta["backstop_flags_recorded"] == 2
+        assert meta["backstop_flags_dropped"] == []
+        assert len(meta["backstop_corrections"]) == 2
+
+        flags = store.list_pending_flags("alice")
+        assert len(flags) == 2
+        assert all(f["source"] == "extract_backstop" for f in flags)
+        assert all(f["evidence_text"] == "大阪に引っ越しました。猫はもう飼っていません。" for f in flags)
+
+        # Dreaming applies both flags (replace + retract) and clears pending_flags
+        await eng.dream_compact("alice", trigger="manual")
+        hot = store.get_hot_base("alice")
+        assert hot["居住地"] == "大阪"
+        assert "ペット" not in hot
+        assert store.has_pending_flags("alice") is False
+
+
+# --- Viewpoint (b): Suppress false flags on non-correction turns ---
+
+
+async def test_backstop_suppresses_false_flags_on_non_correction_turns(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path, idle_dream_sec=0.0)
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    store.commit_dream_result("alice", {"居住地": "東京"}, [], trigger="t", mode="m", merged_buf_items=0)
+    fake = FakeLlamaSlotClient(cfg.snapshot_dir, chat_reply="はい、そうなんですね。")
+    eng = MemoryEngine(cfg, store, fake)
+
+    # 1. Chitchat turn (corrections: [])
+    res1 = await eng.chat("alice", [{"role": "user", "content": "今日はいい天気ですね。"}])
+    assert res1["x_cag_meta"]["backstop_flags_recorded"] == 0
+    assert store.has_pending_flags("alice") is False
+
+    # 2. Erroneous replace/retract on absent key -> dropped as key_absent
+    fake.extract_corrections = [
+        {"key": "車", "action": "replace", "value": "プリウス"},
+        {"key": "バイク", "action": "retract"},
+    ]
+    res2 = await eng.chat("alice", [{"role": "user", "content": "プリウスを買いました。"}])
+    assert res2["x_cag_meta"]["backstop_flags_recorded"] == 0
+    assert res2["x_cag_meta"]["backstop_flags_dropped"] == [
+        {"key": "車", "action": "replace", "reason": "key_absent"},
+        {"key": "バイク", "action": "retract", "reason": "key_absent"},
+    ]
+    assert store.has_pending_flags("alice") is False
+
+    # 3. Replace with same value -> dropped as same_value
+    fake.extract_corrections = [{"key": "居住地", "action": "replace", "value": "東京"}]
+    res3 = await eng.chat("alice", [{"role": "user", "content": "東京に住んでいます。"}])
+    assert res3["x_cag_meta"]["backstop_flags_recorded"] == 0
+    assert res3["x_cag_meta"]["backstop_flags_dropped"] == [
+        {"key": "居住地", "action": "replace", "reason": "same_value"},
+    ]
+
+    # 4. Open WebUI meta task & whitespace -> extractor LLM not called
+    fake.calls.clear()
+    res4 = await eng.chat("alice", [{"role": "user", "content": "### Task: Generate title"}])
+    assert res4["x_cag_meta"]["backstop_flags_recorded"] == 0
+    ext_calls = [c for c in fake.calls if "JSON抽出器" in c["messages"][0]["content"]]
+    assert ext_calls == []
+
+    fake.calls.clear()
+    res5 = await eng.chat("alice", [{"role": "user", "content": "   "}])
+    assert res5["x_cag_meta"]["backstop_flags_recorded"] == 0
+    ext_calls2 = [c for c in fake.calls if "JSON抽出器" in c["messages"][0]["content"]]
+    assert ext_calls2 == []
+
+
+# --- Viewpoint (c): Deduplication and conflict handling with trailing judgment ---
+
+
+async def test_backstop_and_trailing_judgment_dedup_conflict_and_same_second_turns(tmp_path: Path) -> None:
+    fixed_clock = ["2026-12-05T00:00:00Z"]
+    cfg = make_config(tmp_path, idle_dream_sec=0.0)
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    store.commit_dream_result(
+        "alice",
+        {"居住地": "東京", "ペット": "猫", "趣味": "茶"},
+        [],
+        trigger="t",
+        mode="m",
+        merged_buf_items=0,
+    )
+    fake = FakeLlamaSlotClient(cfg.snapshot_dir)
+    eng = MemoryEngine(cfg, store, fake, now_fn=lambda: fixed_clock[0])
+
+    # 1 & 2 & 3: Turn 1: trailing_judgment records 居住地=replace(大阪) and ペット=retract;
+    # backstop emits exact match for ペット, conflict for 居住地 (大阪市), and rescue for 趣味 (コーヒー)
+    fake.chat_reply = (
+        f"了解です。\n{JUDGE_DELIMITER}\n"
+        '{"corrections": [{"key": "居住地", "action": "replace", "value": "大阪"}, {"key": "ペット", "action": "retract"}]}'
+    )
+    fake.extract_corrections = [
+        {"key": "居住地", "action": "replace", "value": "大阪市"},
+        {"key": "ペット", "action": "retract"},
+        {"key": "趣味", "action": "replace", "value": "コーヒー"},
+    ]
+    res1 = await eng.chat("alice", [{"role": "user", "content": "大阪に引っ越し、ペットは手放し、趣味はコーヒーです。"}])
+    assert res1["x_cag_meta"]["backstop_flags_recorded"] == 1
+    assert res1["x_cag_meta"]["backstop_flags_dropped"] == [
+        {"key": "居住地", "action": "replace", "reason": "same_turn_conflict"},
+        {"key": "ペット", "action": "retract", "reason": "same_turn_duplicate"},
+    ]
+    flags = store.list_pending_flags("alice")
+    by_key = {f["key"]: f for f in flags}
+    assert by_key["居住地"]["value"] == "大阪"
+    assert by_key["居住地"]["source"] == "trailing_judgment"
+    assert by_key["ペット"]["action"] == "retract"
+    assert by_key["ペット"]["source"] == "trailing_judgment"
+    assert by_key["趣味"]["value"] == "コーヒー"
+    assert by_key["趣味"]["source"] == "extract_backstop"
+
+    # 5. Consecutive Turn 2 within the SAME second (now_fn still 2026-12-05T00:00:00Z):
+    # backstop updating 居住地 -> 名古屋 must NOT be blocked by Turn 1's same_turn_flags
+    fake.chat_reply = "名古屋ですね。"
+    fake.extract_corrections = [{"key": "居住地", "action": "replace", "value": "名古屋"}]
+    res2 = await eng.chat("alice", [{"role": "user", "content": "実は名古屋になりました。"}])
+    assert res2["x_cag_meta"]["backstop_flags_recorded"] == 1
+    assert res2["x_cag_meta"]["backstop_flags_dropped"] == []
+
+    # 4. Trailing judgment dropped by diff gate (same_value) does NOT block backstop retract on same key
+    fake.chat_reply = f'了解。\n{JUDGE_DELIMITER}\n{{"corrections": [{{"key": "居住地", "action": "replace", "value": "名古屋"}}]}}'
+    fake.extract_corrections = [{"key": "居住地", "action": "retract"}]
+    res3 = await eng.chat("alice", [{"role": "user", "content": "居住地は記録しないで。"}])
+    assert res3["x_cag_judgment"]["flags_recorded"] == 0
+    assert res3["x_cag_meta"]["backstop_flags_recorded"] == 1
+
+
+# --- Viewpoint (d): Streaming path ---
+
+
+async def test_stream_backstop_turn_ts_and_pure_retract_idle_dream(tmp_path: Path) -> None:
+    import asyncio
+
+    clock = ["2026-12-05T01:00:00Z"]
+
+    class AdvancingClockStreamLlama(FakeLlamaSlotClient):
+        async def complete(self, messages: list[dict[str, Any]], **kw: Any) -> dict[str, Any]:
+            if "JSON抽出器" in messages[0]["content"]:
+                clock[0] = "2026-12-05T01:00:05Z"
+            return await super().complete(messages, **kw)
+
+    cfg = make_config(tmp_path, idle_dream_sec=0.0)
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    store.commit_dream_result("alice", {"居住地": "東京", "ペット": "猫"}, [], trigger="t", mode="m", merged_buf_items=0)
+    fake = AdvancingClockStreamLlama(
+        cfg.snapshot_dir,
+        extract_facts=[{"key": "居住地", "value": "大阪"}],
+        extract_corrections=[{"key": "居住地", "action": "replace", "value": "大阪"}],
+    )
+    eng = MemoryEngine(cfg, store, fake, now_fn=lambda: clock[0])
+
+    chunks = [c async for c in eng.chat_stream("alice", [{"role": "user", "content": "大阪に引っ越しました。"}])]
+    assert all(JUDGE_DELIMITER.encode() not in c for c in chunks)
+    await eng.wait_background_tasks()
+
+    buf = store.get_buffer("alice")
+    flags = store.list_pending_flags("alice")
+    assert len(buf) == 1
+    assert len(flags) == 1
+    assert flags[0]["source"] == "extract_backstop"
+    assert buf[0]["ts"] == flags[0]["created_at"] == "2026-12-05T01:00:00Z"
+
+    await eng.dream_compact("alice", trigger="manual")
+    assert store.get_hot_base("alice")["居住地"] == "大阪"
+    assert store.has_pending_flags("alice") is False
+
+    # Pure retract in stream with idle_dream_sec=0.05 fires idle Dreaming even when buffer is empty
+    sub2 = tmp_path / "stream_idle"
+    cfg2 = make_config(sub2, idle_dream_sec=0.05)
+    store2 = SQLiteMemoryStore(cfg2.data_dir / "m.db", cfg2.snapshot_dir)
+    store2.commit_dream_result("bob", {"ペット": "猫"}, [], trigger="t", mode="m", merged_buf_items=0)
+    fake2 = FakeLlamaSlotClient(
+        cfg2.snapshot_dir,
+        extract_facts=[],
+        extract_corrections=[{"key": "ペット", "action": "retract"}],
+    )
+    eng2 = MemoryEngine(cfg2, store2, fake2)
+    sched = DreamScheduler(eng2)
+
+    _ = [c async for c in eng2.chat_stream("bob", [{"role": "user", "content": "猫はもう飼っていません。"}])]
+    await eng2.wait_background_tasks()
+    await asyncio.sleep(0.18)
+    await sched.shutdown()
+    assert "ペット" not in store2.get_hot_base("bob")
+    assert store2.has_pending_flags("bob") is False
+
+
+async def test_stream_failure_records_neither_flags_nor_buffer(tmp_path: Path) -> None:
+    class FailingStreamLlama(FakeLlamaSlotClient):
+        async def stream_chat(self, *args: Any, **kwargs: Any):  # type: ignore[override]
+            yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            raise RuntimeError("upstream reset")
+
+    cfg = make_config(tmp_path, idle_dream_sec=0.0)
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    store.commit_dream_result("alice", {"居住地": "東京"}, [], trigger="t", mode="m", merged_buf_items=0)
+    fake = FailingStreamLlama(
+        cfg.snapshot_dir,
+        extract_facts=[{"key": "居住地", "value": "大阪"}],
+        extract_corrections=[{"key": "居住地", "action": "replace", "value": "大阪"}],
+    )
+    eng = MemoryEngine(cfg, store, fake)
+    with pytest.raises(RuntimeError, match="upstream reset"):
+        _ = [c async for c in eng.chat_stream("alice", [{"role": "user", "content": "大阪"}])]
+    await eng.wait_background_tasks()
+    assert store.get_buffer("alice") == []
+    assert store.has_pending_flags("alice") is False
+
+
+# --- Viewpoint (e): Extraction output corruption tolerance ---
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_facts", "expected_corr"),
+    [
+        (
+            '{"facts": [{"key": "居住地", "value": "大阪"}], "corrections": [{"key": "居住地", "action": "rep',
+            [{"key": "居住地", "value": "大阪"}],
+            [],
+        ),
+        (
+            '{"facts": [{"key": "趣味", "value": "茶"}], "corrections": "not_a_list"}',
+            [{"key": "趣味", "value": "茶"}],
+            [],
+        ),
+        (
+            '```json\n{\n  "facts": [{"key": "居住地", "value": "大阪"}],\n  "corrections": [{"key": "居住地", "action": "replace", "value": "大阪"}]\n}\n```',
+            [{"key": "居住地", "value": "大阪"}],
+            [{"key": "居住地", "action": "replace", "value": "大阪"}],
+        ),
+        (
+            '[{"key": "居住地", "value": "東京"}]',
+            [{"key": "居住地", "value": "東京"}],
+            [],
+        ),
+        ("{broken", [], []),
+        ("説明文のみ", [], []),
+        (
+            '{"facts": "broken", "corrections": [{"key": "ペット", "action": "retract"}]}',
+            [],
+            [{"key": "ペット", "action": "retract"}],
+        ),
+    ],
+)
+async def test_parse_extraction_output_and_extract_facts_and_corrections(
+    tmp_path: Path,
+    raw: str,
+    expected_facts: list[dict[str, str]],
+    expected_corr: list[dict[str, Any]],
+) -> None:
+    facts, corr, _warn = MemoryEngine._parse_extraction_output(raw)
+    assert facts == expected_facts
+    assert corr == expected_corr
+
+    cfg = make_config(tmp_path, idle_dream_sec=0.0)
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    fake = FakeLlamaSlotClient(cfg.snapshot_dir, extract_raw_reply=raw)
+    eng = MemoryEngine(cfg, store, fake)
+    got_facts, got_corr, _timings = await eng.extract_facts_and_corrections("テスト発言")
+    assert got_facts == expected_facts
+    assert got_corr == expected_corr
+
+
+# --- Viewpoint (f): Context passing, prompt caching, and self-contamination isolation ---
+
+
+async def test_extractor_receives_pre_turn_effective_state_and_static_prompt(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path, idle_dream_sec=0.0)
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    store.commit_dream_result("alice", {"居住地": "東京", "ペット": "猫"}, [], trigger="t", mode="m", merged_buf_items=0)
+    store.append_facts("alice", [{"key": "趣味", "value": "茶"}])
+
+    fake = FakeLlamaSlotClient(
+        cfg.snapshot_dir,
+        chat_reply=f'大阪ですね。\n{JUDGE_DELIMITER}\n{{"corrections": [{{"key": "居住地", "action": "replace", "value": "大阪"}}]}}',
+    )
+    eng = MemoryEngine(cfg, store, fake)
+    await eng.chat("alice", [{"role": "user", "content": "大阪に引っ越しました。"}])
+
+    ext_calls = [c for c in fake.calls if "JSON抽出器" in c["messages"][0]["content"]]
+    assert len(ext_calls) == 1
+    call = ext_calls[0]
+    assert call["slot"] == cfg.extract_slot
+    assert call["cache_prompt"] is True
+    assert call["max_tokens"] == EXTRACT_MAX_TOKENS
+    assert call["messages"][0]["content"] == EXTRACTOR_PROMPT
+    user_payload = call["messages"][1]["content"]
+    # Pre-turn state (東京, 猫, 茶) must be passed even though trailing judgment already flagged 居住地->大阪
+    assert "- 居住地: 東京" in user_payload
+    assert "- ペット: 猫" in user_payload
+    assert "- 趣味: 茶" in user_payload
+    assert "ユーザー発言: 大阪に引っ越しました。" in user_payload
+    assert "大阪ですね" not in user_payload

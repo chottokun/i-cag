@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 from collections.abc import Iterator
@@ -9,6 +10,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def utc_now_iso() -> str:
@@ -300,6 +303,19 @@ class SQLiteMemoryStore:
         ]
 
     # --- correction flags (trailing-judgment review loop) ---
+    def get_effective_state(self, user_id: str) -> dict[str, str]:
+        """Return the effective memory state: hot_base overridden by append_buffer and pending flags."""
+        uid = sanitize_user_id(user_id)
+        effective: dict[str, str] = dict(self.get_hot_base(uid))
+        for item in self.get_buffer(uid):
+            effective[str(item["key"])] = str(item["value"])
+        for f in self.list_pending_flags(uid):
+            if f["action"] == "retract":
+                effective.pop(f["key"], None)
+            elif f["action"] == "replace" and f["value"]:
+                effective[f["key"]] = f["value"]
+        return effective
+
     def record_correction_flags(
         self,
         user_id: str,
@@ -308,6 +324,7 @@ class SQLiteMemoryStore:
         *,
         evidence_text: str | None = None,
         created_at: str | None = None,
+        same_turn_flags: dict[str, tuple[str, str | None]] | None = None,
     ) -> dict[str, Any]:
         uid = sanitize_user_id(user_id)
         now = created_at or utc_now_iso()
@@ -339,18 +356,27 @@ class SQLiteMemoryStore:
         # state = hot memory overridden by the latest buffer values, with
         # already-pending flags folded in (in order), so sequential
         # corrections across turns are gated against the latest intent.
-        effective: dict[str, str] = dict(self.get_hot_base(uid))
-        for item in self.get_buffer(uid):
-            effective[str(item["key"])] = str(item["value"])
-        for f in self.list_pending_flags(uid):
-            if f["action"] == "retract":
-                effective.pop(f["key"], None)
-            elif f["action"] == "replace" and f["value"]:
-                effective[f["key"]] = f["value"]
+        effective = self.get_effective_state(uid)
         kept = []
         dropped: list[dict[str, Any]] = []
         for row in rows:
             key, action, value = row[1], row[2], row[3]
+            if same_turn_flags is not None and key in same_turn_flags:
+                first_action, first_value = same_turn_flags[key]
+                if (action, value) == (first_action, first_value):
+                    dropped.append({"key": key, "action": action, "reason": "same_turn_duplicate"})
+                else:
+                    dropped.append({"key": key, "action": action, "reason": "same_turn_conflict"})
+                    logger.info(
+                        "correction_flag same_turn_conflict user=%s key=%s first=(%s, %r) backstop=(%s, %r)",
+                        uid,
+                        key,
+                        first_action,
+                        first_value,
+                        action,
+                        value,
+                    )
+                continue
             cur = effective.get(key)
             if cur is None:
                 dropped.append({"key": key, "action": action, "reason": "key_absent"})
