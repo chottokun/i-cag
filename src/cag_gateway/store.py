@@ -85,6 +85,7 @@ class SQLiteMemoryStore:
         try:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
             with conn:
                 yield conn
         finally:
@@ -146,6 +147,34 @@ class SQLiteMemoryStore:
                     applied_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_correction_flags_user ON correction_flags (user_id, status, id);
+
+                CREATE TABLE IF NOT EXISTS knowledge_docs (
+                    doc_id TEXT PRIMARY KEY,
+                    content TEXT NOT NULL,
+                    prefix_hash TEXT NOT NULL,
+                    snapshot_filename TEXT,
+                    snapshot_bytes INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'ready',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS knowledge_mounts (
+                    scope_type TEXT NOT NULL,
+                    scope_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    mounted_at TEXT NOT NULL,
+                    PRIMARY KEY (scope_type, scope_id),
+                    FOREIGN KEY (doc_id) REFERENCES knowledge_docs(doc_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_knowledge_mounts_doc ON knowledge_mounts (doc_id);
+
+                CREATE TABLE IF NOT EXISTS user_snapshot_meta (
+                    user_id TEXT PRIMARY KEY,
+                    doc_id TEXT,
+                    doc_prefix_hash TEXT,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(correction_flags)").fetchall()}
@@ -157,6 +186,12 @@ class SQLiteMemoryStore:
 
     def snapshot_path(self, user_id: str) -> Path:
         return self.snapshot_dir / self.snapshot_name(user_id)
+
+    def doc_snapshot_name(self, doc_id: str, prefix_hash: str) -> str:
+        return f"doc_{doc_id}_{prefix_hash[:16]}.bin"
+
+    def doc_snapshot_path(self, doc_id: str, prefix_hash: str) -> Path:
+        return self.snapshot_dir / self.doc_snapshot_name(doc_id, prefix_hash)
 
     def get_hot_base(self, user_id: str) -> dict[str, str]:
         uid = sanitize_user_id(user_id)
@@ -608,3 +643,232 @@ class SQLiteMemoryStore:
                 status_updates,
             )
         return applied, skipped
+
+    # ------------------------------------------------------------------
+    # Knowledge document registry, mounts, and user snapshot metadata
+    # ------------------------------------------------------------------
+
+    def upsert_doc(
+        self,
+        doc_id: str,
+        content: str,
+        prefix_hash: str,
+        snapshot_filename: str | None,
+        snapshot_bytes: int,
+        status: str = "ready",
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT created_at FROM knowledge_docs WHERE doc_id = ?",
+                (doc_id,),
+            ).fetchone()
+            created_at = existing["created_at"] if existing is not None else now
+            conn.execute(
+                """
+                INSERT INTO knowledge_docs (
+                    doc_id, content, prefix_hash, snapshot_filename,
+                    snapshot_bytes, status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(doc_id) DO UPDATE SET
+                    content = excluded.content,
+                    prefix_hash = excluded.prefix_hash,
+                    snapshot_filename = excluded.snapshot_filename,
+                    snapshot_bytes = excluded.snapshot_bytes,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (doc_id, content, prefix_hash, snapshot_filename, snapshot_bytes, status, created_at, now),
+            )
+        doc = self.get_doc(doc_id)
+        assert doc is not None
+        return doc
+
+    def get_doc(self, doc_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT doc_id, content, prefix_hash, snapshot_filename,
+                       snapshot_bytes, status, created_at, updated_at
+                FROM knowledge_docs
+                WHERE doc_id = ?
+                """,
+                (doc_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_docs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT doc_id, LENGTH(content) AS content_chars, prefix_hash,
+                       snapshot_filename, snapshot_bytes, status, created_at, updated_at
+                FROM knowledge_docs
+                ORDER BY created_at ASC, doc_id ASC
+                """
+            ).fetchall()
+            mount_rows = conn.execute(
+                """
+                SELECT doc_id, scope_id
+                FROM knowledge_mounts
+                WHERE scope_type = 'user'
+                ORDER BY scope_id ASC
+                """
+            ).fetchall()
+        mounts_by_doc: dict[str, list[str]] = {}
+        for m in mount_rows:
+            mounts_by_doc.setdefault(m["doc_id"], []).append(m["scope_id"])
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["mounted_users"] = mounts_by_doc.get(r["doc_id"], [])
+            result.append(item)
+        return result
+
+    def delete_doc(self, doc_id: str, *, cascade_mounts: bool = False) -> bool:
+        with self._connect() as conn:
+            if cascade_mounts:
+                conn.execute("DELETE FROM knowledge_mounts WHERE doc_id = ?", (doc_id,))
+            cur = conn.execute("DELETE FROM knowledge_docs WHERE doc_id = ?", (doc_id,))
+        return cur.rowcount > 0
+
+    def total_doc_snapshot_bytes(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COALESCE(SUM(snapshot_bytes), 0) AS total FROM knowledge_docs").fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def set_mount(self, user_id: str, doc_id: str, *, scope_type: str = "user") -> dict[str, Any]:
+        uid = sanitize_user_id(user_id)
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO knowledge_mounts (scope_type, scope_id, doc_id, mounted_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(scope_type, scope_id) DO UPDATE SET
+                    doc_id = excluded.doc_id,
+                    mounted_at = excluded.mounted_at
+                """,
+                (scope_type, uid, doc_id, now),
+            )
+        return {
+            "scope_type": scope_type,
+            "scope_id": uid,
+            "doc_id": doc_id,
+            "mounted_at": now,
+        }
+
+    def get_mount(self, user_id: str, *, scope_type: str = "user") -> dict[str, Any] | None:
+        uid = sanitize_user_id(user_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT scope_type, scope_id, doc_id, mounted_at
+                FROM knowledge_mounts
+                WHERE scope_type = ? AND scope_id = ?
+                """,
+                (scope_type, uid),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_mounted_doc(self, user_id: str, *, scope_type: str = "user") -> dict[str, Any] | None:
+        uid = sanitize_user_id(user_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT d.doc_id, d.content, d.prefix_hash, d.snapshot_filename,
+                       d.snapshot_bytes, d.status, d.created_at, d.updated_at,
+                       m.mounted_at
+                FROM knowledge_mounts m
+                JOIN knowledge_docs d ON m.doc_id = d.doc_id
+                WHERE m.scope_type = ? AND m.scope_id = ?
+                """,
+                (scope_type, uid),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_mounts(self, *, scope_type: str = "user") -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.scope_id AS user_id, m.doc_id, m.mounted_at,
+                       d.prefix_hash, d.status AS snapshot_status
+                FROM knowledge_mounts m
+                JOIN knowledge_docs d ON m.doc_id = d.doc_id
+                WHERE m.scope_type = ?
+                ORDER BY m.mounted_at ASC, m.scope_id ASC
+                """,
+                (scope_type,),
+            ).fetchall()
+        return [
+            {
+                "user_id": r["user_id"],
+                "mounted": True,
+                "doc_id": r["doc_id"],
+                "prefix_hash": r["prefix_hash"],
+                "snapshot_status": r["snapshot_status"],
+                "mounted_at": r["mounted_at"],
+            }
+            for r in rows
+        ]
+
+    def list_users_mounting_doc(self, doc_id: str, *, scope_type: str = "user") -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT scope_id
+                FROM knowledge_mounts
+                WHERE scope_type = ? AND doc_id = ?
+                ORDER BY scope_id ASC
+                """,
+                (scope_type, doc_id),
+            ).fetchall()
+        return [str(r["scope_id"]) for r in rows]
+
+    def delete_mount(self, user_id: str, *, scope_type: str = "user") -> str | None:
+        uid = sanitize_user_id(user_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT doc_id FROM knowledge_mounts WHERE scope_type = ? AND scope_id = ?",
+                (scope_type, uid),
+            ).fetchone()
+            if row is None:
+                return None
+            doc_id = str(row["doc_id"])
+            conn.execute(
+                "DELETE FROM knowledge_mounts WHERE scope_type = ? AND scope_id = ?",
+                (scope_type, uid),
+            )
+            return doc_id
+
+    def get_user_snapshot_meta(self, user_id: str) -> dict[str, Any] | None:
+        uid = sanitize_user_id(user_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT user_id, doc_id, doc_prefix_hash, updated_at FROM user_snapshot_meta WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def upsert_user_snapshot_meta(self, user_id: str, doc_key: tuple[str, str] | None) -> None:
+        uid = sanitize_user_id(user_id)
+        doc_id, doc_prefix_hash = doc_key if doc_key is not None else (None, None)
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_snapshot_meta (user_id, doc_id, doc_prefix_hash, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    doc_id = excluded.doc_id,
+                    doc_prefix_hash = excluded.doc_prefix_hash,
+                    updated_at = excluded.updated_at
+                """,
+                (uid, doc_id, doc_prefix_hash, now),
+            )
+
+    def delete_user_snapshot_meta(self, user_id: str) -> None:
+        uid = sanitize_user_id(user_id)
+        with self._connect() as conn:
+            conn.execute("DELETE FROM user_snapshot_meta WHERE user_id = ?", (uid,))
