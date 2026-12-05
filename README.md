@@ -37,6 +37,7 @@ flowchart LR
 - **ハイブリッド Dreaming + Cold RAG 蓄積**:
   - 会話中は `append_buffer` への追記のみで待ち時間を発生させません（`overflow_policy: "defer_to_idle_or_batch"` 時）。
   - アイドル検知（デフォルト 15 分）、夜間バッチ（`POST /admin/dream_all`）、または上限超過時の即時整理（`overflow_policy: "dream_now"`）で LLM による表記揺れ統合・矛盾削除・優先度剪定を実行します。統合指示文の KV キャッシュを prefix スナップショット（`dream_prefix_<hash>.bin`）として作り置きして再利用し、指示変更時はハッシュの変化で自動再生成します。
+  - LLM 出力が構造的根拠なく既存の記憶を降格・消失させた場合は、降格プッシュバックガードが対象キーのみを復元して `demotion_blocked` を記録します。また、`append_buffer` と pending 訂正フラグが空かつ `max_hot_keys` 以内のときは統合をスキップ（`mode: "skipped_empty"`）し、不要な LLM 呼び出しや KV キャッシュ破棄を防ぎます（`POST /admin/dream_all` の `{"force": true}` 時を除く）。
   - LLM 出力が不正な場合でも決定論的フォールバックが動作し、`max_hot_keys` を超えた記憶は SQLite の `cold_rag_archive` へ退避蓄積されます。
 - **SQLite (WAL モード) 永続化**: 異常終了に強く、将来の RAG 検索（FTS5 / ベクトル検索等）へ拡張しやすい構成です。
 

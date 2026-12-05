@@ -60,7 +60,7 @@ class DreamScheduler:
 
         results: list[dict[str, Any]] = []
         for uid in users:
-            results.append(await self.engine.dream_compact(uid, trigger="nightly_batch"))
+            results.append(await self.engine.dream_compact(uid, trigger="nightly_batch", force=force))
         return results
 
     async def shutdown(self) -> None:

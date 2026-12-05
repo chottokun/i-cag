@@ -589,8 +589,10 @@ class SQLiteMemoryStore:
                 continue
             if f["action"] == "retract":
                 new_base.pop(key, None)
+                demoted[:] = [d for d in demoted if d.get("key") != key]
             elif f["action"] == "replace" and f["value"]:
                 new_base[key] = f["value"]
+                demoted[:] = [d for d in demoted if d.get("key") != key]
             else:
                 skipped.append({"key": key, "action": f["action"], "reason": "invalid_flag"})
                 status_updates.append(("superseded", None, f["id"]))
