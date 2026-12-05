@@ -6,6 +6,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
+from urllib.parse import unquote
 
 import httpx
 import uvicorn
@@ -25,9 +26,9 @@ from .knowledge import (
     validate_doc_id,
 )
 from .llama_client import LlamaSlotClient
-from .memory import MemoryEngine
+from .memory import MemoryEngine, sanitize_speaker_name
 from .scheduler import DreamScheduler
-from .store import SQLiteMemoryStore, sanitize_user_id
+from .store import SQLiteMemoryStore, sanitize_channel_id, sanitize_user_id
 
 
 class ChatMessage(BaseModel):
@@ -54,6 +55,7 @@ class ConfigUpdateRequest(BaseModel):
     idle_dream_sec: float | None = Field(default=None, ge=0.0)
     max_hot_keys: int | None = Field(default=None, ge=1)
     max_buffer_items: int | None = Field(default=None, ge=1)
+    mix_user_memory_in_channel: bool | None = None
 
 
 class BatchDreamRequest(BaseModel):
@@ -265,8 +267,12 @@ def create_app(
     async def chat_completions(
         req: ChatCompletionRequest,
         x_user_id: str | None = Header(default=None),
+        x_channel_id: str | None = Header(default=None),
+        x_speaker_name: str | None = Header(default=None),
     ) -> Any:
         uid = x_user_id or req.user or "default_user"
+        cid = sanitize_channel_id(x_channel_id)
+        speaker = sanitize_speaker_name(unquote(x_speaker_name)) if x_speaker_name else None
         msgs = [{"role": m.role, "content": m.content} for m in req.messages]
         extra: dict[str, Any] = {}
         if req.top_p is not None:
@@ -284,6 +290,8 @@ def create_app(
                     max_tokens=effective_max_tokens,
                     temperature=req.temperature,
                     extra_params=extra,
+                    channel_id=cid,
+                    speaker_name=speaker,
                 ),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -295,11 +303,16 @@ def create_app(
             max_tokens=effective_max_tokens,
             temperature=req.temperature,
             extra_params=extra,
+            channel_id=cid,
+            speaker_name=speaker,
         )
 
     @app.get("/admin/memory/{user_id}", dependencies=[Depends(verify_api_key)])
     async def get_memory(user_id: str) -> dict[str, Any]:
+        uid = sanitize_user_id(user_id)
         return {
+            "scope_type": "user",
+            "scope_id": uid,
             "hot_base": store.get_hot_base(user_id),
             "buffer": store.get_buffer(user_id),
             "cold_rag": store.get_cold_rag(user_id),
@@ -344,12 +357,70 @@ def create_app(
                 cfg.max_hot_keys = req.max_hot_keys
             if req.max_buffer_items is not None:
                 cfg.max_buffer_items = req.max_buffer_items
+            if req.mix_user_memory_in_channel is not None and req.mix_user_memory_in_channel != cfg.mix_user_memory_in_channel:
+                cfg.mix_user_memory_in_channel = req.mix_user_memory_in_channel
+                engine.invalidate_all_channel_caches_unlocked()
         return {
             "overflow_policy": cfg.overflow_policy,
             "idle_dream_sec": cfg.idle_dream_sec,
             "max_hot_keys": cfg.max_hot_keys,
             "max_buffer_items": cfg.max_buffer_items,
+            "mix_user_memory_in_channel": cfg.mix_user_memory_in_channel,
         }
+
+    def _require_channel_id(channel_id: str) -> str:
+        cid = sanitize_channel_id(channel_id)
+        if cid is None:
+            raise HTTPException(status_code=422, detail="Invalid channel_id")
+        return cid
+
+    @app.get("/admin/channels", dependencies=[Depends(verify_api_key)])
+    async def list_channels() -> dict[str, Any]:
+        channels = [
+            {
+                "channel_id": cid,
+                "hot_keys_count": len(store.get_hot_base(cid, scope_type="channel")),
+                "buffer_len": len(store.get_buffer(cid, scope_type="channel")),
+                "pending_flags_count": len(store.list_pending_flags(cid, scope_type="channel")),
+            }
+            for cid in store.list_channels()
+        ]
+        return {"channels": channels}
+
+    @app.get("/admin/channels/{channel_id}/memory", dependencies=[Depends(verify_api_key)])
+    async def get_channel_memory(channel_id: str) -> dict[str, Any]:
+        cid = _require_channel_id(channel_id)
+        return {
+            "scope_type": "channel",
+            "scope_id": cid,
+            "hot_base": store.get_hot_base(cid, scope_type="channel"),
+            "buffer": store.get_buffer(cid, scope_type="channel"),
+            "cold_rag": store.get_cold_rag(cid, scope_type="channel"),
+            "pending_flags": [
+                {
+                    "key": f["key"],
+                    "action": f["action"],
+                    "value": f["value"],
+                    "source": f["source"],
+                    "evidence_text": f["evidence_text"],
+                    "created_at": f["created_at"],
+                }
+                for f in store.list_pending_flags(cid, scope_type="channel")
+            ],
+        }
+
+    @app.get("/admin/channels/{channel_id}/cold_rag.jsonl", dependencies=[Depends(verify_api_key)])
+    async def export_channel_cold_rag(channel_id: str) -> PlainTextResponse:
+        cid = _require_channel_id(channel_id)
+        return PlainTextResponse(
+            store.export_cold_rag_jsonl(cid, scope_type="channel"),
+            media_type="application/x-ndjson",
+        )
+
+    @app.post("/admin/channels/{channel_id}/dream", dependencies=[Depends(verify_api_key)])
+    async def trigger_channel_dream(channel_id: str) -> dict[str, Any]:
+        cid = _require_channel_id(channel_id)
+        return await engine.dream_compact(cid, trigger="manual_endpoint", scope_type="channel")
 
     @app.post("/admin/docs", status_code=201, dependencies=[Depends(verify_api_key)])
     async def create_doc(req: DocCreateRequest) -> dict[str, Any]:
