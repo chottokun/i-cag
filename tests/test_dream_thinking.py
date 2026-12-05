@@ -93,3 +93,26 @@ def test_dream_thinking_from_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     yml = tmp_path / "config.yaml"
     yml.write_text("dream_thinking: false\n", encoding="utf-8")
     assert GatewayConfig.load(yml).dream_thinking is False
+
+
+async def test_dream_timeout_applied_only_to_dream_calls(tmp_path: Path) -> None:
+    engine, fake = _engine(tmp_path, dream_timeout_sec=450.0)
+    await engine.chat("u1", [{"role": "user", "content": "東京に住んでいます。"}])
+    await engine.dream_compact("u1")
+
+    stub_calls = _calls_with_user(fake, "(consolidation standby)")
+    consolidate_calls = _calls_with_user(fake, "現在のホット記憶")
+    extract_calls = [c for c in fake.calls if c["kind"] == "complete" and "JSON抽出器" in c["messages"][0]["content"]]
+    prewarm_calls = _calls_with_user(fake, "記憶を整理しました。")
+    chat_calls = [c for c in _calls_with_user(fake, "東京に住んでいます。") if c["slot"] == engine.config.chat_slot]
+
+    assert len(stub_calls) == 1
+    assert stub_calls[0]["timeout"] == 450.0
+    assert len(consolidate_calls) == 1
+    assert consolidate_calls[0]["timeout"] == 450.0
+    assert len(extract_calls) == 1
+    assert extract_calls[0]["timeout"] is None
+    assert len(prewarm_calls) == 1
+    assert prewarm_calls[0]["timeout"] is None
+    assert len(chat_calls) == 1
+    assert chat_calls[0]["timeout"] is None

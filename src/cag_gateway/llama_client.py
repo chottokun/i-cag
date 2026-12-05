@@ -45,6 +45,7 @@ class LlamaSlotClient:
         max_tokens: int,
         temperature: float,
         extra_params: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         """Single entry point for non-streaming completions; forces explicit slot assignment."""
         self._validate_slot(slot)
@@ -62,7 +63,10 @@ class LlamaSlotClient:
                 if k not in ("messages", "id_slot", "cache_prompt", "stream"):
                     payload[k] = v
 
-        resp = await self._client.post("/v1/chat/completions", json=payload)
+        if timeout is not None:
+            resp = await self._client.post("/v1/chat/completions", json=payload, timeout=timeout)
+        else:
+            resp = await self._client.post("/v1/chat/completions", json=payload)
         resp.raise_for_status()
         return resp.json()
 

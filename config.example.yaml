@@ -28,3 +28,5 @@ dream_thinking: true
 # 0 = クライアント送信履歴をそのまま使用 / N > 0 = N ターン単位のチェックポイントで窓切り
 history_checkpoint_turns: 0
 request_timeout_sec: 120.0
+# Dreaming 統合・prefix 構築専用のタイムアウト秒数 (think ON の CPU 環境等では必要に応じて引き上げ)
+dream_timeout_sec: 300.0
