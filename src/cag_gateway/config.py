@@ -43,6 +43,7 @@ class GatewayConfig(BaseModel):
     request_timeout_sec: float = Field(default=120.0, gt=0.0)
     doc_snapshot_budget_bytes: int = Field(default=1024 * 1024 * 1024, ge=0)
     doc_prefill_timeout_sec: float = Field(default=300.0, gt=0.0)
+    mix_user_memory_in_channel: bool = Field(default=False)
 
     @model_validator(mode="after")
     def _validate_distinct_slots(self) -> GatewayConfig:
@@ -80,6 +81,7 @@ class GatewayConfig(BaseModel):
             "CAG_REQUEST_TIMEOUT_SEC": ("request_timeout_sec", float),
             "CAG_DOC_SNAPSHOT_BUDGET_BYTES": ("doc_snapshot_budget_bytes", int),
             "CAG_DOC_PREFILL_TIMEOUT_SEC": ("doc_prefill_timeout_sec", float),
+            "CAG_MIX_USER_MEMORY_IN_CHANNEL": ("mix_user_memory_in_channel", _parse_bool),
         }
         for env_key, (field_name, caster) in env_map.items():
             val = os.environ.get(env_key)

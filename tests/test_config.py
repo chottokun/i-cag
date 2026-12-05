@@ -79,3 +79,21 @@ def test_doc_budget_and_prefill_timeout_defaults_and_env_override(tmp_path, monk
     cfg2 = GatewayConfig.load()
     assert cfg2.doc_snapshot_budget_bytes == 4096
     assert cfg2.doc_prefill_timeout_sec == 120.5
+
+
+def test_mix_user_memory_in_channel_default_and_env_override(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("CAG_DATA_DIR", str(tmp_path / "d"))
+    monkeypatch.setenv("CAG_SNAPSHOT_DIR", str(tmp_path / "s"))
+    monkeypatch.delenv("CAG_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("CAG_MIX_USER_MEMORY_IN_CHANNEL", raising=False)
+
+    cfg = GatewayConfig.load()
+    assert cfg.mix_user_memory_in_channel is False
+
+    monkeypatch.setenv("CAG_MIX_USER_MEMORY_IN_CHANNEL", "true")
+    cfg2 = GatewayConfig.load()
+    assert cfg2.mix_user_memory_in_channel is True
+
+    monkeypatch.setenv("CAG_MIX_USER_MEMORY_IN_CHANNEL", "false")
+    cfg3 = GatewayConfig.load()
+    assert cfg3.mix_user_memory_in_channel is False
