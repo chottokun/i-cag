@@ -60,6 +60,7 @@ class FakeLlamaSlotClient:
         max_tokens: int,
         temperature: float,
         extra_params: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         self.calls.append(
             {
@@ -68,6 +69,7 @@ class FakeLlamaSlotClient:
                 "cache_prompt": cache_prompt,
                 "max_tokens": max_tokens,
                 "extra_params": extra_params,
+                "timeout": timeout,
                 "messages": messages,
             }
         )

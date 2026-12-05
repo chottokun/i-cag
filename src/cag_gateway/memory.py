@@ -361,6 +361,7 @@ class MemoryEngine:
             max_tokens=1,
             temperature=0.0,
             extra_params={"chat_template_kwargs": {"enable_thinking": self.config.dream_thinking}},
+            timeout=self.config.dream_timeout_sec,
         )
         await self.llama.slot_action(slot, "save", {"filename": name})
         for stale in self.store.snapshot_dir.glob("dream_prefix_*.bin"):
@@ -394,6 +395,7 @@ class MemoryEngine:
                 max_tokens=1600 if self.config.dream_thinking else 400,
                 temperature=0.0,
                 extra_params={"chat_template_kwargs": {"enable_thinking": self.config.dream_thinking}},
+                timeout=self.config.dream_timeout_sec,
             )
             txt = res["choices"][0]["message"]["content"].strip()
             m = re.search(r"\{.*\}", txt, re.S)

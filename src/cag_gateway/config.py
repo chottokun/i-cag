@@ -37,6 +37,7 @@ class GatewayConfig(BaseModel):
     idle_dream_sec: float = Field(default=900.0, ge=0.0)
     overflow_policy: OverflowPolicy = Field(default="defer_to_idle_or_batch")
     dream_thinking: bool = Field(default=True)
+    dream_timeout_sec: float = Field(default=300.0, gt=0.0)
 
     history_checkpoint_turns: int = Field(default=0, ge=0)
     request_timeout_sec: float = Field(default=120.0, gt=0.0)
@@ -72,6 +73,7 @@ class GatewayConfig(BaseModel):
             "CAG_IDLE_DREAM_SEC": ("idle_dream_sec", float),
             "CAG_OVERFLOW_POLICY": ("overflow_policy", str),
             "CAG_DREAM_THINKING": ("dream_thinking", _parse_bool),
+            "CAG_DREAM_TIMEOUT_SEC": ("dream_timeout_sec", float),
             "CAG_HISTORY_CHECKPOINT_TURNS": ("history_checkpoint_turns", int),
             "CAG_REQUEST_TIMEOUT_SEC": ("request_timeout_sec", float),
         }
