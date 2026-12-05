@@ -11,14 +11,23 @@ import httpx
 import uvicorn
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import __version__
 from .config import GatewayConfig, OverflowPolicy
+from .knowledge import (
+    DocAlreadyExistsError,
+    DocBudgetExceededError,
+    DocInUseError,
+    DocNotFoundError,
+    InvalidDocIdError,
+    normalize_doc_content,
+    validate_doc_id,
+)
 from .llama_client import LlamaSlotClient
 from .memory import MemoryEngine
 from .scheduler import DreamScheduler
-from .store import SQLiteMemoryStore
+from .store import SQLiteMemoryStore, sanitize_user_id
 
 
 class ChatMessage(BaseModel):
@@ -49,6 +58,47 @@ class ConfigUpdateRequest(BaseModel):
 
 class BatchDreamRequest(BaseModel):
     force: bool = False
+
+
+class DocCreateRequest(BaseModel):
+    doc_id: str | None = None
+    content: str
+
+    @field_validator("doc_id")
+    @classmethod
+    def _check_doc_id(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        try:
+            return validate_doc_id(v)
+        except InvalidDocIdError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("content")
+    @classmethod
+    def _check_content(cls, v: str) -> str:
+        return normalize_doc_content(v)
+
+
+class DocUpsertRequest(BaseModel):
+    content: str
+
+    @field_validator("content")
+    @classmethod
+    def _check_content(cls, v: str) -> str:
+        return normalize_doc_content(v)
+
+
+class MountRequest(BaseModel):
+    doc_id: str
+
+    @field_validator("doc_id")
+    @classmethod
+    def _check_doc_id(cls, v: str) -> str:
+        try:
+            return validate_doc_id(v)
+        except InvalidDocIdError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 def create_app(
@@ -98,6 +148,81 @@ def create_app(
                     "message": f"Upstream llama-server request failed: {exc}",
                     "type": "upstream_error",
                     "code": "upstream_error",
+                }
+            },
+        )
+
+    @app.exception_handler(DocBudgetExceededError)
+    async def handle_doc_budget_exceeded(_request: Request, exc: DocBudgetExceededError) -> JSONResponse:
+        return JSONResponse(
+            status_code=507,
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "budget_exceeded",
+                    "code": "doc_snapshot_budget_exceeded",
+                    "details": {
+                        "budget_bytes": exc.budget_bytes,
+                        "used_bytes": exc.used_bytes,
+                        "required_bytes": exc.required_bytes,
+                        "available_bytes": exc.available_bytes,
+                    },
+                }
+            },
+        )
+
+    @app.exception_handler(DocNotFoundError)
+    async def handle_doc_not_found(_request: Request, exc: DocNotFoundError) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "not_found",
+                    "code": "doc_not_found",
+                }
+            },
+        )
+
+    @app.exception_handler(DocAlreadyExistsError)
+    async def handle_doc_already_exists(_request: Request, exc: DocAlreadyExistsError) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "conflict",
+                    "code": "doc_already_exists",
+                }
+            },
+        )
+
+    @app.exception_handler(DocInUseError)
+    async def handle_doc_in_use(_request: Request, exc: DocInUseError) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "conflict",
+                    "code": "doc_in_use",
+                    "details": {
+                        "doc_id": exc.doc_id,
+                        "mounted_users": exc.mounted_users,
+                    },
+                }
+            },
+        )
+
+    @app.exception_handler(InvalidDocIdError)
+    async def handle_invalid_doc_id(_request: Request, exc: InvalidDocIdError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "invalid_request_error",
+                    "code": "invalid_doc_id",
                 }
             },
         )
@@ -225,6 +350,92 @@ def create_app(
             "max_hot_keys": cfg.max_hot_keys,
             "max_buffer_items": cfg.max_buffer_items,
         }
+
+    @app.post("/admin/docs", status_code=201, dependencies=[Depends(verify_api_key)])
+    async def create_doc(req: DocCreateRequest) -> dict[str, Any]:
+        return await engine.register_doc(req.content, doc_id=req.doc_id)
+
+    @app.put("/admin/docs/{doc_id}", dependencies=[Depends(verify_api_key)])
+    async def upsert_doc(doc_id: str, req: DocUpsertRequest) -> dict[str, Any]:
+        return await engine.upsert_doc(doc_id, req.content)
+
+    @app.get("/admin/docs", dependencies=[Depends(verify_api_key)])
+    async def list_docs() -> dict[str, Any]:
+        docs = [
+            {
+                "doc_id": d["doc_id"],
+                "prefix_hash": d["prefix_hash"],
+                "snapshot_status": d["status"],
+                "snapshot_bytes": d["snapshot_bytes"],
+                "content_chars": d["content_chars"],
+                "mounted_users": d["mounted_users"],
+                "created_at": d["created_at"],
+                "updated_at": d["updated_at"],
+            }
+            for d in store.list_docs()
+        ]
+        return {
+            "docs": docs,
+            "budget": engine._budget_summary(),
+        }
+
+    @app.get("/admin/docs/{doc_id}", dependencies=[Depends(verify_api_key)])
+    async def get_doc(doc_id: str) -> dict[str, Any]:
+        validate_doc_id(doc_id)
+        doc = store.get_doc(doc_id)
+        if doc is None:
+            raise DocNotFoundError(doc_id)
+        return {
+            "doc_id": doc["doc_id"],
+            "prefix_hash": doc["prefix_hash"],
+            "snapshot_status": doc["status"],
+            "snapshot_filename": doc["snapshot_filename"],
+            "snapshot_bytes": doc["snapshot_bytes"],
+            "content_chars": len(doc["content"]),
+            "mounted_users": store.list_users_mounting_doc(doc_id),
+            "created_at": doc["created_at"],
+            "updated_at": doc["updated_at"],
+            "content": doc["content"],
+            "budget": engine._budget_summary(),
+        }
+
+    @app.delete("/admin/docs/{doc_id}", dependencies=[Depends(verify_api_key)])
+    async def delete_doc(doc_id: str, force: bool = Query(default=False)) -> dict[str, Any]:
+        return await engine.delete_doc(doc_id, force=force)
+
+    @app.put("/admin/mounts/{user_id}", dependencies=[Depends(verify_api_key)])
+    async def put_mount(user_id: str, req: MountRequest) -> dict[str, Any]:
+        return await engine.mount_doc(user_id, req.doc_id)
+
+    @app.get("/admin/mounts/{user_id}", dependencies=[Depends(verify_api_key)])
+    async def get_mount(user_id: str) -> dict[str, Any]:
+        uid = sanitize_user_id(user_id)
+        mounted = store.get_mounted_doc(uid)
+        if mounted is None:
+            return {
+                "user_id": uid,
+                "mounted": False,
+                "doc_id": None,
+                "prefix_hash": None,
+                "snapshot_status": None,
+                "mounted_at": None,
+            }
+        return {
+            "user_id": uid,
+            "mounted": True,
+            "doc_id": mounted["doc_id"],
+            "prefix_hash": mounted["prefix_hash"],
+            "snapshot_status": mounted["status"],
+            "mounted_at": mounted["mounted_at"],
+        }
+
+    @app.get("/admin/mounts", dependencies=[Depends(verify_api_key)])
+    async def list_mounts() -> dict[str, Any]:
+        return {"mounts": store.list_mounts()}
+
+    @app.delete("/admin/mounts/{user_id}", dependencies=[Depends(verify_api_key)])
+    async def delete_mount(user_id: str) -> dict[str, Any]:
+        return await engine.unmount_doc(user_id)
 
     return app
 
