@@ -1129,9 +1129,7 @@ class MemoryEngine:
                     )
                     _judge["flags_recorded"] = _rec["recorded"]
                     _judge["flags_dropped"] = _rec["dropped"]
-                    new_flags = [
-                        f for f in self.store.list_pending_flags(target_id, scope_type=target_type) if f["id"] not in before_ids
-                    ]
+                    new_flags = [f for f in self.store.list_pending_flags(target_id, scope_type=target_type) if f["id"] not in before_ids]
                     if new_flags:
                         same_turn_flags = {str(f["key"]): (str(f["action"]), f["value"]) for f in new_flags}
             await self.llama.chat_slot_action("save", {"filename": self.store.snapshot_name(uid, channel_id=cid)})
@@ -1342,9 +1340,7 @@ class MemoryEngine:
                     "save",
                     {"filename": self.store.snapshot_name(self.active_user, channel_id=self.active_channel)},
                 )
-                self.store.upsert_user_snapshot_meta(
-                    self.active_user, self.active_doc_key, channel_id=self.active_channel
-                )
+                self.store.upsert_user_snapshot_meta(self.active_user, self.active_doc_key, channel_id=self.active_channel)
             except Exception:
                 logger.warning("Failed to evict active_user=%s snapshot before doc build", self.active_user, exc_info=True)
 
