@@ -7,9 +7,22 @@ import logging
 import re
 import unicodedata
 from collections.abc import AsyncIterator, Callable
-from typing import Any
+from typing import Any, cast
 
 from .config import GatewayConfig
+from .knowledge import (
+    KNOWLEDGE_BLOCK_SEPARATOR,
+    KNOWLEDGE_PREWARM_STUB,
+    DocAlreadyExistsError,
+    DocBudgetExceededError,
+    DocInUseError,
+    DocNotFoundError,
+    generate_doc_id,
+    knowledge_prefix_hash,
+    normalize_doc_content,
+    render_knowledge_prefix,
+    validate_doc_id,
+)
 from .llama_client import LlamaSlotClient
 from .store import SQLiteMemoryStore, sanitize_user_id, utc_now_iso
 
@@ -17,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PERSONA_PROMPT = "あなたは親しみやすく頼りになる日本語の個人向け会話アシスタントです。"
 BOT_SYSTEM_PROMPT = DEFAULT_PERSONA_PROMPT
+_AUTO_KNOWLEDGE = object()
 
 MEMORY_CONTRACT_PROMPT = (
     "### 記憶の利用ルール\n"
@@ -178,6 +192,7 @@ class MemoryEngine:
         self.llama = llama
         self.slot_lock = asyncio.Lock()
         self.active_user: str | None = None
+        self.active_doc_key: tuple[str, str] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._default_persona = self._load_default_persona(config)
         self._last_persona: dict[str, str] = {}
@@ -206,7 +221,7 @@ class MemoryEngine:
         self._on_schedule_idle = on_schedule_idle
         self._on_cancel_idle = on_cancel_idle
 
-    def build_system_prompt(self, user_id: str, persona_header: str | None = None, include_judge: bool = True) -> str:
+    def _build_persona_and_memory_prompt(self, user_id: str, persona_header: str | None = None, include_judge: bool = True) -> str:
         header = (persona_header or "").strip() or self._default_persona
         base = self.store.get_hot_base(user_id)
         buf = self.store.get_buffer(user_id)
@@ -229,6 +244,24 @@ class MemoryEngine:
             parts.append(JUDGE_CONTRACT_PROMPT)
         return "\n".join(parts)
 
+    def build_system_prompt(
+        self,
+        user_id: str,
+        persona_header: str | None = None,
+        include_judge: bool = True,
+        *,
+        knowledge_prefix: str | None | object = _AUTO_KNOWLEDGE,
+    ) -> str:
+        body = self._build_persona_and_memory_prompt(user_id, persona_header=persona_header, include_judge=include_judge)
+        if knowledge_prefix is _AUTO_KNOWLEDGE:
+            mounted = self.store.get_mounted_doc(user_id)
+            resolved_prefix: str | None = render_knowledge_prefix(mounted["content"]) if mounted else None
+        else:
+            resolved_prefix = cast("str | None", knowledge_prefix)
+        if not resolved_prefix:
+            return body
+        return f"{resolved_prefix}{KNOWLEDGE_BLOCK_SEPARATOR}{body}"
+
     def apply_history_checkpoint(self, user_msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Optionally trim history on fixed checkpoint boundaries rather than sliding every turn."""
         n_turns = self.config.history_checkpoint_turns
@@ -240,12 +273,39 @@ class MemoryEngine:
         start = ((len(user_msgs) - 1) // chunk) * chunk
         return user_msgs[start:]
 
-    async def _ensure_chat_slot_for_user(self, uid: str) -> None:
-        if self.active_user != uid:
-            await self.llama.chat_slot_action("erase")
-            if self.store.snapshot_path(uid).exists():
-                await self.llama.chat_slot_action("restore", {"filename": self.store.snapshot_name(uid)})
-            self.active_user = uid
+    async def _ensure_chat_slot_for_user(
+        self,
+        uid: str,
+        mounted_doc: dict[str, Any] | None | object = _AUTO_KNOWLEDGE,
+    ) -> None:
+        resolved_doc = self.store.get_mounted_doc(uid) if mounted_doc is _AUTO_KNOWLEDGE else cast("dict[str, Any] | None", mounted_doc)
+        target_doc_key = (str(resolved_doc["doc_id"]), str(resolved_doc["prefix_hash"])) if resolved_doc else None
+        if self.active_user == uid and self.active_doc_key == target_doc_key:
+            return
+
+        self.active_user = None
+        self.active_doc_key = None
+        await self.llama.chat_slot_action("erase")
+
+        snap_meta = self.store.get_user_snapshot_meta(uid)
+        meta_doc_key = (str(snap_meta["doc_id"]), str(snap_meta["doc_prefix_hash"])) if (snap_meta and snap_meta["doc_id"]) else None
+        if self.store.snapshot_path(uid).exists() and meta_doc_key == target_doc_key:
+            await self.llama.chat_slot_action("restore", {"filename": self.store.snapshot_name(uid)})
+        elif resolved_doc is not None and resolved_doc.get("status") == "ready" and resolved_doc.get("snapshot_filename"):
+            doc_snap_name = str(resolved_doc["snapshot_filename"])
+            if (self.store.snapshot_dir / doc_snap_name).exists():
+                try:
+                    await self.llama.chat_slot_action("restore", {"filename": doc_snap_name})
+                except Exception:
+                    logger.warning(
+                        "Failed to restore doc snapshot %s for user=%s; falling back to uncached prefill",
+                        doc_snap_name,
+                        uid,
+                        exc_info=True,
+                    )
+
+        self.active_user = uid
+        self.active_doc_key = target_doc_key
 
     @staticmethod
     def _format_extractor_user_message(user_msg: str, existing_memory: dict[str, str] | None = None) -> str:
@@ -542,10 +602,34 @@ class MemoryEngine:
             info["demotion_blocked"] = demotion_blocked
 
         # Pre-warm clean hot memory into chat_slot and persist snapshot
+        mounted_doc = self.store.get_mounted_doc(uid)
+        target_doc_key = (str(mounted_doc["doc_id"]), str(mounted_doc["prefix_hash"])) if mounted_doc else None
+        prefix_or_none = render_knowledge_prefix(mounted_doc["content"]) if mounted_doc else None
+        self.active_user = None
+        self.active_doc_key = None
         await self.llama.chat_slot_action("erase")
+        if mounted_doc is not None and mounted_doc.get("status") == "ready" and mounted_doc.get("snapshot_filename"):
+            doc_snap_name = str(mounted_doc["snapshot_filename"])
+            if (self.store.snapshot_dir / doc_snap_name).exists():
+                try:
+                    await self.llama.chat_slot_action("restore", {"filename": doc_snap_name})
+                except Exception:
+                    logger.warning(
+                        "Failed to restore doc snapshot %s during dream pre-warm for user=%s; falling back to uncached pre-warm",
+                        doc_snap_name,
+                        uid,
+                        exc_info=True,
+                    )
         await self.llama.complete(
             messages=[
-                {"role": "system", "content": self.build_system_prompt(uid, persona_header=self._last_persona.get(uid))},
+                {
+                    "role": "system",
+                    "content": self.build_system_prompt(
+                        uid,
+                        persona_header=self._last_persona.get(uid),
+                        knowledge_prefix=prefix_or_none,
+                    ),
+                },
                 {"role": "user", "content": "記憶を整理しました。"},
             ],
             slot=self.config.chat_slot,
@@ -554,7 +638,9 @@ class MemoryEngine:
             temperature=0.0,
         )
         await self.llama.chat_slot_action("save", {"filename": self.store.snapshot_name(uid)})
+        self.store.upsert_user_snapshot_meta(uid, target_doc_key)
         self.active_user = uid
+        self.active_doc_key = target_doc_key
         return info
 
     async def dream_compact(self, user_id: str, trigger: str = "manual", *, force: bool = False) -> dict[str, Any]:
@@ -628,12 +714,26 @@ class MemoryEngine:
             meta["facts_dropped_count"] = facts_dropped_count
         return meta
 
-    def _prepare_messages(self, uid: str, messages: list[dict[str, Any]], include_judge: bool = True) -> tuple[list[dict[str, Any]], str]:
+    def _prepare_messages(
+        self,
+        uid: str,
+        messages: list[dict[str, Any]],
+        include_judge: bool = True,
+        *,
+        mounted_doc: dict[str, Any] | None | object = _AUTO_KNOWLEDGE,
+    ) -> tuple[list[dict[str, Any]], str]:
         persona_parts = [extract_text_content(m.get("content", "")).strip() for m in messages if m.get("role") in ("system", "developer")]
         persona_header = "\n\n".join(p for p in persona_parts if p) or None
         if persona_header is not None:
             self._last_persona[uid] = persona_header
-        sys_prompt = self.build_system_prompt(uid, persona_header=persona_header, include_judge=include_judge)
+        resolved_doc = self.store.get_mounted_doc(uid) if mounted_doc is _AUTO_KNOWLEDGE else cast("dict[str, Any] | None", mounted_doc)
+        knowledge_prefix = render_knowledge_prefix(resolved_doc["content"]) if resolved_doc else None
+        sys_prompt = self.build_system_prompt(
+            uid,
+            persona_header=persona_header,
+            include_judge=include_judge,
+            knowledge_prefix=knowledge_prefix,
+        )
         user_msgs = [m for m in messages if m.get("role") not in ("system", "developer")]
         windowed = self.apply_history_checkpoint(user_msgs)
         last_u = next((extract_text_content(m.get("content", "")) for m in reversed(windowed) if m.get("role") == "user"), "")
@@ -707,8 +807,10 @@ class MemoryEngine:
             if self._on_cancel_idle:
                 self._on_cancel_idle(uid)
             pre_turn_state = self.store.get_effective_state(uid)
-            await self._ensure_chat_slot_for_user(uid)
-            req_msgs, last_u = self._prepare_messages(uid, messages)
+            mounted_doc = self.store.get_mounted_doc(uid)
+            target_doc_key = (str(mounted_doc["doc_id"]), str(mounted_doc["prefix_hash"])) if mounted_doc else None
+            await self._ensure_chat_slot_for_user(uid, mounted_doc)
+            req_msgs, last_u = self._prepare_messages(uid, messages, mounted_doc=mounted_doc)
 
             res = await self.llama.complete(
                 messages=req_msgs,
@@ -735,6 +837,7 @@ class MemoryEngine:
                     if new_flags:
                         same_turn_flags = {str(f["key"]): (str(f["action"]), f["value"]) for f in new_flags}
             await self.llama.chat_slot_action("save", {"filename": self.store.snapshot_name(uid)})
+            self.store.upsert_user_snapshot_meta(uid, target_doc_key)
             meta = await self._post_turn_memory_update_unlocked(
                 uid,
                 last_u,
@@ -746,10 +849,19 @@ class MemoryEngine:
             res["x_cag_meta"] = meta
             return res
 
-    async def _finalize_stream_turn(self, uid: str, last_u: str, *, turn_ts: str | None = None) -> None:
+    async def _finalize_stream_turn(
+        self,
+        uid: str,
+        last_u: str,
+        *,
+        turn_ts: str | None = None,
+        expected_doc_key: tuple[str, str] | None = None,
+    ) -> None:
         try:
             async with self.slot_lock:
-                await self.llama.chat_slot_action("save", {"filename": self.store.snapshot_name(uid)})
+                if self.active_user == uid and self.active_doc_key == expected_doc_key:
+                    await self.llama.chat_slot_action("save", {"filename": self.store.snapshot_name(uid)})
+                    self.store.upsert_user_snapshot_meta(uid, expected_doc_key)
                 await self._post_turn_memory_update_unlocked(uid, last_u, turn_ts=turn_ts)
         except Exception:
             logger.exception("Background stream finalization failed for user=%s", uid)
@@ -770,14 +882,17 @@ class MemoryEngine:
         uid = sanitize_user_id(user_id)
         last_u = ""
         turn_ts: str | None = None
+        target_doc_key: tuple[str, str] | None = None
         stream_failed = False
         try:
             async with self.slot_lock:
                 turn_ts = self._now_fn()
                 if self._on_cancel_idle:
                     self._on_cancel_idle(uid)
-                await self._ensure_chat_slot_for_user(uid)
-                req_msgs, last_u = self._prepare_messages(uid, messages, include_judge=False)
+                mounted_doc = self.store.get_mounted_doc(uid)
+                target_doc_key = (str(mounted_doc["doc_id"]), str(mounted_doc["prefix_hash"])) if mounted_doc else None
+                await self._ensure_chat_slot_for_user(uid, mounted_doc)
+                req_msgs, last_u = self._prepare_messages(uid, messages, include_judge=False, mounted_doc=mounted_doc)
 
                 async for chunk in self.llama.stream_chat(
                     messages=req_msgs,
@@ -795,6 +910,227 @@ class MemoryEngine:
                 # OpenAI SDK closes the stream immediately on [DONE], triggering GeneratorExit.
                 # Schedule snapshot save + user-only extraction in a detached task so it always runs.
                 loop = asyncio.get_running_loop()
-                task = loop.create_task(self._finalize_stream_turn(uid, last_u, turn_ts=turn_ts), name=f"finalize-stream-{uid}")
+                task = loop.create_task(
+                    self._finalize_stream_turn(uid, last_u, turn_ts=turn_ts, expected_doc_key=target_doc_key),
+                    name=f"finalize-stream-{uid}",
+                )
                 self._bg_tasks.add(task)
                 task.add_done_callback(self._bg_tasks.discard)
+
+    # ------------------------------------------------------------------
+    # Knowledge document registry and mount management
+    # ------------------------------------------------------------------
+
+    def _invalidate_user_cache_unlocked(self, uid: str) -> None:
+        self.store.delete_user_snapshot_meta(uid)
+        self.store.snapshot_path(uid).unlink(missing_ok=True)
+        if self.active_user == uid:
+            self.active_user = None
+            self.active_doc_key = None
+
+    def _budget_summary(self) -> dict[str, int]:
+        budget = self.config.doc_snapshot_budget_bytes
+        used = self.store.total_doc_snapshot_bytes()
+        return {
+            "budget_bytes": budget,
+            "used_bytes": used,
+            "available_bytes": max(0, budget - used),
+        }
+
+    def _format_doc_response(
+        self,
+        doc: dict[str, Any],
+        *,
+        warning: str | None = None,
+        rebuilt: bool | None = None,
+    ) -> dict[str, Any]:
+        res: dict[str, Any] = {
+            "doc_id": doc["doc_id"],
+            "prefix_hash": doc["prefix_hash"],
+            "snapshot_status": doc["status"],
+            "snapshot_filename": doc["snapshot_filename"],
+            "snapshot_bytes": doc["snapshot_bytes"],
+            "content_chars": len(doc["content"]),
+            "created_at": doc["created_at"],
+            "updated_at": doc["updated_at"],
+            "budget": self._budget_summary(),
+        }
+        if warning is not None:
+            res["warning"] = warning
+        if rebuilt is not None:
+            res["rebuilt"] = rebuilt
+        return res
+
+    async def _build_doc_snapshot_unlocked(
+        self,
+        doc_id: str,
+        content: str,
+        prefix_hash: str,
+        *,
+        old_snapshot_bytes: int,
+    ) -> tuple[str | None, int, str, str | None]:
+        budget = self.config.doc_snapshot_budget_bytes
+        effective_used = max(0, self.store.total_doc_snapshot_bytes() - old_snapshot_bytes)
+        if effective_used >= budget:
+            raise DocBudgetExceededError(
+                budget_bytes=budget,
+                used_bytes=effective_used,
+                required_bytes=0,
+                available_bytes=0,
+            )
+
+        if self.active_user is not None:
+            try:
+                await self.llama.chat_slot_action("save", {"filename": self.store.snapshot_name(self.active_user)})
+                self.store.upsert_user_snapshot_meta(self.active_user, self.active_doc_key)
+            except Exception:
+                logger.warning("Failed to evict active_user=%s snapshot before doc build", self.active_user, exc_info=True)
+
+        self.active_user = None
+        self.active_doc_key = None
+
+        snap_name = self.store.doc_snapshot_name(doc_id, prefix_hash)
+        snap_path = self.store.snapshot_dir / snap_name
+        prefix_text = render_knowledge_prefix(content)
+        try:
+            await self.llama.chat_slot_action("erase")
+            await self.llama.complete(
+                messages=[
+                    {"role": "system", "content": f"{prefix_text}{KNOWLEDGE_BLOCK_SEPARATOR}{KNOWLEDGE_PREWARM_STUB}"},
+                    {"role": "user", "content": "ok"},
+                ],
+                slot=self.config.chat_slot,
+                cache_prompt=True,
+                max_tokens=1,
+                temperature=0.0,
+                timeout=self.config.doc_prefill_timeout_sec,
+            )
+            await self.llama.chat_slot_action("save", {"filename": snap_name})
+            actual_size = snap_path.stat().st_size
+            if effective_used + actual_size > budget:
+                snap_path.unlink(missing_ok=True)
+                raise DocBudgetExceededError(
+                    budget_bytes=budget,
+                    used_bytes=effective_used,
+                    required_bytes=actual_size,
+                    available_bytes=max(0, budget - effective_used),
+                )
+            return snap_name, actual_size, "ready", None
+        except DocBudgetExceededError:
+            raise
+        except Exception as exc:
+            snap_path.unlink(missing_ok=True)
+            logger.warning("Doc snapshot build degraded for doc_id=%s: %s", doc_id, exc, exc_info=True)
+            return None, 0, "degraded", str(exc) or type(exc).__name__
+
+    async def register_doc(self, content: str, *, doc_id: str | None = None) -> dict[str, Any]:
+        normalized = normalize_doc_content(content)
+        resolved_id = validate_doc_id(doc_id) if doc_id is not None else generate_doc_id()
+        prefix_hash = knowledge_prefix_hash(normalized)
+        async with self.slot_lock:
+            if self.store.get_doc(resolved_id) is not None:
+                raise DocAlreadyExistsError(resolved_id)
+            snap_name, snap_bytes, status, warning = await self._build_doc_snapshot_unlocked(
+                resolved_id,
+                normalized,
+                prefix_hash,
+                old_snapshot_bytes=0,
+            )
+            doc = self.store.upsert_doc(resolved_id, normalized, prefix_hash, snap_name, snap_bytes, status)
+            return self._format_doc_response(doc, warning=warning)
+
+    async def upsert_doc(self, doc_id: str, content: str) -> dict[str, Any]:
+        validate_doc_id(doc_id)
+        normalized = normalize_doc_content(content)
+        new_hash = knowledge_prefix_hash(normalized)
+        async with self.slot_lock:
+            existing = self.store.get_doc(doc_id)
+            old_snap: str | None = None
+            old_bytes = 0
+            if existing is not None:
+                old_snap = existing.get("snapshot_filename")
+                old_bytes = int(existing["snapshot_bytes"])
+                old_snap_path = (self.store.snapshot_dir / old_snap) if old_snap else None
+                if (
+                    existing["prefix_hash"] == new_hash
+                    and existing["status"] == "ready"
+                    and old_snap_path is not None
+                    and old_snap_path.exists()
+                ):
+                    return self._format_doc_response(existing, rebuilt=False)
+
+            snap_name, snap_bytes, status, warning = await self._build_doc_snapshot_unlocked(
+                doc_id,
+                normalized,
+                new_hash,
+                old_snapshot_bytes=old_bytes,
+            )
+            doc = self.store.upsert_doc(doc_id, normalized, new_hash, snap_name, snap_bytes, status)
+            if old_snap and old_snap != snap_name:
+                (self.store.snapshot_dir / old_snap).unlink(missing_ok=True)
+            for uid in self.store.list_users_mounting_doc(doc_id):
+                self._invalidate_user_cache_unlocked(uid)
+            return self._format_doc_response(doc, warning=warning, rebuilt=True)
+
+    async def delete_doc(self, doc_id: str, *, force: bool = False) -> dict[str, Any]:
+        validate_doc_id(doc_id)
+        async with self.slot_lock:
+            existing = self.store.get_doc(doc_id)
+            if existing is None:
+                raise DocNotFoundError(doc_id)
+            mounted_users = self.store.list_users_mounting_doc(doc_id)
+            if mounted_users and not force:
+                raise DocInUseError(doc_id, mounted_users)
+            for uid in mounted_users:
+                self._invalidate_user_cache_unlocked(uid)
+            freed_bytes = int(existing["snapshot_bytes"])
+            snap_name = existing.get("snapshot_filename")
+            self.store.delete_doc(doc_id, cascade_mounts=True)
+            if snap_name:
+                (self.store.snapshot_dir / snap_name).unlink(missing_ok=True)
+            return {
+                "deleted": True,
+                "doc_id": doc_id,
+                "unmounted_users": mounted_users,
+                "freed_bytes": freed_bytes,
+            }
+
+    async def mount_doc(self, user_id: str, doc_id: str) -> dict[str, Any]:
+        uid = sanitize_user_id(user_id)
+        validate_doc_id(doc_id)
+        async with self.slot_lock:
+            doc = self.store.get_doc(doc_id)
+            if doc is None:
+                raise DocNotFoundError(doc_id)
+            existing_mount = self.store.get_mount(uid)
+            if existing_mount is not None and existing_mount["doc_id"] == doc_id:
+                return {
+                    "user_id": uid,
+                    "mounted": True,
+                    "doc_id": doc_id,
+                    "prefix_hash": doc["prefix_hash"],
+                    "snapshot_status": doc["status"],
+                    "mounted_at": existing_mount["mounted_at"],
+                }
+            mount = self.store.set_mount(uid, doc_id)
+            self._invalidate_user_cache_unlocked(uid)
+            return {
+                "user_id": uid,
+                "mounted": True,
+                "doc_id": doc_id,
+                "prefix_hash": doc["prefix_hash"],
+                "snapshot_status": doc["status"],
+                "mounted_at": mount["mounted_at"],
+            }
+
+    async def unmount_doc(self, user_id: str) -> dict[str, Any]:
+        uid = sanitize_user_id(user_id)
+        async with self.slot_lock:
+            unmounted_doc_id = self.store.delete_mount(uid)
+            if unmounted_doc_id is not None:
+                self._invalidate_user_cache_unlocked(uid)
+            return {
+                "user_id": uid,
+                "mounted": False,
+                "unmounted_doc_id": unmounted_doc_id,
+            }
