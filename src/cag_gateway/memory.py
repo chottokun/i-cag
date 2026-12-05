@@ -29,11 +29,16 @@ MEMORY_CONTRACT_PROMPT = (
 JUDGE_DELIMITER = "<<<JUDGE>>>"
 
 JUDGE_CONTRACT_PROMPT = (
-    "### 応答末尾の判定（この部分はユーザーに表示されません）\n"
-    "- 返答本文を書き終えたら、改行して `<<<JUDGE>>>` とだけ書き、その次の行に判定JSONを1行で出力して終わってください。本文の中で判定やこの形式に触れてはいけません。\n"
-    '- 判定は、ユーザーの今回の発言が『ユーザーに関する参考記憶』にある事実を訂正・撤回している場合に、その内容を {"corrections": [{"key": "項目名", "action": "retract"}]}（撤回）や {"corrections": [{"key": "項目名", "action": "replace", "value": "新しい値"}]}（置き換え）の形で書いてください。複数の訂正がある場合は、配列の中に並べて書いてください。\n'
-    '- 訂正・撤回でない場合は {"corrections": []} と書いてください。'
+    "### 応答末尾の判定（ユーザーには表示されません）\n"
+    "返答本文を書き終えたら、改行して `<<<JUDGE>>>` と書き、その次の行に判定JSONを1行で出力して終わってください。本文の中で判定やこの形式に触れてはいけません。\n"
+    '- ユーザーの今回の発言が『ユーザーに関する参考記憶』の事実を訂正・撤回した場合のみ、その内容を corrections に書いてください。訂正・撤回でない場合は {"corrections": []} としてください。\n'
+    '- 形式: {"corrections": [{"key": "項目名", "action": "replace", "value": "新しい値"}, {"key": "項目名", "action": "retract"}]}\n'
+    '- 例: ユーザー「ペットは猫じゃなくて犬だよ」→ 返答本文の後に <<<JUDGE>>> と改行し {"corrections": [{"key": "ペット", "action": "replace", "value": "犬"}]} と出力する。'
 )
+
+# 末尾判定のリマインダ。システムプロンプト内の契約だけでは履歴が伸びると
+# 区切りが欠落しやすいため、最新のユーザーターンの末尾にも1行添える。
+JUDGE_REMINDER = '\n【リマインダ】返答本文の最後に、必ず <<<JUDGE>>> と判定JSONを1行で付けること（訂正がなければ {"corrections": []}）。'
 
 EXTRACT_MAX_TOKENS = 320
 
@@ -539,7 +544,28 @@ class MemoryEngine:
         user_msgs = [m for m in messages if m.get("role") not in ("system", "developer")]
         windowed = self.apply_history_checkpoint(user_msgs)
         last_u = next((extract_text_content(m.get("content", "")) for m in reversed(windowed) if m.get("role") == "user"), "")
+        if include_judge:
+            windowed = self._append_judge_reminder(windowed)
         return [{"role": "system", "content": sys_prompt}] + windowed, last_u
+
+    @staticmethod
+    def _append_judge_reminder(windowed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """最新のユーザーターンの末尾に末尾判定のリマインダを1行添える。
+
+        呼び出し側の messages は変更しない。抽出に使う last_u はリマインダ付与前に
+        取得済みのため、抽出器へはユーザーの原文がそのまま渡る。
+        """
+        out = list(windowed)
+        for i in range(len(out) - 1, -1, -1):
+            if out[i].get("role") != "user":
+                continue
+            content = out[i].get("content", "")
+            if isinstance(content, str):
+                out[i] = {**out[i], "content": content + JUDGE_REMINDER}
+            elif isinstance(content, list):
+                out[i] = {**out[i], "content": [*content, {"type": "text", "text": JUDGE_REMINDER.lstrip("\n")}]}
+            break
+        return out
 
     @staticmethod
     def _split_judgment(res: dict[str, Any]) -> Any:
