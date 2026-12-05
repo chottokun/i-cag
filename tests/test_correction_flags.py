@@ -307,6 +307,10 @@ def test_dream_prefix_snapshot_saved_and_restored(tmp_path: Path) -> None:
         assert ("save", {"filename": prefix_name}) in fake.slot_actions
 
         # Second dream restores the existing prefix snapshot without rebuilding
+        client.post(
+            "/v1/chat/completions",
+            json={"user": "alice", "messages": [{"role": "user", "content": "福岡にもよく行きます。"}]},
+        )
         fake.slot_actions.clear()
         d2 = client.post("/admin/dream/alice")
         assert d2.status_code == 200

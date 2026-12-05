@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,7 @@ class FakeLlamaSlotClient:
         extract_corrections: list[dict[str, Any]] | None = None,
         extract_facts: list[dict[str, str]] | None = None,
         extract_raw_reply: str | None = None,
+        consolidate_output: dict[str, Any] | Callable[[str], dict[str, Any]] | None = None,
     ) -> None:
         self.snapshot_dir = snapshot_dir
         self.fail_consolidate_json = fail_consolidate_json
@@ -26,6 +27,7 @@ class FakeLlamaSlotClient:
         self.extract_corrections = extract_corrections
         self.extract_facts = extract_facts
         self.extract_raw_reply = extract_raw_reply
+        self.consolidate_output = consolidate_output
         self.calls: list[dict[str, Any]] = []
         self.slot_actions: list[tuple[str, dict[str, Any]]] = []
         self.closed = False
@@ -110,8 +112,13 @@ class FakeLlamaSlotClient:
 
         # 2) Dreaming LLM consolidator on EXTRACT_SLOT
         if "記憶整理（Dreaming）エンジン" in sys_msg:
-            if self.fail_consolidate_json:
+            if user_msg == "(consolidation standby)":
+                content = json.dumps({"hot_base": {}, "demote_to_rag": []}, ensure_ascii=False)
+            elif self.fail_consolidate_json:
                 content = "NOT_VALID_JSON"
+            elif self.consolidate_output is not None:
+                out = self.consolidate_output(user_msg) if callable(self.consolidate_output) else self.consolidate_output
+                content = json.dumps(out, ensure_ascii=False)
             else:
                 content = json.dumps(
                     {

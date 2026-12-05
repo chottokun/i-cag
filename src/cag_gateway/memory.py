@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -96,6 +97,68 @@ def is_client_meta_task(text: str) -> bool:
     """Skip fact extraction for client-generated meta tasks (e.g. Open WebUI title/tag prompts)."""
     stripped = text.lstrip()
     return stripped.startswith("### Task:") or stripped.startswith("Create a concise, 3-5 word title")
+
+
+def _normalize_guard_value(value: str) -> str:
+    return unicodedata.normalize("NFKC", value).strip().casefold()
+
+
+def _value_survives(old_value: str, surviving_values: list[str]) -> bool:
+    nv = _normalize_guard_value(old_value)
+    if not nv:
+        return False
+    if len(nv) < 2:
+        return any(nv == sv for sv in surviving_values)
+    return any(nv in sv for sv in surviving_values)
+
+
+def apply_demotion_pushback_guard(
+    base: dict[str, str],
+    buf: list[dict[str, Any]],
+    pending_flags: list[dict[str, Any]],
+    new_base: dict[str, str],
+    demoted: list[dict[str, str]],
+    max_hot_keys: int,
+) -> list[dict[str, Any]]:
+    """Push back ungrounded LLM demotions/drops in place. Returns blocked audit records."""
+    buf_keys = {str(item["key"]).strip() for item in buf}
+    pending_flag_keys = {str(f["key"]).strip() for f in pending_flags}
+    surviving_values = [
+        sv
+        for sv in (
+            [_normalize_guard_value(str(item["value"])) for item in buf] + [_normalize_guard_value(str(v)) for v in new_base.values()]
+        )
+        if sv
+    ]
+    demoted_keys = {str(d["key"]) for d in demoted}
+
+    blocked: list[dict[str, Any]] = []
+    blocked_keys: set[str] = set()
+    # 逆順走査: 複数件が無根拠降格され残枠が一部しかない場合、新しいキーから優先して救済する
+    for key, old_val in reversed(list(base.items())):
+        if key in new_base:
+            continue
+        has_ground = (
+            key in buf_keys or key in pending_flag_keys or _value_survives(old_val, surviving_values) or len(new_base) >= max_hot_keys
+        )
+        if has_ground:
+            continue
+        origin = "demoted" if key in demoted_keys else "dropped"
+        new_base[key] = old_val
+        blocked_keys.add(key)
+        blocked.append(
+            {
+                "key": key,
+                "value": old_val,
+                "origin": origin,
+                "reason": "demotion_blocked",
+            }
+        )
+
+    if blocked_keys:
+        demoted[:] = [d for d in demoted if d.get("key") not in blocked_keys]
+        blocked.reverse()
+    return blocked
 
 
 class MemoryEngine:
@@ -428,13 +491,32 @@ class MemoryEngine:
             demoted.append({"key": old_k, "value": merged.pop(old_k)})
         return merged, demoted, "deterministic_fallback"
 
-    async def _dream_compact_unlocked(self, uid: str, trigger: str) -> dict[str, Any]:
+    async def _dream_compact_unlocked(self, uid: str, trigger: str, *, force: bool = False) -> dict[str, Any]:
         if self._on_cancel_idle:
             self._on_cancel_idle(uid)
 
         base = self.store.get_hot_base(uid)
         buf = self.store.get_buffer(uid)
+        pending_flags = self.store.list_pending_flags(uid)
+        if not force and not buf and not pending_flags and len(base) <= self.config.max_hot_keys:
+            logger.info("cag dream skipped_empty user=%s trigger=%s hot_keys=%d", uid, trigger, len(base))
+            return {
+                "ts": self._now_fn(),
+                "user_id": uid,
+                "trigger": trigger,
+                "mode": "skipped_empty",
+                "merged_buf_items": 0,
+                "hot_keys": list(base.keys()),
+                "demoted_to_rag": [],
+            }
+
         new_base, demoted, mode = await self.consolidate_with_llm(base, buf)
+
+        demotion_blocked: list[dict[str, Any]] = []
+        if mode == "llm_consolidate":
+            demotion_blocked = apply_demotion_pushback_guard(base, buf, pending_flags, new_base, demoted, self.config.max_hot_keys)
+            if demotion_blocked:
+                logger.warning("cag dream demotion_blocked user=%s: %s", uid, demotion_blocked)
 
         flags_applied, flags_skipped = self.store.resolve_flags_for_base(uid, new_base, buf, self.config.max_hot_keys, demoted)
         if flags_applied:
@@ -454,6 +536,8 @@ class MemoryEngine:
             info["flags_applied"] = flags_applied
         if flags_skipped:
             info["flags_skipped"] = flags_skipped
+        if demotion_blocked:
+            info["demotion_blocked"] = demotion_blocked
 
         # Pre-warm clean hot memory into chat_slot and persist snapshot
         await self.llama.chat_slot_action("erase")
@@ -471,10 +555,10 @@ class MemoryEngine:
         self.active_user = uid
         return info
 
-    async def dream_compact(self, user_id: str, trigger: str = "manual") -> dict[str, Any]:
+    async def dream_compact(self, user_id: str, trigger: str = "manual", *, force: bool = False) -> dict[str, Any]:
         uid = sanitize_user_id(user_id)
         async with self.slot_lock:
-            return await self._dream_compact_unlocked(uid, trigger=trigger)
+            return await self._dream_compact_unlocked(uid, trigger=trigger, force=force)
 
     async def _post_turn_memory_update_unlocked(
         self,
