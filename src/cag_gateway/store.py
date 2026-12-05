@@ -240,7 +240,12 @@ class SQLiteMemoryStore:
                 conn.execute("ALTER TABLE hot_memory_v2 RENAME TO hot_memory")
 
             # 2) append_buffer / cold_rag_archive / correction_flags / dream_logs migrations
-            for table in ("append_buffer", "cold_rag_archive", "correction_flags", "dream_logs"):
+            for table, update_sql in (
+                ("append_buffer", "UPDATE append_buffer SET scope_id = user_id WHERE scope_id = ''"),
+                ("cold_rag_archive", "UPDATE cold_rag_archive SET scope_id = user_id WHERE scope_id = ''"),
+                ("correction_flags", "UPDATE correction_flags SET scope_id = user_id WHERE scope_id = ''"),
+                ("dream_logs", "UPDATE dream_logs SET scope_id = user_id WHERE scope_id = ''"),
+            ):
                 t_cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
                 if "scope_type" not in t_cols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN scope_type TEXT NOT NULL DEFAULT 'user'")
@@ -248,13 +253,11 @@ class SQLiteMemoryStore:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN scope_id TEXT NOT NULL DEFAULT ''")
                 if table == "correction_flags" and "evidence_text" not in t_cols:
                     conn.execute("ALTER TABLE correction_flags ADD COLUMN evidence_text TEXT")
-                conn.execute(f"UPDATE {table} SET scope_id = user_id WHERE scope_id = ''")
+                conn.execute(update_sql)
 
             conn.execute("CREATE INDEX IF NOT EXISTS idx_append_buffer_scope ON append_buffer (scope_type, scope_id, id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_rag_scope ON cold_rag_archive (scope_type, scope_id, id)")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_correction_flags_scope ON correction_flags (scope_type, scope_id, status, id)"
-            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_correction_flags_scope ON correction_flags (scope_type, scope_id, status, id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_dream_logs_scope ON dream_logs (scope_type, scope_id, id)")
 
             # 3) user_snapshot_meta migration
@@ -281,16 +284,14 @@ class SQLiteMemoryStore:
                 conn.execute("DROP TABLE user_snapshot_meta")
                 conn.execute("ALTER TABLE user_snapshot_meta_v2 RENAME TO user_snapshot_meta")
 
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_user_snapshot_meta_channel ON user_snapshot_meta (channel_id)"
-            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_user_snapshot_meta_channel ON user_snapshot_meta (channel_id)")
 
     def snapshot_name(self, user_id: str, *, channel_id: str | None = None) -> str:
         uid = sanitize_user_id(user_id)
         cid = sanitize_channel_id(channel_id)
         if cid is None:
             return f"user_{uid}_current.bin"
-        digest = hashlib.sha256(f"{uid}\x00{cid}".encode("utf-8")).hexdigest()[:12]
+        digest = hashlib.sha256(f"{uid}\x00{cid}".encode()).hexdigest()[:12]
         return f"chctx_{uid[:24]}_{cid[:24]}_{digest}_current.bin"
 
     def snapshot_path(self, user_id: str, *, channel_id: str | None = None) -> Path:
@@ -1033,9 +1034,7 @@ class SQLiteMemoryStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
-    def upsert_user_snapshot_meta(
-        self, user_id: str, doc_key: tuple[str, str] | None, *, channel_id: str | None = None
-    ) -> None:
+    def upsert_user_snapshot_meta(self, user_id: str, doc_key: tuple[str, str] | None, *, channel_id: str | None = None) -> None:
         uid = sanitize_user_id(user_id)
         cid = sanitize_channel_id(channel_id) or ""
         doc_id, doc_prefix_hash = doc_key if doc_key is not None else (None, None)
