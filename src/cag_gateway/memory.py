@@ -1282,7 +1282,7 @@ class MemoryEngine:
                 ):
                     stream_started = True
                     tail = (tail + chunk)[-32:]
-                    if b"[DONE]" in tail:
+                    if b"data: [DONE]" in tail:
                         stream_completed = True
                     yield chunk
                 if stream_started:

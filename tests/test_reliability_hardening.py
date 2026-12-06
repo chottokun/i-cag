@@ -283,7 +283,7 @@ async def test_consolidate_with_llm_preserves_known_valid_value_when_llm_outputs
 async def test_chat_stream_mid_stream_disconnect_before_done_skips_finalization(tmp_path: Path) -> None:
     class _MultiChunkFake(FakeLlamaSlotClient):
         async def stream_chat(self, messages, *, cache_prompt=True, max_tokens=512, temperature=0.2, extra_params=None):
-            yield b'data: {"choices":[{"delta":{"content":"part1"}}]}\n\n'
+            yield b'data: {"choices":[{"delta":{"content":"part1 [DONE]"}}]}\n\n'
             yield b'data: {"choices":[{"delta":{"content":"part2"}}]}\n\n'
             yield b"data: [DONE]\n\n"
 
