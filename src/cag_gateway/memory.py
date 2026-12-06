@@ -1281,9 +1281,12 @@ class MemoryEngine:
                     extra_params=extra_params,
                 ):
                     stream_started = True
-                    tail = (tail + chunk)[-32:]
-                    if b"data: [DONE]" in tail:
-                        stream_completed = True
+                    window = tail + chunk
+                    for line in window.split(b"\n"):
+                        if line.rstrip(b"\r") in (b"data: [DONE]", b"data:[DONE]"):
+                            stream_completed = True
+                            break
+                    tail = window[-32:]
                     yield chunk
                 if stream_started:
                     stream_completed = True
@@ -1294,7 +1297,7 @@ class MemoryEngine:
             if stream_completed and not stream_failed:
                 # OpenAI SDK closes the stream immediately on [DONE], triggering GeneratorExit.
                 # Schedule snapshot save + user-only extraction in a detached task so it always runs,
-                # while skipping finalization if cancelled before streaming actually began.
+                # while skipping finalization when cancelled before streaming began or when the client disconnected mid-stream before [DONE].
                 loop = asyncio.get_running_loop()
                 task = loop.create_task(
                     self._finalize_stream_turn(

@@ -332,3 +332,66 @@ def test_sqlite_wal_mode_persists_across_connections(tmp_path: Path) -> None:
     with store._connect() as conn:
         mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
     assert str(mode).lower() == "wal"
+
+
+async def test_chat_stream_done_text_inside_content_does_not_finalize_on_disconnect(tmp_path: Path) -> None:
+    class _DoneInContentFake(FakeLlamaSlotClient):
+        async def stream_chat(self, messages, *, cache_prompt=True, max_tokens=512, temperature=0.2, extra_params=None):
+            yield b'data: {"choices":[{"delta":{"content":"data: [DONE]"}}]}\n\n'
+            yield b'data: {"choices":[{"delta":{"content":"more"}}]}\n\n'
+            yield b"data: [DONE]\n\n"
+
+    cfg = GatewayConfig(data_dir=tmp_path / "data", snapshot_dir=tmp_path / "snap")
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    llama = _DoneInContentFake(cfg.snapshot_dir)
+    engine = MemoryEngine(cfg, store, llama)
+
+    gen = engine.chat_stream("alice", [{"role": "user", "content": "東京に住んでいます"}])
+    first = await anext(gen)
+    assert b"data: [DONE]" in first
+    await gen.aclose()
+    await engine.wait_background_tasks()
+
+    save_actions = [a for a in llama.slot_actions if a[0] == "save"]
+    assert save_actions == []
+    assert store.get_buffer("alice") == []
+
+
+async def test_chat_stream_done_followed_by_padding_in_same_chunk_still_finalizes(tmp_path: Path) -> None:
+    class _DoneWithPaddingFake(FakeLlamaSlotClient):
+        async def stream_chat(self, messages, *, cache_prompt=True, max_tokens=512, temperature=0.2, extra_params=None):
+            yield b"data: [DONE]\n\n: " + (b"x" * 48) + b"\n\n"
+
+    cfg = GatewayConfig(data_dir=tmp_path / "data", snapshot_dir=tmp_path / "snap")
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    llama = _DoneWithPaddingFake(cfg.snapshot_dir)
+    engine = MemoryEngine(cfg, store, llama)
+
+    gen = engine.chat_stream("alice", [{"role": "user", "content": "東京に住んでいます"}])
+    await anext(gen)
+    await gen.aclose()
+    await engine.wait_background_tasks()
+
+    save_actions = [a for a in llama.slot_actions if a[0] == "save"]
+    assert len(save_actions) == 1
+
+
+async def test_chat_stream_done_without_space_still_finalizes(tmp_path: Path) -> None:
+    class _DoneNoSpaceFake(FakeLlamaSlotClient):
+        async def stream_chat(self, messages, *, cache_prompt=True, max_tokens=512, temperature=0.2, extra_params=None):
+            yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            yield b"data:[DONE]\n\n"
+
+    cfg = GatewayConfig(data_dir=tmp_path / "data", snapshot_dir=tmp_path / "snap")
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    llama = _DoneNoSpaceFake(cfg.snapshot_dir)
+    engine = MemoryEngine(cfg, store, llama)
+
+    gen = engine.chat_stream("alice", [{"role": "user", "content": "東京に住んでいます"}])
+    await anext(gen)
+    await anext(gen)
+    await gen.aclose()
+    await engine.wait_background_tasks()
+
+    save_actions = [a for a in llama.slot_actions if a[0] == "save"]
+    assert len(save_actions) == 1
