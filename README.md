@@ -67,7 +67,8 @@ curl http://127.0.0.1:8090/health
 ### 3. OpenAI 互換 API として呼び出す
 
 Open WebUI 等から接続する場合は、Base URL に `http://<host>:8090/v1` を指定します。  
-ユーザー識別には `X-User-Id` ヘッダー（優先）またはリクエストボディの `user` フィールドを使用します（未指定時は `default_user`）。
+ユーザー識別には `X-User-Id` ヘッダー（優先）またはリクエストボディの `user` フィールドを使用します（未指定時は `default_user`）。  
+複数人が参加するチャンネル共有記憶を使う場合は `X-Channel-Id`（および任意で URL エンコード可能な `X-Speaker-Name`）ヘッダーを付与します。
 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions \
@@ -112,6 +113,9 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 | `CAG_REQUEST_TIMEOUT_SEC` | `request_timeout_sec` | `120.0` | `llama-server` へのリクエストタイムアウト秒数 |
 | `CAG_DREAM_TIMEOUT_SEC` | `dream_timeout_sec` | `300.0` | Dreaming 統合・prefix 構築専用のタイムアウト秒数 |
 | `CAG_DREAM_THINKING` | `dream_thinking` | `true` | Dreaming 統合でモデルの思考 (thinking) を有効化。保持精度が上がる代わりに統合が長くなる。CPU 環境等で既定（`300.0` 秒）を超える場合は、専用の `CAG_DREAM_TIMEOUT_SEC` の引き上げ（例: `600`）を推奨 |
+| `CAG_DOC_SNAPSHOT_BUDGET_BYTES` | `doc_snapshot_budget_bytes` | `1073741824` | KV Knowledge Swap 用ドキュメントスナップショットの総容量上限（バイト） |
+| `CAG_DOC_PREFILL_TIMEOUT_SEC` | `doc_prefill_timeout_sec` | `300.0` | 知識ドキュメントの事前 prefill タイムアウト秒数 |
+| `CAG_MIX_USER_MEMORY_IN_CHANNEL` | `mix_user_memory_in_channel` | `false` | `X-Channel-Id` 指定時に話者本人の個人記憶もプロンプトへ混在させるか |
 
 サーバー待受設定（CLI 起動時）: `CAG_HOST`（既定 `0.0.0.0`）、`CAG_PORT`（既定 `8090`）
 
@@ -134,7 +138,13 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 - `POST /admin/dream/{user_id}` — 指定ユーザーの即時 Dreaming 実行
 - `POST /admin/dream_all` — 未整理ユーザーの一括 Dreaming 実行（`{"force": true}` で全ユーザー対象）
 - `GET /admin/dream_log?limit=50` — Dreaming 実行履歴ログの取得（`limit` は `1`〜`500`）
-- `POST /admin/config` — `overflow_policy` / `idle_dream_sec` / `max_hot_keys` / `max_buffer_items` の動的変更
+- `POST /admin/config` — `overflow_policy` / `idle_dream_sec` / `max_hot_keys` / `max_buffer_items` / `mix_user_memory_in_channel` の動的変更
+- `GET /admin/channels` — チャンネル共有記憶の一覧取得
+- `GET /admin/channels/{channel_id}/memory` — 指定チャンネルの `hot_base` / `buffer` / `cold_rag` / `pending_flags` 参照
+- `GET /admin/channels/{channel_id}/cold_rag.jsonl` — 指定チャンネルの Cold RAG JSONL エクスポート
+- `POST /admin/channels/{channel_id}/dream` — 指定チャンネルの即時 Dreaming 実行
+- `POST /admin/docs` / `PUT /admin/docs/{doc_id}` / `GET /admin/docs` / `GET /admin/docs/{doc_id}` / `DELETE /admin/docs/{doc_id}` — KV Knowledge Swap 用ドキュメントの登録・更新・参照・削除
+- `PUT /admin/mounts/{user_id}` / `GET /admin/mounts` / `GET /admin/mounts/{user_id}` / `DELETE /admin/mounts/{user_id}` — ユーザーごとの知識ドキュメントマウント管理
 
 ---
 
@@ -175,6 +185,7 @@ CAG_LLAMA_URL=http://127.0.0.1:8086 uv run cag-gateway
 ├── pyproject.toml             # プロジェクト・ruff・mypy・pytest 設定
 ├── src/cag_gateway/
 │   ├── config.py              # 設定ロード・バリデーション
+│   ├── knowledge.py           # KV Knowledge Swap テンプレート・ID/予算バリデーション
 │   ├── llama_client.py        # スロット分離強制 HTTP クライアント
 │   ├── main.py                # FastAPI アプリファクトリ・エンドポイント
 │   ├── memory.py              # 事実抽出・Dreaming 整理・会話制御エンジン

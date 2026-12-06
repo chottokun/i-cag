@@ -24,7 +24,7 @@ from .knowledge import (
     validate_doc_id,
 )
 from .llama_client import LlamaSlotClient
-from .store import ScopeType, SQLiteMemoryStore, sanitize_channel_id, sanitize_user_id, utc_now_iso
+from .store import ScopeType, SQLiteMemoryStore, is_unknown_value, sanitize_channel_id, sanitize_user_id, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -688,6 +688,40 @@ class MemoryEngine:
         logger.info("dream prefix snapshot prepared: %s", name)
         return True
 
+    @staticmethod
+    def _extract_json_object(txt: str, *, required_key: str | None = None) -> dict[str, Any] | None:
+        """Extract a JSON object from LLM text using raw_decode, tolerating prose/braces around JSON."""
+        stripped = txt.strip()
+        if not stripped:
+            return None
+        candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", stripped, flags=re.IGNORECASE).strip()
+        try:
+            direct = json.loads(candidate)
+            if isinstance(direct, dict) and (required_key is None or required_key in direct):
+                return direct
+        except json.JSONDecodeError:
+            pass
+        decoder = json.JSONDecoder()
+        last_matched: dict[str, Any] | None = None
+        last_fallback: dict[str, Any] | None = None
+        pos = 0
+        while True:
+            idx = candidate.find("{", pos)
+            if idx == -1:
+                break
+            try:
+                obj, end = decoder.raw_decode(candidate, idx)
+            except json.JSONDecodeError:
+                pos = idx + 1
+                continue
+            if isinstance(obj, dict):
+                if required_key is None or required_key in obj:
+                    last_matched = obj
+                else:
+                    last_fallback = obj
+            pos = end
+        return last_matched if last_matched is not None else last_fallback
+
     async def consolidate_with_llm(
         self,
         base: dict[str, str],
@@ -721,18 +755,40 @@ class MemoryEngine:
                 timeout=self.config.dream_timeout_sec,
             )
             txt = res["choices"][0]["message"]["content"].strip()
-            m = re.search(r"\{.*\}", txt, re.S)
-            if m:
-                parsed = json.loads(m.group(0))
+            parsed = self._extract_json_object(txt, required_key="hot_base")
+            if parsed is not None:
                 new_base = parsed.get("hot_base")
                 demote_list = parsed.get("demote_to_rag", [])
+                if not isinstance(demote_list, list):
+                    demote_list = []
                 if isinstance(new_base, dict):
-                    clean_base = {str(k).strip(): str(v).strip() for k, v in new_base.items() if k and v is not None}
-                    clean_demote = [
-                        {"key": str(d["key"]).strip(), "value": str(d["value"]).strip()}
-                        for d in demote_list
-                        if isinstance(d, dict) and d.get("key") and d.get("value") is not None
-                    ]
+                    known_valid: dict[str, str] = {k: v for k, v in base.items() if not is_unknown_value(v)}
+                    for item in buf:
+                        bk, bv = str(item["key"]).strip(), str(item["value"]).strip()
+                        if bk and not is_unknown_value(bv):
+                            known_valid[bk] = bv
+                    clean_base: dict[str, str] = {}
+                    for k, v in new_base.items():
+                        if k is None or v is None:
+                            continue
+                        sk = str(k).strip()
+                        sv = str(v).strip()
+                        if not sk:
+                            continue
+                        if is_unknown_value(sv):
+                            if sk in known_valid:
+                                clean_base[sk] = known_valid[sk]
+                            continue
+                        clean_base[sk] = sv
+                    clean_demote: list[dict[str, str]] = []
+                    for d in demote_list:
+                        if not isinstance(d, dict) or d.get("key") is None or d.get("value") is None:
+                            continue
+                        dk = str(d["key"]).strip()
+                        dv = str(d["value"]).strip()
+                        if not dk or is_unknown_value(dv):
+                            continue
+                        clean_demote.append({"key": dk, "value": dv})
                     while len(clean_base) > self.config.max_hot_keys:
                         old_k = next(iter(clean_base))
                         clean_demote.append({"key": old_k, "value": clean_base.pop(old_k)})
@@ -801,28 +857,21 @@ class MemoryEngine:
             if demotion_blocked:
                 logger.warning("cag dream demotion_blocked scope=%s:%s: %s", scope_type, sid, demotion_blocked)
 
-        flags_applied, flags_skipped = self.store.resolve_flags_for_base(
+        info, flags_applied, flags_skipped = self.store.commit_dream_with_flags(
             sid,
             new_base,
             buf,
             self.config.max_hot_keys,
-            demoted,
-            scope_type=scope_type,
-        )
-        if flags_applied:
-            logger.info("cag flags applied scope=%s:%s: %s", scope_type, sid, flags_applied)
-        if flags_skipped:
-            logger.info("cag flags skipped scope=%s:%s: %s", scope_type, sid, flags_skipped)
-
-        info = self.store.commit_dream_result(
-            sid,
-            new_base,
             demoted,
             trigger=trigger,
             mode=mode,
             merged_buf_items=len(buf),
             scope_type=scope_type,
         )
+        if flags_applied:
+            logger.info("cag flags applied scope=%s:%s: %s", scope_type, sid, flags_applied)
+        if flags_skipped:
+            logger.info("cag flags skipped scope=%s:%s: %s", scope_type, sid, flags_skipped)
         if flags_applied:
             info["flags_applied"] = flags_applied
         if flags_skipped:
@@ -1157,6 +1206,7 @@ class MemoryEngine:
         last_u: str,
         *,
         turn_ts: str | None = None,
+        memory_context: dict[str, str] | None = None,
         expected_doc_key: tuple[str, str] | None = None,
         channel_id: str | None = None,
         speaker_name: str | None = None,
@@ -1171,6 +1221,7 @@ class MemoryEngine:
                     uid,
                     last_u,
                     turn_ts=turn_ts,
+                    memory_context=memory_context,
                     channel_id=cid,
                     speaker_name=speaker_name,
                 )
@@ -1199,12 +1250,17 @@ class MemoryEngine:
         target_id = cid if cid is not None else uid
         last_u = ""
         turn_ts: str | None = None
+        pre_turn_state: dict[str, str] | None = None
         target_doc_key: tuple[str, str] | None = None
+        stream_started = False
+        stream_completed = False
         stream_failed = False
+        tail = b""
         try:
             async with self.slot_lock:
                 turn_ts = self._now_fn()
                 self._cancel_idle(target_id, scope_type=target_type)
+                pre_turn_state = self.store.get_effective_state(target_id, scope_type=target_type)
                 mounted_doc = self.store.get_mounted_doc(uid)
                 target_doc_key = (str(mounted_doc["doc_id"]), str(mounted_doc["prefix_hash"])) if mounted_doc else None
                 await self._ensure_chat_slot_for_user(uid, mounted_doc, channel_id=cid)
@@ -1224,20 +1280,31 @@ class MemoryEngine:
                     temperature=temperature,
                     extra_params=extra_params,
                 ):
+                    stream_started = True
+                    window = tail + chunk
+                    for line in window.split(b"\n"):
+                        if line.rstrip(b"\r") in (b"data: [DONE]", b"data:[DONE]"):
+                            stream_completed = True
+                            break
+                    tail = window[-32:]
                     yield chunk
+                if stream_started:
+                    stream_completed = True
         except Exception:
             stream_failed = True
             raise
         finally:
-            if not stream_failed:
+            if stream_completed and not stream_failed:
                 # OpenAI SDK closes the stream immediately on [DONE], triggering GeneratorExit.
-                # Schedule snapshot save + user-only extraction in a detached task so it always runs.
+                # Schedule snapshot save + user-only extraction in a detached task so it always runs,
+                # while skipping finalization when cancelled before streaming began or when the client disconnected mid-stream before [DONE].
                 loop = asyncio.get_running_loop()
                 task = loop.create_task(
                     self._finalize_stream_turn(
                         uid,
                         last_u,
                         turn_ts=turn_ts,
+                        memory_context=pre_turn_state,
                         expected_doc_key=target_doc_key,
                         channel_id=cid,
                         speaker_name=clean_speaker,
