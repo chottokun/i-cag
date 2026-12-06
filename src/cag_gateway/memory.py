@@ -762,13 +762,22 @@ class MemoryEngine:
                 if not isinstance(demote_list, list):
                     demote_list = []
                 if isinstance(new_base, dict):
+                    known_valid: dict[str, str] = {k: v for k, v in base.items() if not is_unknown_value(v)}
+                    for item in buf:
+                        bk, bv = str(item["key"]).strip(), str(item["value"]).strip()
+                        if bk and not is_unknown_value(bv):
+                            known_valid[bk] = bv
                     clean_base: dict[str, str] = {}
                     for k, v in new_base.items():
                         if k is None or v is None:
                             continue
                         sk = str(k).strip()
                         sv = str(v).strip()
-                        if not sk or is_unknown_value(sv):
+                        if not sk:
+                            continue
+                        if is_unknown_value(sv):
+                            if sk in known_valid:
+                                clean_base[sk] = known_valid[sk]
                             continue
                         clean_base[sk] = sv
                     clean_demote: list[dict[str, str]] = []
@@ -1244,7 +1253,9 @@ class MemoryEngine:
         pre_turn_state: dict[str, str] | None = None
         target_doc_key: tuple[str, str] | None = None
         stream_started = False
+        stream_completed = False
         stream_failed = False
+        tail = b""
         try:
             async with self.slot_lock:
                 turn_ts = self._now_fn()
@@ -1270,12 +1281,17 @@ class MemoryEngine:
                     extra_params=extra_params,
                 ):
                     stream_started = True
+                    tail = (tail + chunk)[-32:]
+                    if b"[DONE]" in tail:
+                        stream_completed = True
                     yield chunk
+                if stream_started:
+                    stream_completed = True
         except Exception:
             stream_failed = True
             raise
         finally:
-            if stream_started and not stream_failed:
+            if stream_completed and not stream_failed:
                 # OpenAI SDK closes the stream immediately on [DONE], triggering GeneratorExit.
                 # Schedule snapshot save + user-only extraction in a detached task so it always runs,
                 # while skipping finalization if cancelled before streaming actually began.

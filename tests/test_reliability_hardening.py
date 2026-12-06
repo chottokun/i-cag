@@ -260,3 +260,68 @@ async def test_chat_stream_pre_turn_state_survives_interleaving_mutation(tmp_pat
     extract_user_msg = extract_calls[0]["messages"][1]["content"]
     assert "居住地: 東京" in extract_user_msg
     assert "札幌" not in extract_user_msg
+
+
+async def test_consolidate_with_llm_preserves_known_valid_value_when_llm_outputs_unknown(tmp_path: Path) -> None:
+    cfg = GatewayConfig(data_dir=tmp_path / "data", snapshot_dir=tmp_path / "snap")
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    llama = _DreamOverrideFake(
+        cfg.snapshot_dir,
+        '{"hot_base": {"仕事": "不明", "メモ": "N/A", "居住地": "大阪"}, "demote_to_rag": []}',
+    )
+    engine = MemoryEngine(cfg, store, llama)
+
+    new_base, demoted, mode = await engine.consolidate_with_llm(
+        {"仕事": "エンジニア", "居住地": "東京"},
+        [{"key": "仕事", "value": "フリーランス"}, {"key": "居住地", "value": "大阪"}],
+    )
+    assert mode == "llm_consolidate"
+    assert new_base == {"仕事": "フリーランス", "居住地": "大阪"}
+    assert demoted == []
+
+
+async def test_chat_stream_mid_stream_disconnect_before_done_skips_finalization(tmp_path: Path) -> None:
+    class _MultiChunkFake(FakeLlamaSlotClient):
+        async def stream_chat(self, messages, *, cache_prompt=True, max_tokens=512, temperature=0.2, extra_params=None):
+            yield b'data: {"choices":[{"delta":{"content":"part1"}}]}\n\n'
+            yield b'data: {"choices":[{"delta":{"content":"part2"}}]}\n\n'
+            yield b"data: [DONE]\n\n"
+
+    cfg = GatewayConfig(data_dir=tmp_path / "data", snapshot_dir=tmp_path / "snap")
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    llama = _MultiChunkFake(cfg.snapshot_dir)
+    engine = MemoryEngine(cfg, store, llama)
+
+    gen = engine.chat_stream("alice", [{"role": "user", "content": "東京に住んでいます"}])
+    first = await anext(gen)
+    assert b"part1" in first
+    await gen.aclose()  # Simulate client disconnect mid-stream before [DONE]
+    await engine.wait_background_tasks()
+
+    save_actions = [a for a in llama.slot_actions if a[0] == "save"]
+    assert save_actions == []
+    assert store.get_buffer("alice") == []
+
+
+async def test_chat_stream_immediate_close_on_split_done_marker_still_finalizes(tmp_path: Path) -> None:
+    class _SplitDoneFake(FakeLlamaSlotClient):
+        async def stream_chat(self, messages, *, cache_prompt=True, max_tokens=512, temperature=0.2, extra_params=None):
+            yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            yield b"data: [DO"
+            yield b"NE]\n\n"
+
+    cfg = GatewayConfig(data_dir=tmp_path / "data", snapshot_dir=tmp_path / "snap")
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    llama = _SplitDoneFake(cfg.snapshot_dir)
+    engine = MemoryEngine(cfg, store, llama)
+
+    gen = engine.chat_stream("alice", [{"role": "user", "content": "東京に住んでいます"}])
+    await anext(gen)
+    await anext(gen)
+    last = await anext(gen)
+    assert last == b"NE]\n\n"
+    await gen.aclose()  # OpenAI SDK closes immediately on [DONE]
+    await engine.wait_background_tasks()
+
+    save_actions = [a for a in llama.slot_actions if a[0] == "save"]
+    assert len(save_actions) == 1
