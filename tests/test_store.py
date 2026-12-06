@@ -20,7 +20,6 @@ def store(tmp_path) -> SQLiteMemoryStore:
         ("a b/c\\d", "a_b_c_d"),
         ("", "default_user"),
         ("   ", "default_user"),
-        ("ユーザー", "____"),
     ],
 )
 def test_sanitize_user_id(raw: str, expected: str) -> None:

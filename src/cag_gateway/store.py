@@ -16,7 +16,19 @@ logger = logging.getLogger(__name__)
 
 
 def utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _ts_gt(a: str, b: str) -> bool:
+    """Compare two ISO-8601 UTC timestamps, tolerating mixed second/microsecond precision."""
+    if not a or not b:
+        return a > b
+    try:
+        dt_a = datetime.fromisoformat(a.replace("Z", "+00:00"))
+        dt_b = datetime.fromisoformat(b.replace("Z", "+00:00"))
+        return dt_a > dt_b
+    except ValueError:
+        return a > b
 
 
 ScopeType = Literal["user", "channel"]
@@ -60,26 +72,27 @@ def is_unknown_value(value: str) -> bool:
     return not normalized or normalized in UNKNOWN_VALUE_MARKERS
 
 
-def sanitize_user_id(user_id: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", (user_id or "default_user").strip())
-    if not cleaned:
-        return "default_user"
-    if len(cleaned) > MAX_USER_ID_LEN:
-        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
-        return f"{cleaned[:48]}_{digest}"
+def _sanitize_scope_token(raw: str, max_len: int) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", raw)
+    has_non_ascii = any(ord(ch) > 127 for ch in raw)
+    if has_non_ascii or len(cleaned) > max_len:
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        prefix_limit = min(48, max(1, max_len - len(digest) - 1))
+        return f"{cleaned[:prefix_limit]}_{digest}"
     return cleaned
+
+
+def sanitize_user_id(user_id: str) -> str:
+    raw = (user_id or "default_user").strip()
+    if not raw:
+        return "default_user"
+    return _sanitize_scope_token(raw, MAX_USER_ID_LEN)
 
 
 def sanitize_channel_id(channel_id: str | None) -> str | None:
     if not channel_id or not channel_id.strip():
         return None
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", channel_id.strip())
-    if not cleaned:
-        return None
-    if len(cleaned) > MAX_CHANNEL_ID_LEN:
-        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
-        return f"{cleaned[:48]}_{digest}"
-    return cleaned
+    return _sanitize_scope_token(channel_id.strip(), MAX_CHANNEL_ID_LEN)
 
 
 def _normalize_scope_id(scope_type: ScopeType, raw_id: str) -> str:
@@ -418,34 +431,17 @@ class SQLiteMemoryStore:
         ]
 
         with self._connect() as conn:
-            conn.execute("DELETE FROM hot_memory WHERE scope_type = ? AND scope_id = ?", (scope_type, sid))
-            conn.executemany(
-                "INSERT INTO hot_memory (scope_type, scope_id, key, value, updated_at) VALUES (?, ?, ?, ?, ?)",
-                [(scope_type, sid, str(k), str(v), now) for k, v in new_base.items()],
-            )
-            conn.execute("DELETE FROM append_buffer WHERE scope_type = ? AND scope_id = ?", (scope_type, sid))
-            if demoted_records:
-                conn.executemany(
-                    "INSERT INTO cold_rag_archive (user_id, scope_type, scope_id, key, value, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    [(r["user_id"], scope_type, sid, r["key"], r["value"], r["source"], r["ts"]) for r in demoted_records],
-                )
-            hot_keys = list(new_base.keys())
-            conn.execute(
-                """
-                INSERT INTO dream_logs (user_id, scope_type, scope_id, trigger, mode, merged_buf_items, hot_keys_json, demoted_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    uid_col,
-                    scope_type,
-                    sid,
-                    trigger,
-                    mode,
-                    merged_buf_items,
-                    json.dumps(hot_keys, ensure_ascii=False),
-                    json.dumps(demoted_records, ensure_ascii=False),
-                    now,
-                ),
+            hot_keys = self._write_dream_result_on_conn(
+                conn,
+                scope_type=scope_type,
+                sid=sid,
+                uid_col=uid_col,
+                new_base=new_base,
+                demoted_records=demoted_records,
+                trigger=trigger,
+                mode=mode,
+                merged_buf_items=merged_buf_items,
+                now=now,
             )
 
         res: dict[str, Any] = {
@@ -462,6 +458,116 @@ class SQLiteMemoryStore:
         if scope_type == "channel":
             res["channel_id"] = sid
         return res
+
+    @staticmethod
+    def _write_dream_result_on_conn(
+        conn: sqlite3.Connection,
+        *,
+        scope_type: ScopeType,
+        sid: str,
+        uid_col: str,
+        new_base: dict[str, str],
+        demoted_records: list[dict[str, str]],
+        trigger: str,
+        mode: str,
+        merged_buf_items: int,
+        now: str,
+    ) -> list[str]:
+        conn.execute("DELETE FROM hot_memory WHERE scope_type = ? AND scope_id = ?", (scope_type, sid))
+        conn.executemany(
+            "INSERT INTO hot_memory (scope_type, scope_id, key, value, updated_at) VALUES (?, ?, ?, ?, ?)",
+            [(scope_type, sid, str(k), str(v), now) for k, v in new_base.items()],
+        )
+        conn.execute("DELETE FROM append_buffer WHERE scope_type = ? AND scope_id = ?", (scope_type, sid))
+        if demoted_records:
+            conn.executemany(
+                "INSERT INTO cold_rag_archive (user_id, scope_type, scope_id, key, value, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(r["user_id"], scope_type, sid, r["key"], r["value"], r["source"], r["ts"]) for r in demoted_records],
+            )
+        hot_keys = list(new_base.keys())
+        conn.execute(
+            """
+            INSERT INTO dream_logs (user_id, scope_type, scope_id, trigger, mode, merged_buf_items, hot_keys_json, demoted_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uid_col,
+                scope_type,
+                sid,
+                trigger,
+                mode,
+                merged_buf_items,
+                json.dumps(hot_keys, ensure_ascii=False),
+                json.dumps(demoted_records, ensure_ascii=False),
+                now,
+            ),
+        )
+        return hot_keys
+
+    def commit_dream_with_flags(
+        self,
+        target_id: str,
+        new_base: dict[str, str],
+        buf: list[dict[str, Any]],
+        max_hot_keys: int,
+        demoted: list[dict[str, str]],
+        *,
+        trigger: str,
+        mode: str,
+        merged_buf_items: int,
+        scope_type: ScopeType = "user",
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Atomically resolve pending correction flags and commit the consolidated Dreaming result."""
+        sid = _normalize_scope_id(scope_type, target_id)
+        uid_col = sid if scope_type == "user" else ""
+        now = utc_now_iso()
+        with self._connect() as conn:
+            applied, skipped = self._resolve_flags_on_conn(
+                conn,
+                scope_type=scope_type,
+                sid=sid,
+                new_base=new_base,
+                buf=buf,
+                max_hot_keys=max_hot_keys,
+                demoted=demoted,
+                now=now,
+            )
+            demoted_records = [
+                {
+                    "ts": now,
+                    "user_id": uid_col,
+                    "key": str(d["key"]),
+                    "value": str(d["value"]),
+                    "source": "dream_demotion",
+                }
+                for d in demoted
+            ]
+            hot_keys = self._write_dream_result_on_conn(
+                conn,
+                scope_type=scope_type,
+                sid=sid,
+                uid_col=uid_col,
+                new_base=new_base,
+                demoted_records=demoted_records,
+                trigger=trigger,
+                mode=mode,
+                merged_buf_items=merged_buf_items,
+                now=now,
+            )
+        res: dict[str, Any] = {
+            "ts": now,
+            "user_id": sid if scope_type == "user" else None,
+            "scope_type": scope_type,
+            "scope_id": sid,
+            "trigger": trigger,
+            "mode": mode,
+            "merged_buf_items": merged_buf_items,
+            "hot_keys": hot_keys,
+            "demoted_to_rag": demoted_records,
+        }
+        if scope_type == "channel":
+            res["channel_id"] = sid
+        return res, applied, skipped
 
     def list_all_users(self) -> list[str]:
         with self._connect() as conn:
@@ -765,6 +871,61 @@ class SQLiteMemoryStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    @staticmethod
+    def _resolve_flags_on_conn(
+        conn: sqlite3.Connection,
+        *,
+        scope_type: ScopeType,
+        sid: str,
+        new_base: dict[str, str],
+        buf: list[dict[str, Any]],
+        max_hot_keys: int,
+        demoted: list[dict[str, str]],
+        now: str,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        rows = conn.execute(
+            "SELECT id, key, action, value, source, evidence_text, created_at FROM correction_flags WHERE scope_type = ? AND scope_id = ? AND status = 'pending' ORDER BY id ASC",
+            (scope_type, sid),
+        ).fetchall()
+        pending = [dict(r) for r in rows]
+        if not pending:
+            return [], []
+        latest_buf_ts: dict[str, str] = {}
+        for item in buf:
+            k = str(item["key"])
+            ts = str(item.get("ts", ""))
+            if _ts_gt(ts, latest_buf_ts.get(k, "")):
+                latest_buf_ts[k] = ts
+        applied: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        status_updates: list[tuple[str, str | None, int]] = []
+        for f in pending:
+            key = f["key"]
+            if _ts_gt(latest_buf_ts.get(key, ""), str(f["created_at"])):
+                skipped.append({"key": key, "action": f["action"], "reason": "superseded_by_newer_append"})
+                status_updates.append(("superseded", None, f["id"]))
+                continue
+            if f["action"] == "retract":
+                new_base.pop(key, None)
+                demoted[:] = [d for d in demoted if d.get("key") != key]
+            elif f["action"] == "replace" and f["value"]:
+                new_base[key] = f["value"]
+                demoted[:] = [d for d in demoted if d.get("key") != key]
+            else:
+                skipped.append({"key": key, "action": f["action"], "reason": "invalid_flag"})
+                status_updates.append(("superseded", None, f["id"]))
+                continue
+            applied.append({"key": key, "action": f["action"], "value": f["value"]})
+            status_updates.append(("applied", now, f["id"]))
+        while len(new_base) > max_hot_keys:
+            old_k = next(iter(new_base))
+            demoted.append({"key": old_k, "value": new_base.pop(old_k)})
+        conn.executemany(
+            "UPDATE correction_flags SET status = ?, applied_at = ? WHERE id = ?",
+            status_updates,
+        )
+        return applied, skipped
+
     def resolve_flags_for_base(
         self,
         target_id: str,
@@ -785,46 +946,18 @@ class SQLiteMemoryStore:
         new_base and demoted in place; returns (applied, skipped).
         """
         sid = _normalize_scope_id(scope_type, target_id)
-        pending = self.list_pending_flags(sid, scope_type=scope_type)
-        if not pending:
-            return [], []
-        latest_buf_ts: dict[str, str] = {}
-        for item in buf:
-            k = str(item["key"])
-            ts = str(item.get("ts", ""))
-            if ts > latest_buf_ts.get(k, ""):
-                latest_buf_ts[k] = ts
         now = utc_now_iso()
-        applied: list[dict[str, Any]] = []
-        skipped: list[dict[str, Any]] = []
-        status_updates: list[tuple[str, str | None, int]] = []
-        for f in pending:
-            key = f["key"]
-            if latest_buf_ts.get(key, "") > str(f["created_at"]):
-                skipped.append({"key": key, "action": f["action"], "reason": "superseded_by_newer_append"})
-                status_updates.append(("superseded", None, f["id"]))
-                continue
-            if f["action"] == "retract":
-                new_base.pop(key, None)
-                demoted[:] = [d for d in demoted if d.get("key") != key]
-            elif f["action"] == "replace" and f["value"]:
-                new_base[key] = f["value"]
-                demoted[:] = [d for d in demoted if d.get("key") != key]
-            else:
-                skipped.append({"key": key, "action": f["action"], "reason": "invalid_flag"})
-                status_updates.append(("superseded", None, f["id"]))
-                continue
-            applied.append({"key": key, "action": f["action"], "value": f["value"]})
-            status_updates.append(("applied", now, f["id"]))
-        while len(new_base) > max_hot_keys:
-            old_k = next(iter(new_base))
-            demoted.append({"key": old_k, "value": new_base.pop(old_k)})
         with self._connect() as conn:
-            conn.executemany(
-                "UPDATE correction_flags SET status = ?, applied_at = ? WHERE id = ?",
-                status_updates,
+            return self._resolve_flags_on_conn(
+                conn,
+                scope_type=scope_type,
+                sid=sid,
+                new_base=new_base,
+                buf=buf,
+                max_hot_keys=max_hot_keys,
+                demoted=demoted,
+                now=now,
             )
-        return applied, skipped
 
     # ------------------------------------------------------------------
     # Knowledge document registry, mounts, and user snapshot metadata
