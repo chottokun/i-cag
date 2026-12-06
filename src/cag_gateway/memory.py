@@ -702,7 +702,8 @@ class MemoryEngine:
         except json.JSONDecodeError:
             pass
         decoder = json.JSONDecoder()
-        fallback_obj: dict[str, Any] | None = None
+        last_matched: dict[str, Any] | None = None
+        last_fallback: dict[str, Any] | None = None
         pos = 0
         while True:
             idx = candidate.find("{", pos)
@@ -715,11 +716,11 @@ class MemoryEngine:
                 continue
             if isinstance(obj, dict):
                 if required_key is None or required_key in obj:
-                    return obj
-                if fallback_obj is None:
-                    fallback_obj = obj
+                    last_matched = obj
+                else:
+                    last_fallback = obj
             pos = end
-        return fallback_obj
+        return last_matched if last_matched is not None else last_fallback
 
     async def consolidate_with_llm(
         self,

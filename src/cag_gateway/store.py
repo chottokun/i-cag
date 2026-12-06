@@ -20,14 +20,18 @@ def utc_now_iso() -> str:
 
 
 def _ts_gt(a: str, b: str) -> bool:
-    """Compare two ISO-8601 UTC timestamps, tolerating mixed second/microsecond precision."""
+    """Compare two ISO-8601 UTC timestamps, tolerating mixed precision and naive/aware formats."""
     if not a or not b:
         return a > b
     try:
         dt_a = datetime.fromisoformat(a.replace("Z", "+00:00"))
         dt_b = datetime.fromisoformat(b.replace("Z", "+00:00"))
+        if dt_a.tzinfo is None:
+            dt_a = dt_a.replace(tzinfo=UTC)
+        if dt_b.tzinfo is None:
+            dt_b = dt_b.replace(tzinfo=UTC)
         return dt_a > dt_b
-    except ValueError:
+    except (ValueError, TypeError):
         return a > b
 
 
@@ -75,7 +79,8 @@ def is_unknown_value(value: str) -> bool:
 def _sanitize_scope_token(raw: str, max_len: int) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", raw)
     has_non_ascii = any(ord(ch) > 127 for ch in raw)
-    if has_non_ascii or len(cleaned) > max_len:
+    no_alnum = not any(ch.isalnum() for ch in cleaned)
+    if has_non_ascii or no_alnum or len(cleaned) > max_len:
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
         prefix_limit = min(48, max(1, max_len - len(digest) - 1))
         return f"{cleaned[:prefix_limit]}_{digest}"

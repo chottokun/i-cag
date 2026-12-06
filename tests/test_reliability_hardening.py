@@ -205,3 +205,58 @@ async def test_chat_stream_captures_pre_turn_state_for_backstop_extraction(tmp_p
     extract_calls = [c for c in llama.calls if c["slot"] == cfg.extract_slot]
     assert len(extract_calls) == 1
     assert "居住地: 東京" in extract_calls[0]["messages"][1]["content"]
+
+
+def test_sanitize_idempotency_and_punctuation_only_collision_resistance() -> None:
+    for raw in ("alice", "太郎", "花子", "team-開発", "???", "!!!"):
+        once = sanitize_user_id(raw)
+        assert sanitize_user_id(once) == once
+    assert sanitize_user_id("???") != sanitize_user_id("!!!")
+    assert sanitize_channel_id("???") != sanitize_channel_id("!!!")
+
+
+def test_ts_gt_handles_naive_and_aware_timestamps_without_type_error() -> None:
+    assert _ts_gt("2026-12-06T12:00:01", "2026-12-06T12:00:00Z") is True
+    assert _ts_gt("2026-12-06T12:00:00", "2026-12-06T12:00:00Z") is False
+    assert _ts_gt("2026-12-06T12:00:00.500000Z", "2026-12-06T12:00:00") is True
+    assert _ts_gt("2026-12-06T12:00:00", "2026-12-06T12:00:00.500000Z") is False
+
+
+async def test_consolidate_with_llm_prefers_final_hot_base_over_thinking_draft(tmp_path: Path) -> None:
+    cfg = GatewayConfig(data_dir=tmp_path / "data", snapshot_dir=tmp_path / "snap")
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    thinking_with_draft = (
+        '思考: 既存の {"hot_base": {"居住地": "東京"}, "demote_to_rag": []} から更新を検討する。\n'
+        '最終出力:\n{"hot_base": {"居住地": "大阪"}, "demote_to_rag": []}'
+    )
+    llama = _DreamOverrideFake(cfg.snapshot_dir, thinking_with_draft)
+    engine = MemoryEngine(cfg, store, llama)
+
+    new_base, demoted, mode = await engine.consolidate_with_llm(
+        {"居住地": "東京"},
+        [{"key": "居住地", "value": "大阪"}],
+    )
+    assert mode == "llm_consolidate"
+    assert new_base == {"居住地": "大阪"}
+    assert demoted == []
+
+
+async def test_chat_stream_pre_turn_state_survives_interleaving_mutation(tmp_path: Path) -> None:
+    cfg = GatewayConfig(data_dir=tmp_path / "data", snapshot_dir=tmp_path / "snap")
+    store = SQLiteMemoryStore(cfg.data_dir / "m.db", cfg.snapshot_dir)
+    store.commit_dream_result("alice", {"居住地": "東京"}, [], trigger="init", mode="init", merged_buf_items=0)
+    llama = FakeLlamaSlotClient(cfg.snapshot_dir)
+    engine = MemoryEngine(cfg, store, llama)
+
+    gen = engine.chat_stream("alice", [{"role": "user", "content": "大阪に引っ越しました"}])
+    chunks = [c async for c in gen]
+    assert chunks
+    # Mutate buffer BEFORE background _finalize_stream_turn acquires slot_lock
+    store.append_facts("alice", [{"key": "居住地", "value": "札幌"}])
+    await engine.wait_background_tasks()
+
+    extract_calls = [c for c in llama.calls if c["slot"] == cfg.extract_slot]
+    assert len(extract_calls) == 1
+    extract_user_msg = extract_calls[0]["messages"][1]["content"]
+    assert "居住地: 東京" in extract_user_msg
+    assert "札幌" not in extract_user_msg
