@@ -24,6 +24,8 @@ class FakeLlamaSlotClient:
         fail_doc_prefill: bool = False,
         fail_chat_slot_restore: bool = False,
         simulate_lcp_cache: bool = False,
+        extract_fn: Callable[[str, str], tuple[list[dict[str, str]], list[dict[str, Any]]]] | None = None,
+        chat_reply_fn: Callable[[list[dict[str, Any]]], str] | None = None,
     ) -> None:
         self.snapshot_dir = snapshot_dir
         self.fail_consolidate_json = fail_consolidate_json
@@ -36,6 +38,8 @@ class FakeLlamaSlotClient:
         self.fail_doc_prefill = fail_doc_prefill
         self.fail_chat_slot_restore = fail_chat_slot_restore
         self.simulate_lcp_cache = simulate_lcp_cache
+        self.extract_fn = extract_fn
+        self.chat_reply_fn = chat_reply_fn
         self.chat_slot_prompt: str = ""
         self.saved_prompts: dict[str, str] = {}
         self.calls: list[dict[str, Any]] = []
@@ -105,8 +109,14 @@ class FakeLlamaSlotClient:
         if "JSON抽出器" in sys_msg:
             if self.extract_raw_reply is not None:
                 content = self.extract_raw_reply
+            elif self.extract_fn is not None:
+                facts, corrections = self.extract_fn(sys_msg, user_msg)
+                content = json.dumps({"facts": facts, "corrections": corrections}, ensure_ascii=False)
             else:
-                _, sep, utterance = user_msg.partition("ユーザー発言:")
+                if "発言内容:" in user_msg:
+                    _, sep, utterance = user_msg.partition("発言内容:")
+                else:
+                    _, sep, utterance = user_msg.partition("ユーザー発言:")
                 target_msg = utterance if sep else user_msg
                 if self.extract_facts is not None:
                     facts = list(self.extract_facts)
@@ -179,7 +189,12 @@ class FakeLlamaSlotClient:
         else:
             self.chat_slot_prompt = sys_msg
             timings = {"cache_n": 128, "prompt_n": 24}
-        reply = self.chat_reply if self.chat_reply is not None else f"承知しました。記憶を参照して回答します。(sys_len={len(sys_msg)})"
+        if self.chat_reply_fn is not None:
+            reply = self.chat_reply_fn(messages)
+        elif self.chat_reply is not None:
+            reply = self.chat_reply
+        else:
+            reply = f"承知しました。記憶を参照して回答します。(sys_len={len(sys_msg)})"
         return {
             "id": "chat-1",
             "object": "chat.completion",

@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +19,9 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+ScopeType = Literal["user", "channel"]
 MAX_USER_ID_LEN = 64
+MAX_CHANNEL_ID_LEN = 64
 
 UNKNOWN_VALUE_MARKERS: frozenset[str] = frozenset(
     {
@@ -68,6 +70,29 @@ def sanitize_user_id(user_id: str) -> str:
     return cleaned
 
 
+def sanitize_channel_id(channel_id: str | None) -> str | None:
+    if not channel_id or not channel_id.strip():
+        return None
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", channel_id.strip())
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_CHANNEL_ID_LEN:
+        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
+        return f"{cleaned[:48]}_{digest}"
+    return cleaned
+
+
+def _normalize_scope_id(scope_type: ScopeType, raw_id: str) -> str:
+    if scope_type == "user":
+        return sanitize_user_id(raw_id)
+    if scope_type == "channel":
+        cid = sanitize_channel_id(raw_id)
+        if cid is None:
+            raise ValueError("channel_id must not be empty")
+        return cid
+    raise ValueError(f"Unsupported scope_type: {scope_type!r}")
+
+
 class SQLiteMemoryStore:
     """SQLite (WAL mode) persistence for per-user hot memory, append buffer, Cold RAG archive, and Dream logs."""
 
@@ -96,16 +121,19 @@ class SQLiteMemoryStore:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS hot_memory (
-                    user_id TEXT NOT NULL,
+                    scope_type TEXT NOT NULL DEFAULT 'user',
+                    scope_id TEXT NOT NULL,
                     key TEXT NOT NULL,
                     value TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    PRIMARY KEY (user_id, key)
+                    PRIMARY KEY (scope_type, scope_id, key)
                 );
 
                 CREATE TABLE IF NOT EXISTS append_buffer (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id TEXT NOT NULL,
+                    scope_type TEXT NOT NULL DEFAULT 'user',
+                    scope_id TEXT NOT NULL DEFAULT '',
                     key TEXT NOT NULL,
                     value TEXT NOT NULL,
                     provenance TEXT NOT NULL DEFAULT 'user_stated',
@@ -116,6 +144,8 @@ class SQLiteMemoryStore:
                 CREATE TABLE IF NOT EXISTS cold_rag_archive (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id TEXT NOT NULL,
+                    scope_type TEXT NOT NULL DEFAULT 'user',
+                    scope_id TEXT NOT NULL DEFAULT '',
                     key TEXT NOT NULL,
                     value TEXT NOT NULL,
                     source TEXT NOT NULL DEFAULT 'dream_demotion',
@@ -126,6 +156,8 @@ class SQLiteMemoryStore:
                 CREATE TABLE IF NOT EXISTS dream_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id TEXT NOT NULL,
+                    scope_type TEXT NOT NULL DEFAULT 'user',
+                    scope_id TEXT NOT NULL DEFAULT '',
                     trigger TEXT NOT NULL,
                     mode TEXT NOT NULL,
                     merged_buf_items INTEGER NOT NULL,
@@ -137,6 +169,8 @@ class SQLiteMemoryStore:
                 CREATE TABLE IF NOT EXISTS correction_flags (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id TEXT NOT NULL,
+                    scope_type TEXT NOT NULL DEFAULT 'user',
+                    scope_id TEXT NOT NULL DEFAULT '',
                     key TEXT NOT NULL,
                     action TEXT NOT NULL,
                     value TEXT,
@@ -170,22 +204,98 @@ class SQLiteMemoryStore:
                 CREATE INDEX IF NOT EXISTS idx_knowledge_mounts_doc ON knowledge_mounts (doc_id);
 
                 CREATE TABLE IF NOT EXISTS user_snapshot_meta (
-                    user_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    channel_id TEXT NOT NULL DEFAULT '',
                     doc_id TEXT,
                     doc_prefix_hash TEXT,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, channel_id)
                 );
                 """
             )
-            cols = {row["name"] for row in conn.execute("PRAGMA table_info(correction_flags)").fetchall()}
-            if "evidence_text" not in cols:
-                conn.execute("ALTER TABLE correction_flags ADD COLUMN evidence_text TEXT")
+            conn.execute("BEGIN")
 
-    def snapshot_name(self, user_id: str) -> str:
-        return f"user_{sanitize_user_id(user_id)}_current.bin"
+            # 1) hot_memory primary key migration
+            hot_cols = {row["name"] for row in conn.execute("PRAGMA table_info(hot_memory)").fetchall()}
+            if "scope_type" not in hot_cols:
+                conn.execute(
+                    """
+                    CREATE TABLE hot_memory_v2 (
+                        scope_type TEXT NOT NULL DEFAULT 'user',
+                        scope_id TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (scope_type, scope_id, key)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO hot_memory_v2 (scope_type, scope_id, key, value, updated_at)
+                    SELECT 'user', user_id, key, value, updated_at FROM hot_memory
+                    """
+                )
+                conn.execute("DROP TABLE hot_memory")
+                conn.execute("ALTER TABLE hot_memory_v2 RENAME TO hot_memory")
 
-    def snapshot_path(self, user_id: str) -> Path:
-        return self.snapshot_dir / self.snapshot_name(user_id)
+            # 2) append_buffer / cold_rag_archive / correction_flags / dream_logs migrations
+            for table, update_sql in (
+                ("append_buffer", "UPDATE append_buffer SET scope_id = user_id WHERE scope_id = ''"),
+                ("cold_rag_archive", "UPDATE cold_rag_archive SET scope_id = user_id WHERE scope_id = ''"),
+                ("correction_flags", "UPDATE correction_flags SET scope_id = user_id WHERE scope_id = ''"),
+                ("dream_logs", "UPDATE dream_logs SET scope_id = user_id WHERE scope_id = ''"),
+            ):
+                t_cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                if "scope_type" not in t_cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN scope_type TEXT NOT NULL DEFAULT 'user'")
+                if "scope_id" not in t_cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN scope_id TEXT NOT NULL DEFAULT ''")
+                if table == "correction_flags" and "evidence_text" not in t_cols:
+                    conn.execute("ALTER TABLE correction_flags ADD COLUMN evidence_text TEXT")
+                conn.execute(update_sql)
+
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_append_buffer_scope ON append_buffer (scope_type, scope_id, id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_rag_scope ON cold_rag_archive (scope_type, scope_id, id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_correction_flags_scope ON correction_flags (scope_type, scope_id, status, id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_dream_logs_scope ON dream_logs (scope_type, scope_id, id)")
+
+            # 3) user_snapshot_meta migration
+            meta_cols = {row["name"] for row in conn.execute("PRAGMA table_info(user_snapshot_meta)").fetchall()}
+            if "channel_id" not in meta_cols:
+                conn.execute(
+                    """
+                    CREATE TABLE user_snapshot_meta_v2 (
+                        user_id TEXT NOT NULL,
+                        channel_id TEXT NOT NULL DEFAULT '',
+                        doc_id TEXT,
+                        doc_prefix_hash TEXT,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (user_id, channel_id)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO user_snapshot_meta_v2 (user_id, channel_id, doc_id, doc_prefix_hash, updated_at)
+                    SELECT user_id, '', doc_id, doc_prefix_hash, updated_at FROM user_snapshot_meta
+                    """
+                )
+                conn.execute("DROP TABLE user_snapshot_meta")
+                conn.execute("ALTER TABLE user_snapshot_meta_v2 RENAME TO user_snapshot_meta")
+
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_user_snapshot_meta_channel ON user_snapshot_meta (channel_id)")
+
+    def snapshot_name(self, user_id: str, *, channel_id: str | None = None) -> str:
+        uid = sanitize_user_id(user_id)
+        cid = sanitize_channel_id(channel_id)
+        if cid is None:
+            return f"user_{uid}_current.bin"
+        digest = hashlib.sha256(f"{uid}\x00{cid}".encode()).hexdigest()[:12]
+        return f"chctx_{uid[:24]}_{cid[:24]}_{digest}_current.bin"
+
+    def snapshot_path(self, user_id: str, *, channel_id: str | None = None) -> Path:
+        return self.snapshot_dir / self.snapshot_name(user_id, channel_id=channel_id)
 
     def doc_snapshot_name(self, doc_id: str, prefix_hash: str) -> str:
         return f"doc_{doc_id}_{prefix_hash[:16]}.bin"
@@ -193,71 +303,78 @@ class SQLiteMemoryStore:
     def doc_snapshot_path(self, doc_id: str, prefix_hash: str) -> Path:
         return self.snapshot_dir / self.doc_snapshot_name(doc_id, prefix_hash)
 
-    def get_hot_base(self, user_id: str) -> dict[str, str]:
-        uid = sanitize_user_id(user_id)
+    def get_hot_base(self, target_id: str, *, scope_type: ScopeType = "user") -> dict[str, str]:
+        sid = _normalize_scope_id(scope_type, target_id)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT key, value FROM hot_memory WHERE user_id = ? ORDER BY updated_at ASC, key ASC",
-                (uid,),
+                "SELECT key, value FROM hot_memory WHERE scope_type = ? AND scope_id = ? ORDER BY updated_at ASC, key ASC",
+                (scope_type, sid),
             ).fetchall()
         return {r["key"]: r["value"] for r in rows}
 
-    def get_buffer(self, user_id: str) -> list[dict[str, Any]]:
-        uid = sanitize_user_id(user_id)
+    def get_buffer(self, target_id: str, *, scope_type: ScopeType = "user") -> list[dict[str, Any]]:
+        sid = _normalize_scope_id(scope_type, target_id)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, key, value, provenance, created_at FROM append_buffer WHERE user_id = ? ORDER BY id ASC",
-                (uid,),
+                "SELECT id, user_id, key, value, provenance, created_at FROM append_buffer WHERE scope_type = ? AND scope_id = ? ORDER BY id ASC",
+                (scope_type, sid),
             ).fetchall()
-        return [
-            {
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            item: dict[str, Any] = {
                 "id": r["id"],
                 "key": r["key"],
                 "value": r["value"],
                 "provenance": r["provenance"],
                 "ts": r["created_at"],
             }
-            for r in rows
-        ]
+            if scope_type == "channel":
+                item["user_id"] = r["user_id"]
+            result.append(item)
+        return result
 
     def append_facts(
         self,
-        user_id: str,
+        target_id: str,
         facts: list[dict[str, str]],
         provenance: str = "user_stated",
         *,
         created_at: str | None = None,
+        scope_type: ScopeType = "user",
+        actor_user_id: str | None = None,
     ) -> int:
         if not facts:
             return 0
-        uid = sanitize_user_id(user_id)
+        sid = _normalize_scope_id(scope_type, target_id)
+        uid_col = sid if scope_type == "user" else (sanitize_user_id(actor_user_id) if actor_user_id and actor_user_id.strip() else "")
         now = created_at or utc_now_iso()
-        valid_rows: list[tuple[str, str, str, str, str]] = []
+        valid_rows: list[tuple[str, str, str, str, str, str, str]] = []
         for f in facts:
             key = str(f["key"]).strip()
             val = str(f["value"]).strip()
             if not key or is_unknown_value(val):
-                logger.info("append_facts dropped unknown_value user=%s key=%s value=%r", uid, key, val)
+                logger.info("append_facts dropped unknown_value scope=%s:%s key=%s value=%r", scope_type, sid, key, val)
                 continue
-            valid_rows.append((uid, key, val, provenance, now))
+            valid_rows.append((uid_col, scope_type, sid, key, val, provenance, now))
         if not valid_rows:
             return 0
         with self._connect() as conn:
             conn.executemany(
-                "INSERT INTO append_buffer (user_id, key, value, provenance, created_at) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO append_buffer (user_id, scope_type, scope_id, key, value, provenance, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 valid_rows,
             )
         return len(valid_rows)
 
-    def get_cold_rag(self, user_id: str) -> list[dict[str, Any]]:
-        uid = sanitize_user_id(user_id)
+    def get_cold_rag(self, target_id: str, *, scope_type: ScopeType = "user") -> list[dict[str, Any]]:
+        sid = _normalize_scope_id(scope_type, target_id)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, user_id, key, value, source, created_at FROM cold_rag_archive WHERE user_id = ? ORDER BY id ASC",
-                (uid,),
+                "SELECT id, user_id, scope_type, scope_id, key, value, source, created_at FROM cold_rag_archive WHERE scope_type = ? AND scope_id = ? ORDER BY id ASC",
+                (scope_type, sid),
             ).fetchall()
-        return [
-            {
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            item: dict[str, Any] = {
                 "id": r["id"],
                 "ts": r["created_at"],
                 "user_id": r["user_id"],
@@ -265,29 +382,34 @@ class SQLiteMemoryStore:
                 "value": r["value"],
                 "source": r["source"],
             }
-            for r in rows
-        ]
+            if scope_type == "channel":
+                item["scope_type"] = r["scope_type"]
+                item["scope_id"] = r["scope_id"]
+            result.append(item)
+        return result
 
-    def export_cold_rag_jsonl(self, user_id: str) -> str:
-        items = self.get_cold_rag(user_id)
+    def export_cold_rag_jsonl(self, target_id: str, *, scope_type: ScopeType = "user") -> str:
+        items = self.get_cold_rag(target_id, scope_type=scope_type)
         return "\n".join(json.dumps(item, ensure_ascii=False) for item in items) + ("\n" if items else "")
 
     def commit_dream_result(
         self,
-        user_id: str,
+        target_id: str,
         new_base: dict[str, str],
         demoted: list[dict[str, str]],
         *,
         trigger: str,
         mode: str,
         merged_buf_items: int,
+        scope_type: ScopeType = "user",
     ) -> dict[str, Any]:
-        uid = sanitize_user_id(user_id)
+        sid = _normalize_scope_id(scope_type, target_id)
+        uid_col = sid if scope_type == "user" else ""
         now = utc_now_iso()
         demoted_records = [
             {
                 "ts": now,
-                "user_id": uid,
+                "user_id": uid_col,
                 "key": str(d["key"]),
                 "value": str(d["value"]),
                 "source": "dream_demotion",
@@ -296,25 +418,27 @@ class SQLiteMemoryStore:
         ]
 
         with self._connect() as conn:
-            conn.execute("DELETE FROM hot_memory WHERE user_id = ?", (uid,))
+            conn.execute("DELETE FROM hot_memory WHERE scope_type = ? AND scope_id = ?", (scope_type, sid))
             conn.executemany(
-                "INSERT INTO hot_memory (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
-                [(uid, str(k), str(v), now) for k, v in new_base.items()],
+                "INSERT INTO hot_memory (scope_type, scope_id, key, value, updated_at) VALUES (?, ?, ?, ?, ?)",
+                [(scope_type, sid, str(k), str(v), now) for k, v in new_base.items()],
             )
-            conn.execute("DELETE FROM append_buffer WHERE user_id = ?", (uid,))
+            conn.execute("DELETE FROM append_buffer WHERE scope_type = ? AND scope_id = ?", (scope_type, sid))
             if demoted_records:
                 conn.executemany(
-                    "INSERT INTO cold_rag_archive (user_id, key, value, source, created_at) VALUES (?, ?, ?, ?, ?)",
-                    [(r["user_id"], r["key"], r["value"], r["source"], r["ts"]) for r in demoted_records],
+                    "INSERT INTO cold_rag_archive (user_id, scope_type, scope_id, key, value, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [(r["user_id"], scope_type, sid, r["key"], r["value"], r["source"], r["ts"]) for r in demoted_records],
                 )
             hot_keys = list(new_base.keys())
             conn.execute(
                 """
-                INSERT INTO dream_logs (user_id, trigger, mode, merged_buf_items, hot_keys_json, demoted_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO dream_logs (user_id, scope_type, scope_id, trigger, mode, merged_buf_items, hot_keys_json, demoted_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    uid,
+                    uid_col,
+                    scope_type,
+                    sid,
                     trigger,
                     mode,
                     merged_buf_items,
@@ -324,23 +448,28 @@ class SQLiteMemoryStore:
                 ),
             )
 
-        return {
+        res: dict[str, Any] = {
             "ts": now,
-            "user_id": uid,
+            "user_id": sid if scope_type == "user" else None,
+            "scope_type": scope_type,
+            "scope_id": sid,
             "trigger": trigger,
             "mode": mode,
             "merged_buf_items": merged_buf_items,
             "hot_keys": hot_keys,
             "demoted_to_rag": demoted_records,
         }
+        if scope_type == "channel":
+            res["channel_id"] = sid
+        return res
 
     def list_all_users(self) -> list[str]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT DISTINCT user_id FROM hot_memory
+                SELECT DISTINCT scope_id AS user_id FROM hot_memory WHERE scope_type = 'user'
                 UNION
-                SELECT DISTINCT user_id FROM append_buffer
+                SELECT DISTINCT scope_id AS user_id FROM append_buffer WHERE scope_type = 'user'
                 ORDER BY user_id ASC
                 """
             ).fetchall()
@@ -350,22 +479,65 @@ class SQLiteMemoryStore:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT DISTINCT user_id FROM append_buffer
+                SELECT DISTINCT scope_id AS user_id FROM append_buffer WHERE scope_type = 'user'
                 UNION
-                SELECT user_id FROM hot_memory GROUP BY user_id HAVING COUNT(*) > ?
+                SELECT scope_id AS user_id FROM hot_memory WHERE scope_type = 'user' GROUP BY scope_id HAVING COUNT(*) > ?
                 UNION
-                SELECT DISTINCT user_id FROM correction_flags WHERE status = 'pending'
+                SELECT DISTINCT scope_id AS user_id FROM correction_flags WHERE scope_type = 'user' AND status = 'pending'
                 ORDER BY user_id ASC
                 """,
                 (max_hot_keys,),
             ).fetchall()
         return [r["user_id"] for r in rows]
 
+    def list_all_scopes(self) -> list[tuple[ScopeType, str]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT scope_type, scope_id FROM hot_memory
+                UNION
+                SELECT DISTINCT scope_type, scope_id FROM append_buffer
+                ORDER BY scope_type ASC, scope_id ASC
+                """
+            ).fetchall()
+        return [(cast(ScopeType, r["scope_type"]), str(r["scope_id"])) for r in rows]
+
+    def list_scopes_needing_dream(self, max_hot_keys: int) -> list[tuple[ScopeType, str]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT scope_type, scope_id FROM append_buffer
+                UNION
+                SELECT scope_type, scope_id FROM hot_memory GROUP BY scope_type, scope_id HAVING COUNT(*) > ?
+                UNION
+                SELECT DISTINCT scope_type, scope_id FROM correction_flags WHERE status = 'pending'
+                ORDER BY scope_type ASC, scope_id ASC
+                """,
+                (max_hot_keys,),
+            ).fetchall()
+        return [(cast(ScopeType, r["scope_type"]), str(r["scope_id"])) for r in rows]
+
+    def list_channels(self) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT scope_id FROM hot_memory WHERE scope_type = 'channel'
+                UNION
+                SELECT DISTINCT scope_id FROM append_buffer WHERE scope_type = 'channel'
+                UNION
+                SELECT DISTINCT scope_id FROM cold_rag_archive WHERE scope_type = 'channel'
+                UNION
+                SELECT DISTINCT scope_id FROM correction_flags WHERE scope_type = 'channel'
+                ORDER BY scope_id ASC
+                """
+            ).fetchall()
+        return [str(r["scope_id"]) for r in rows]
+
     def get_dream_logs(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, user_id, trigger, mode, merged_buf_items, hot_keys_json, demoted_json, created_at
+                SELECT id, user_id, scope_type, scope_id, trigger, mode, merged_buf_items, hot_keys_json, demoted_json, created_at
                 FROM dream_logs ORDER BY id DESC LIMIT ?
                 """,
                 (limit,),
@@ -375,6 +547,8 @@ class SQLiteMemoryStore:
                 "id": r["id"],
                 "ts": r["created_at"],
                 "user_id": r["user_id"],
+                "scope_type": r["scope_type"],
+                "scope_id": r["scope_id"],
                 "trigger": r["trigger"],
                 "mode": r["mode"],
                 "merged_buf_items": r["merged_buf_items"],
@@ -405,26 +579,29 @@ class SQLiteMemoryStore:
                 effective[f["key"]] = f["value"]
         return effective
 
-    def get_effective_state(self, user_id: str) -> dict[str, str]:
+    def get_effective_state(self, target_id: str, *, scope_type: ScopeType = "user") -> dict[str, str]:
         """Return the effective memory state: hot_base overridden by append_buffer and pending flags."""
-        uid = sanitize_user_id(user_id)
+        sid = _normalize_scope_id(scope_type, target_id)
         return self._fold_effective_state(
-            self.get_hot_base(uid),
-            self.get_buffer(uid),
-            self.list_pending_flags(uid),
+            self.get_hot_base(sid, scope_type=scope_type),
+            self.get_buffer(sid, scope_type=scope_type),
+            self.list_pending_flags(sid, scope_type=scope_type),
         )
 
     def record_correction_flags(
         self,
-        user_id: str,
+        target_id: str,
         corrections: list[dict[str, Any]],
         source: str = "trailing_judgment",
         *,
         evidence_text: str | None = None,
         created_at: str | None = None,
         same_turn_flags: dict[str, tuple[str, str | None]] | None = None,
+        scope_type: ScopeType = "user",
+        actor_user_id: str | None = None,
     ) -> dict[str, Any]:
-        uid = sanitize_user_id(user_id)
+        sid = _normalize_scope_id(scope_type, target_id)
+        uid_col = sid if scope_type == "user" else (sanitize_user_id(actor_user_id) if actor_user_id and actor_user_id.strip() else "")
         now = created_at or utc_now_iso()
         rows = []
         for c in corrections:
@@ -446,7 +623,7 @@ class SQLiteMemoryStore:
                 value = raw_val.strip()
                 if not value:
                     continue
-            rows.append((uid, key, action, value, source, evidence_text, now))
+            rows.append((uid_col, scope_type, sid, key, action, value, source, evidence_text, now))
         if not rows:
             return {"recorded": 0, "dropped": []}
         # Diff gate (design A): a correction that changes nothing is a
@@ -454,9 +631,9 @@ class SQLiteMemoryStore:
         # state = hot memory overridden by the latest buffer values, with
         # already-pending flags folded in (in order), so sequential
         # corrections across turns are gated against the latest intent.
-        base = self.get_hot_base(uid)
-        buf = self.get_buffer(uid)
-        pending = self.list_pending_flags(uid)
+        base = self.get_hot_base(sid, scope_type=scope_type)
+        buf = self.get_buffer(sid, scope_type=scope_type)
+        pending = self.list_pending_flags(sid, scope_type=scope_type)
         effective = self._fold_effective_state(base, buf, pending)
         kept = []
         dropped: list[dict[str, Any]] = []
@@ -464,12 +641,13 @@ class SQLiteMemoryStore:
         overridden: list[dict[str, Any]] = []
         handled_same_turn_keys: set[str] = set()
         for row in rows:
-            key, action, value = row[1], row[2], row[3]
+            key, action, value = row[3], row[4], row[5]
             if action == "replace" and value is not None and is_unknown_value(value):
                 dropped.append({"key": key, "action": "replace", "reason": "unknown_value"})
                 logger.info(
-                    "correction_flag dropped unknown_value user=%s source=%s key=%s value=%r",
-                    uid,
+                    "correction_flag dropped unknown_value scope=%s:%s source=%s key=%s value=%r",
+                    scope_type,
+                    sid,
                     source,
                     key,
                     value,
@@ -483,8 +661,9 @@ class SQLiteMemoryStore:
                 if action == first_action:
                     dropped.append({"key": key, "action": action, "reason": "same_turn_conflict"})
                     logger.info(
-                        "correction_flag same_turn_conflict user=%s key=%s first=(%s, %r) backstop=(%s, %r)",
-                        uid,
+                        "correction_flag same_turn_conflict scope=%s:%s key=%s first=(%s, %r) backstop=(%s, %r)",
+                        scope_type,
+                        sid,
                         key,
                         first_action,
                         first_value,
@@ -528,8 +707,9 @@ class SQLiteMemoryStore:
                     }
                 )
                 logger.info(
-                    "correction_flag same_turn_action_override user=%s key=%s superseded=(id=%s, %s, %r) adopted=(%s, %r)",
-                    uid,
+                    "correction_flag same_turn_action_override scope=%s:%s key=%s superseded=(id=%s, %s, %r) adopted=(%s, %r)",
+                    scope_type,
+                    sid,
                     key,
                     target_flag["id"] if target_flag is not None else None,
                     first_action,
@@ -559,7 +739,7 @@ class SQLiteMemoryStore:
                     )
                 if kept:
                     conn.executemany(
-                        "INSERT INTO correction_flags (user_id, key, action, value, source, evidence_text, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+                        "INSERT INTO correction_flags (user_id, scope_type, scope_id, key, action, value, source, evidence_text, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
                         kept,
                     )
         result: dict[str, Any] = {"recorded": len(kept), "dropped": dropped}
@@ -567,31 +747,33 @@ class SQLiteMemoryStore:
             result["overridden"] = overridden
         return result
 
-    def has_pending_flags(self, user_id: str) -> bool:
-        uid = sanitize_user_id(user_id)
+    def has_pending_flags(self, target_id: str, *, scope_type: ScopeType = "user") -> bool:
+        sid = _normalize_scope_id(scope_type, target_id)
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT 1 FROM correction_flags WHERE user_id = ? AND status = 'pending' LIMIT 1",
-                (uid,),
+                "SELECT 1 FROM correction_flags WHERE scope_type = ? AND scope_id = ? AND status = 'pending' LIMIT 1",
+                (scope_type, sid),
             ).fetchone()
         return row is not None
 
-    def list_pending_flags(self, user_id: str) -> list[dict[str, Any]]:
-        uid = sanitize_user_id(user_id)
+    def list_pending_flags(self, target_id: str, *, scope_type: ScopeType = "user") -> list[dict[str, Any]]:
+        sid = _normalize_scope_id(scope_type, target_id)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, key, action, value, source, evidence_text, created_at FROM correction_flags WHERE user_id = ? AND status = 'pending' ORDER BY id ASC",
-                (uid,),
+                "SELECT id, key, action, value, source, evidence_text, created_at FROM correction_flags WHERE scope_type = ? AND scope_id = ? AND status = 'pending' ORDER BY id ASC",
+                (scope_type, sid),
             ).fetchall()
         return [dict(r) for r in rows]
 
     def resolve_flags_for_base(
         self,
-        user_id: str,
+        target_id: str,
         new_base: dict[str, str],
         buf: list[dict[str, Any]],
         max_hot_keys: int,
         demoted: list[dict[str, str]],
+        *,
+        scope_type: ScopeType = "user",
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Dreaming review phase: fold pending correction flags into the
         consolidated base BEFORE it is committed, so the dream log and the
@@ -602,8 +784,8 @@ class SQLiteMemoryStore:
         the user's later words win over an older correction. Mutates
         new_base and demoted in place; returns (applied, skipped).
         """
-        uid = sanitize_user_id(user_id)
-        pending = self.list_pending_flags(uid)
+        sid = _normalize_scope_id(scope_type, target_id)
+        pending = self.list_pending_flags(sid, scope_type=scope_type)
         if not pending:
             return [], []
         latest_buf_ts: dict[str, str] = {}
@@ -842,33 +1024,66 @@ class SQLiteMemoryStore:
             )
             return doc_id
 
-    def get_user_snapshot_meta(self, user_id: str) -> dict[str, Any] | None:
+    def get_user_snapshot_meta(self, user_id: str, *, channel_id: str | None = None) -> dict[str, Any] | None:
         uid = sanitize_user_id(user_id)
+        cid = sanitize_channel_id(channel_id) or ""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT user_id, doc_id, doc_prefix_hash, updated_at FROM user_snapshot_meta WHERE user_id = ?",
-                (uid,),
+                "SELECT user_id, channel_id, doc_id, doc_prefix_hash, updated_at FROM user_snapshot_meta WHERE user_id = ? AND channel_id = ?",
+                (uid, cid),
             ).fetchone()
         return dict(row) if row is not None else None
 
-    def upsert_user_snapshot_meta(self, user_id: str, doc_key: tuple[str, str] | None) -> None:
+    def upsert_user_snapshot_meta(self, user_id: str, doc_key: tuple[str, str] | None, *, channel_id: str | None = None) -> None:
         uid = sanitize_user_id(user_id)
+        cid = sanitize_channel_id(channel_id) or ""
         doc_id, doc_prefix_hash = doc_key if doc_key is not None else (None, None)
         now = utc_now_iso()
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO user_snapshot_meta (user_id, doc_id, doc_prefix_hash, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
+                INSERT INTO user_snapshot_meta (user_id, channel_id, doc_id, doc_prefix_hash, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, channel_id) DO UPDATE SET
                     doc_id = excluded.doc_id,
                     doc_prefix_hash = excluded.doc_prefix_hash,
                     updated_at = excluded.updated_at
                 """,
-                (uid, doc_id, doc_prefix_hash, now),
+                (uid, cid, doc_id, doc_prefix_hash, now),
             )
 
-    def delete_user_snapshot_meta(self, user_id: str) -> None:
+    def delete_user_snapshot_meta(self, user_id: str, *, channel_id: str | None = None) -> None:
+        uid = sanitize_user_id(user_id)
+        cid = sanitize_channel_id(channel_id) or ""
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM user_snapshot_meta WHERE user_id = ? AND channel_id = ?",
+                (uid, cid),
+            )
+
+    def list_user_snapshot_channels(self, user_id: str) -> list[str]:
         uid = sanitize_user_id(user_id)
         with self._connect() as conn:
-            conn.execute("DELETE FROM user_snapshot_meta WHERE user_id = ?", (uid,))
+            rows = conn.execute(
+                "SELECT channel_id FROM user_snapshot_meta WHERE user_id = ? AND channel_id != '' ORDER BY channel_id ASC",
+                (uid,),
+            ).fetchall()
+        return [str(r["channel_id"]) for r in rows]
+
+    def list_channel_snapshot_users(self, channel_id: str) -> list[str]:
+        cid = sanitize_channel_id(channel_id)
+        if cid is None:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT user_id FROM user_snapshot_meta WHERE channel_id = ? ORDER BY user_id ASC",
+                (cid,),
+            ).fetchall()
+        return [str(r["user_id"]) for r in rows]
+
+    def list_all_channel_snapshot_pairs(self) -> list[tuple[str, str]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT user_id, channel_id FROM user_snapshot_meta WHERE channel_id != '' ORDER BY user_id ASC, channel_id ASC"
+            ).fetchall()
+        return [(str(r["user_id"]), str(r["channel_id"])) for r in rows]
