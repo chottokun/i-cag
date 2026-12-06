@@ -345,6 +345,10 @@ class MemoryEngine:
         ch_buf = self.store.get_buffer(cid, scope_type="channel")
         ch_base_txt = "\n".join(f"- {k}: {v}" for k, v in ch_base.items()) if ch_base else "（まだ記録はありません）"
 
+        parts = [header, ""]
+        if clean_speaker:
+            parts.extend([f"今あなたと話しているのは {clean_speaker} です。「私」は {clean_speaker} を指します。", ""])
+
         if self.config.mix_user_memory_in_channel:
             u_base = self.store.get_hot_base(user_id, scope_type="user")
             u_buf = self.store.get_buffer(user_id, scope_type="user")
@@ -353,14 +357,14 @@ class MemoryEngine:
                 u_heading = f"### 現在の話者に関する個人記憶（現在の話者: {clean_speaker} の事実。他の参加者やあなたの属性ではない）"
             else:
                 u_heading = "### 現在の話者に関する個人記憶（現在の話者本人の事実。他の参加者やあなたの属性ではない）"
-            parts = [
-                header,
-                "",
-                CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT,
-                "",
-                u_heading,
-                u_base_txt,
-            ]
+            parts.extend(
+                [
+                    CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT,
+                    "",
+                    u_heading,
+                    u_base_txt,
+                ]
+            )
             if u_buf:
                 parts.append("")
                 parts.append("### 現在の話者に関する最新の追記（現在の話者本人の事実。下にあるほど最新）")
@@ -386,14 +390,14 @@ class MemoryEngine:
                 )
             else:
                 ch_heading = "### このチャンネルの共有記憶（複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）"
-            parts = [
-                header,
-                "",
-                CHANNEL_MEMORY_CONTRACT_PROMPT,
-                "",
-                ch_heading,
-                ch_base_txt,
-            ]
+            parts.extend(
+                [
+                    CHANNEL_MEMORY_CONTRACT_PROMPT,
+                    "",
+                    ch_heading,
+                    ch_base_txt,
+                ]
+            )
             if ch_buf:
                 parts.append("")
                 parts.append("### このチャンネルの最新の追記（下にあるほど最新）")

@@ -592,3 +592,79 @@ def test_admin_channels_and_existing_admin_compat(tmp_path: Path) -> None:
         r_all = client.post("/admin/dream_all", json={"force": False}, headers=auth)
         assert r_all.status_code == 200
         assert any(x["scope_type"] == "user" and x["scope_id"] == "alice" for x in r_all.json()["batch_results"])
+
+
+# ---------------------------------------------------------------------------
+# 10. Speaker declaration in channel-context prompts
+# ---------------------------------------------------------------------------
+def test_speaker_declaration_mixed_on_and_off(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path, mix_user_memory_in_channel=True)
+    store = SQLiteMemoryStore(cfg.data_dir / "mem.db", cfg.snapshot_dir)
+    engine = MemoryEngine(cfg, store, FakeLlamaSlotClient(cfg.snapshot_dir))
+
+    # Mix ON + speaker name: declaration after persona header, before CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT
+    p_on = engine.build_system_prompt("taro", persona_header="人格A", include_judge=True, channel_id="ch1", speaker_name="タロウ")
+    decl_taro = "今あなたと話しているのは タロウ です。「私」は タロウ を指します。"
+    assert p_on.startswith(f"人格A\n\n{decl_taro}\n\n{CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT}")
+
+    # Different speaker name yields a declaration containing that name
+    p_hanako = engine.build_system_prompt("hanako", persona_header="人格A", include_judge=True, channel_id="ch1", speaker_name="ハナコ")
+    decl_hanako = "今あなたと話しているのは ハナコ です。「私」は ハナコ を指します。"
+    assert p_hanako.startswith(f"人格A\n\n{decl_hanako}\n\n{CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT}")
+    assert decl_taro not in p_hanako
+
+    # Mix OFF + speaker name: declaration after persona header, before CHANNEL_MEMORY_CONTRACT_PROMPT
+    cfg.mix_user_memory_in_channel = False
+    p_off = engine.build_system_prompt("taro", persona_header="人格A", include_judge=True, channel_id="ch1", speaker_name="タロウ")
+    assert p_off.startswith(f"人格A\n\n{decl_taro}\n\n{CHANNEL_MEMORY_CONTRACT_PROMPT}")
+
+
+def test_speaker_declaration_absent_when_speaker_none_or_no_channel(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path, mix_user_memory_in_channel=True)
+    store = SQLiteMemoryStore(cfg.data_dir / "mem.db", cfg.snapshot_dir)
+    engine = MemoryEngine(cfg, store, FakeLlamaSlotClient(cfg.snapshot_dir))
+
+    # Channel context with speaker_name=None (mix ON): no declaration, no doubled blank line
+    p_none_on = engine.build_system_prompt("taro", persona_header="人格A", include_judge=True, channel_id="ch1", speaker_name=None)
+    expected_on = "\n".join(
+        [
+            "人格A",
+            "",
+            CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT,
+            "",
+            "### 現在の話者に関する個人記憶（現在の話者本人の事実。他の参加者やあなたの属性ではない）",
+            "（まだ記録はありません）",
+            "",
+            "### このチャンネルの共有記憶（複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）",
+            "（まだ記録はありません）",
+            "",
+            CHANNEL_JUDGE_CONTRACT_PROMPT,
+        ]
+    )
+    assert p_none_on == expected_on
+    assert "今あなたと話しているのは" not in p_none_on
+    assert "\n\n\n" not in p_none_on
+
+    # Channel context with speaker_name=None (mix OFF): no declaration, no doubled blank line
+    cfg.mix_user_memory_in_channel = False
+    p_none_off = engine.build_system_prompt("taro", persona_header="人格A", include_judge=True, channel_id="ch1", speaker_name=None)
+    expected_off = "\n".join(
+        [
+            "人格A",
+            "",
+            CHANNEL_MEMORY_CONTRACT_PROMPT,
+            "",
+            "### このチャンネルの共有記憶（複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）",
+            "（まだ記録はありません）",
+            "",
+            CHANNEL_JUDGE_CONTRACT_PROMPT,
+        ]
+    )
+    assert p_none_off == expected_off
+    assert "今あなたと話しているのは" not in p_none_off
+    assert "\n\n\n" not in p_none_off
+
+    # No channel context (channel_id=None): no declaration appears even if speaker_name is provided
+    p_dm = engine.build_system_prompt("taro", persona_header="人格A", include_judge=True, channel_id=None, speaker_name="タロウ")
+    assert "今あなたと話しているのは" not in p_dm
+    assert p_dm.startswith(f"人格A\n\n{MEMORY_CONTRACT_PROMPT}")
