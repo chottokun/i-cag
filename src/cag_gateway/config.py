@@ -41,6 +41,8 @@ class GatewayConfig(BaseModel):
 
     history_checkpoint_turns: int = Field(default=0, ge=0)
     request_timeout_sec: float = Field(default=120.0, gt=0.0)
+    doc_snapshot_budget_bytes: int = Field(default=1024 * 1024 * 1024, ge=0)
+    doc_prefill_timeout_sec: float = Field(default=300.0, gt=0.0)
 
     @model_validator(mode="after")
     def _validate_distinct_slots(self) -> GatewayConfig:
@@ -76,6 +78,8 @@ class GatewayConfig(BaseModel):
             "CAG_DREAM_TIMEOUT_SEC": ("dream_timeout_sec", float),
             "CAG_HISTORY_CHECKPOINT_TURNS": ("history_checkpoint_turns", int),
             "CAG_REQUEST_TIMEOUT_SEC": ("request_timeout_sec", float),
+            "CAG_DOC_SNAPSHOT_BUDGET_BYTES": ("doc_snapshot_budget_bytes", int),
+            "CAG_DOC_PREFILL_TIMEOUT_SEC": ("doc_prefill_timeout_sec", float),
         }
         for env_key, (field_name, caster) in env_map.items():
             val = os.environ.get(env_key)

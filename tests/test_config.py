@@ -61,3 +61,21 @@ def test_dream_timeout_sec_default_and_env_override(tmp_path, monkeypatch) -> No
     monkeypatch.setenv("CAG_DREAM_TIMEOUT_SEC", "450.5")
     cfg2 = GatewayConfig.load()
     assert cfg2.dream_timeout_sec == 450.5
+
+
+def test_doc_budget_and_prefill_timeout_defaults_and_env_override(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("CAG_DATA_DIR", str(tmp_path / "d"))
+    monkeypatch.setenv("CAG_SNAPSHOT_DIR", str(tmp_path / "s"))
+    monkeypatch.delenv("CAG_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("CAG_DOC_SNAPSHOT_BUDGET_BYTES", raising=False)
+    monkeypatch.delenv("CAG_DOC_PREFILL_TIMEOUT_SEC", raising=False)
+
+    cfg = GatewayConfig.load()
+    assert cfg.doc_snapshot_budget_bytes == 1024 * 1024 * 1024
+    assert cfg.doc_prefill_timeout_sec == 300.0
+
+    monkeypatch.setenv("CAG_DOC_SNAPSHOT_BUDGET_BYTES", "4096")
+    monkeypatch.setenv("CAG_DOC_PREFILL_TIMEOUT_SEC", "120.5")
+    cfg2 = GatewayConfig.load()
+    assert cfg2.doc_snapshot_budget_bytes == 4096
+    assert cfg2.doc_prefill_timeout_sec == 120.5
