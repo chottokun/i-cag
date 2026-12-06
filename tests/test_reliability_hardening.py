@@ -325,3 +325,10 @@ async def test_chat_stream_immediate_close_on_split_done_marker_still_finalizes(
 
     save_actions = [a for a in llama.slot_actions if a[0] == "save"]
     assert len(save_actions) == 1
+
+
+def test_sqlite_wal_mode_persists_across_connections(tmp_path: Path) -> None:
+    store = SQLiteMemoryStore(db_path=tmp_path / "m.db", snapshot_dir=tmp_path / "snap")
+    with store._connect() as conn:
+        mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+    assert str(mode).lower() == "wal"
