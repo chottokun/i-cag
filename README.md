@@ -101,6 +101,8 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 | `CAG_MODEL_ID` | `model_id` | `gemma-4-e4b-cag-bot` | `/v1/models` 等で返すモデル ID |
 | `CAG_API_KEY` | `api_key` | `null` | 設定時は `Authorization: Bearer <key>` を必須化 |
 | `CAG_SYSTEM_PROMPT_FILE` | `system_prompt_file` | `null` | 起動時に1回読み込むデフォルト人格ファイル（`system` 未送信時に使用） |
+| `CAG_STATE_TEMPLATE` | `state_template` | `null` | ターン毎に最新ユーザー発言末尾へ注入する状態テンプレート（`{{date}}` / `{{time}}` / `{{weekday}}`、未設定時は注入なし） |
+| `CAG_STATE_TEMPLATE_FILE` | `state_template_file` | `null` | 状態テンプレートファイルのパス（`CAG_STATE_TEMPLATE` が非空の場合はそちらを優先） |
 | `CAG_DATA_DIR` | `data_dir` | `./data` | SQLite DB (`cag_memory.db`) の格納先 |
 | `CAG_SNAPSHOT_DIR` | `snapshot_dir` | `./data/snapshots` | KV スナップショットの格納先（`llama-server` と共有） |
 | `CAG_CHAT_SLOT` | `chat_slot` | `0` | 会話用スロット番号（`extract_slot` と重複不可） |

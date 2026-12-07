@@ -7,6 +7,11 @@ model_id: "gemma-4-e4b-cag-bot"
 api_key: null
 # 起動時に読み込むデフォルト人格プロンプトファイル (未指定時は組み込みデフォルトを使用)
 system_prompt_file: null
+# ターン毎に最新ユーザー発言末尾へ注入する状態テンプレート (未指定時は注入なし)
+# 利用可能なプレースホルダ: {{date}} (YYYY-MM-DD), {{time}} (HH:MM), {{weekday}} (月曜日〜日曜日)
+state_template: null
+# 状態テンプレートをファイルから読み込む場合のパス (state_template が非空の場合はそちらが優先)
+state_template_file: null
 
 data_dir: "./data"
 snapshot_dir: "./data/snapshots"
