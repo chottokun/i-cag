@@ -23,7 +23,9 @@ class FakeLlamaSlotClient:
         doc_snapshot_size_fn: Callable[[str], int] | None = None,
         fail_doc_prefill: bool = False,
         fail_chat_slot_restore: bool = False,
+        fail_restore_filenames: set[str] | None = None,
         simulate_lcp_cache: bool = False,
+        simulate_full_lcp: bool = False,
         extract_fn: Callable[[str, str], tuple[list[dict[str, str]], list[dict[str, Any]]]] | None = None,
         chat_reply_fn: Callable[[list[dict[str, Any]]], str] | None = None,
     ) -> None:
@@ -37,7 +39,9 @@ class FakeLlamaSlotClient:
         self.doc_snapshot_size_fn = doc_snapshot_size_fn
         self.fail_doc_prefill = fail_doc_prefill
         self.fail_chat_slot_restore = fail_chat_slot_restore
+        self.fail_restore_filenames: set[str] = set(fail_restore_filenames or ())
         self.simulate_lcp_cache = simulate_lcp_cache
+        self.simulate_full_lcp = simulate_full_lcp
         self.extract_fn = extract_fn
         self.chat_reply_fn = chat_reply_fn
         self.chat_slot_prompt: str = ""
@@ -74,9 +78,9 @@ class FakeLlamaSlotClient:
                 (self.snapshot_dir / fname).write_bytes(b"FAKE_KV_SNAPSHOT")
             self.saved_prompts[fname] = self.chat_slot_prompt
         elif action == "restore" and payload and payload.get("filename"):
-            if self.fail_chat_slot_restore:
-                raise RuntimeError("simulated chat_slot restore failure")
             fname = str(payload["filename"])
+            if self.fail_chat_slot_restore or fname in self.fail_restore_filenames:
+                raise RuntimeError("simulated chat_slot restore failure")
             self.chat_slot_prompt = self.saved_prompts.get(fname, "")
         return {"ok": True}
 
@@ -178,7 +182,22 @@ class FakeLlamaSlotClient:
         # 3) Chat completion on CHAT_SLOT
         if self.fail_doc_prefill and sys_msg.endswith("(knowledge standby)"):
             raise RuntimeError("simulated doc prefill failure")
-        if self.simulate_lcp_cache:
+        if self.chat_reply_fn is not None:
+            reply = self.chat_reply_fn(messages)
+        elif self.chat_reply is not None:
+            reply = self.chat_reply
+        else:
+            reply = f"承知しました。記憶を参照して回答します。(sys_len={len(sys_msg)})"
+        if self.simulate_full_lcp:
+            serialized = self._serialize_messages(messages)
+            lcp = 0
+            for a, b in zip(self.chat_slot_prompt, serialized, strict=False):
+                if a != b:
+                    break
+                lcp += 1
+            self.chat_slot_prompt = serialized + f"<|assistant|>\n{reply}\n"
+            timings = {"cache_n": lcp, "prompt_n": max(1, len(serialized) - lcp)}
+        elif self.simulate_lcp_cache:
             lcp = 0
             for a, b in zip(self.chat_slot_prompt, sys_msg, strict=False):
                 if a != b:
@@ -189,12 +208,6 @@ class FakeLlamaSlotClient:
         else:
             self.chat_slot_prompt = sys_msg
             timings = {"cache_n": 128, "prompt_n": 24}
-        if self.chat_reply_fn is not None:
-            reply = self.chat_reply_fn(messages)
-        elif self.chat_reply is not None:
-            reply = self.chat_reply
-        else:
-            reply = f"承知しました。記憶を参照して回答します。(sys_len={len(sys_msg)})"
         return {
             "id": "chat-1",
             "object": "chat.completion",
@@ -221,6 +234,19 @@ class FakeLlamaSlotClient:
         )
         yield b'data: {"id":"s1","choices":[{"delta":{"content":"\xe3\x81\x93\xe3\x82\x93\xe3\x81\xab\xe3\x81\xa1\xe3\x81\xaf"}}]}\n\n'
         yield b"data: [DONE]\n\n"
+
+    @staticmethod
+    def _serialize_messages(messages: list[dict[str, Any]]) -> str:
+        parts: list[str] = []
+        for m in messages:
+            role = m.get("role", "")
+            content = m.get("content", "")
+            if isinstance(content, list):
+                text = "\n".join(str(item.get("text", "")) for item in content if isinstance(item, dict) and item.get("type") == "text")
+            else:
+                text = str(content)
+            parts.append(f"<|{role}|>\n{text}\n")
+        return "".join(parts)
 
 
 def make_config(tmp_path: Path, **overrides: Any) -> GatewayConfig:
