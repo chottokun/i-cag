@@ -503,12 +503,12 @@ async def test_kv_snapshot_separation_and_invalidation(tmp_path: Path) -> None:
         assert dm_snap.exists() and ch_alice_snap.exists() and ch_bob_snap.exists()
         assert dm_snap != ch_alice_snap
 
-        # Channel dreaming invalidates channel snapshots for ch1, NOT alice's DM snapshot
+        # Channel dreaming retains channel snapshots for LCP reuse (and keeps DM snapshot)
         store.append_facts("ch1", [{"key": "k", "value": "v"}], scope_type="channel", actor_user_id="alice")
         await engine.dream_compact("ch1", trigger="manual", scope_type="channel")
         assert dm_snap.exists()
-        assert not ch_alice_snap.exists()
-        assert not ch_bob_snap.exists()
+        assert ch_alice_snap.exists()
+        assert ch_bob_snap.exists()
 
         # Re-create ch_alice_snap, then toggle mix_user_memory_in_channel via /admin/config
         await engine.chat("alice", [{"role": "user", "content": "ch1です"}], channel_id="ch1", speaker_name="アリス")
@@ -632,13 +632,13 @@ def test_speaker_declaration_absent_when_speaker_none_or_no_channel(tmp_path: Pa
             "",
             CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT,
             "",
+            CHANNEL_JUDGE_CONTRACT_PROMPT,
+            "",
             "### 現在の話者に関する個人記憶（現在の話者本人の事実。他の参加者やあなたの属性ではない）",
             "（まだ記録はありません）",
             "",
             "### このチャンネルの共有記憶（複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）",
             "（まだ記録はありません）",
-            "",
-            CHANNEL_JUDGE_CONTRACT_PROMPT,
         ]
     )
     assert p_none_on == expected_on
@@ -654,10 +654,10 @@ def test_speaker_declaration_absent_when_speaker_none_or_no_channel(tmp_path: Pa
             "",
             CHANNEL_MEMORY_CONTRACT_PROMPT,
             "",
+            CHANNEL_JUDGE_CONTRACT_PROMPT,
+            "",
             "### このチャンネルの共有記憶（複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）",
             "（まだ記録はありません）",
-            "",
-            CHANNEL_JUDGE_CONTRACT_PROMPT,
         ]
     )
     assert p_none_off == expected_off

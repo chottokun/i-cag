@@ -342,7 +342,6 @@ class MemoryEngine:
 
         clean_speaker = sanitize_speaker_name(speaker_name)
         ch_base = self.store.get_hot_base(cid, scope_type="channel")
-        ch_buf = self.store.get_buffer(cid, scope_type="channel")
         ch_base_txt = "\n".join(f"- {k}: {v}" for k, v in ch_base.items()) if ch_base else "（まだ記録はありません）"
 
         parts = [header, ""]
@@ -351,37 +350,24 @@ class MemoryEngine:
 
         if self.config.mix_user_memory_in_channel:
             u_base = self.store.get_hot_base(user_id, scope_type="user")
-            u_buf = self.store.get_buffer(user_id, scope_type="user")
             u_base_txt = "\n".join(f"- {k}: {v}" for k, v in u_base.items()) if u_base else "（まだ記録はありません）"
             if clean_speaker:
                 u_heading = f"### 現在の話者に関する個人記憶（現在の話者: {clean_speaker} の事実。他の参加者やあなたの属性ではない）"
             else:
                 u_heading = "### 現在の話者に関する個人記憶（現在の話者本人の事実。他の参加者やあなたの属性ではない）"
+            parts.append(CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT)
+            if include_judge:
+                parts.extend(["", CHANNEL_JUDGE_CONTRACT_PROMPT])
             parts.extend(
                 [
-                    CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT,
                     "",
                     u_heading,
                     u_base_txt,
-                ]
-            )
-            if u_buf:
-                parts.append("")
-                parts.append("### 現在の話者に関する最新の追記（現在の話者本人の事実。下にあるほど最新）")
-                for idx, item in enumerate(u_buf, 1):
-                    parts.append(f"- [{idx}] {item['key']}: {item['value']}")
-            parts.extend(
-                [
                     "",
                     "### このチャンネルの共有記憶（複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）",
                     ch_base_txt,
                 ]
             )
-            if ch_buf:
-                parts.append("")
-                parts.append("### このチャンネルの最新の追記（下にあるほど最新）")
-                for idx, item in enumerate(ch_buf, 1):
-                    parts.append(f"- [{idx}] {item['key']}: {item['value']}")
         else:
             if clean_speaker:
                 ch_heading = (
@@ -390,24 +376,39 @@ class MemoryEngine:
                 )
             else:
                 ch_heading = "### このチャンネルの共有記憶（複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）"
+            parts.append(CHANNEL_MEMORY_CONTRACT_PROMPT)
+            if include_judge:
+                parts.extend(["", CHANNEL_JUDGE_CONTRACT_PROMPT])
             parts.extend(
                 [
-                    CHANNEL_MEMORY_CONTRACT_PROMPT,
                     "",
                     ch_heading,
                     ch_base_txt,
                 ]
             )
-            if ch_buf:
-                parts.append("")
-                parts.append("### このチャンネルの最新の追記（下にあるほど最新）")
-                for idx, item in enumerate(ch_buf, 1):
-                    parts.append(f"- [{idx}] {item['key']}: {item['value']}")
 
-        if include_judge:
-            parts.append("")
-            parts.append(CHANNEL_JUDGE_CONTRACT_PROMPT)
         return "\n".join(parts)
+
+    def _build_channel_volatile_buffer_block(self, user_id: str, channel_id: str) -> str | None:
+        """Build volatile buffer sections (u_buf / ch_buf) to inject into the latest user turn."""
+        cid = sanitize_channel_id(channel_id)
+        if cid is None:
+            return None
+        blocks: list[str] = []
+        if self.config.mix_user_memory_in_channel:
+            u_buf = self.store.get_buffer(user_id, scope_type="user")
+            if u_buf:
+                lines = ["### 現在の話者に関する最新の追記（現在の話者本人の事実。下にあるほど最新）"]
+                for idx, item in enumerate(u_buf, 1):
+                    lines.append(f"- [{idx}] {item['key']}: {item['value']}")
+                blocks.append("\n".join(lines))
+        ch_buf = self.store.get_buffer(cid, scope_type="channel")
+        if ch_buf:
+            lines = ["### このチャンネルの最新の追記（下にあるほど最新）"]
+            for idx, item in enumerate(ch_buf, 1):
+                lines.append(f"- [{idx}] {item['key']}: {item['value']}")
+            blocks.append("\n".join(lines))
+        return "\n\n".join(blocks) if blocks else None
 
     def build_system_prompt(
         self,
@@ -446,6 +447,24 @@ class MemoryEngine:
         start = ((len(user_msgs) - 1) // chunk) * chunk
         return user_msgs[start:]
 
+    async def _try_restore_doc_snapshot_unlocked(
+        self,
+        uid: str,
+        resolved_doc: dict[str, Any] | None,
+    ) -> None:
+        if resolved_doc is not None and resolved_doc.get("status") == "ready" and resolved_doc.get("snapshot_filename"):
+            doc_snap_name = str(resolved_doc["snapshot_filename"])
+            if (self.store.snapshot_dir / doc_snap_name).exists():
+                try:
+                    await self.llama.chat_slot_action("restore", {"filename": doc_snap_name})
+                except Exception:
+                    logger.warning(
+                        "Failed to restore doc snapshot %s for user=%s; falling back to uncached prefill",
+                        doc_snap_name,
+                        uid,
+                        exc_info=True,
+                    )
+
     async def _ensure_chat_slot_for_user(
         self,
         uid: str,
@@ -467,19 +486,26 @@ class MemoryEngine:
         snap_meta = self.store.get_user_snapshot_meta(uid, channel_id=cid)
         meta_doc_key = (str(snap_meta["doc_id"]), str(snap_meta["doc_prefix_hash"])) if (snap_meta and snap_meta["doc_id"]) else None
         if self.store.snapshot_path(uid, channel_id=cid).exists() and meta_doc_key == target_doc_key:
-            await self.llama.chat_slot_action("restore", {"filename": self.store.snapshot_name(uid, channel_id=cid)})
-        elif resolved_doc is not None and resolved_doc.get("status") == "ready" and resolved_doc.get("snapshot_filename"):
-            doc_snap_name = str(resolved_doc["snapshot_filename"])
-            if (self.store.snapshot_dir / doc_snap_name).exists():
+            snap_name = self.store.snapshot_name(uid, channel_id=cid)
+            if cid is not None:
                 try:
-                    await self.llama.chat_slot_action("restore", {"filename": doc_snap_name})
+                    await self.llama.chat_slot_action("restore", {"filename": snap_name})
                 except Exception:
                     logger.warning(
-                        "Failed to restore doc snapshot %s for user=%s; falling back to uncached prefill",
-                        doc_snap_name,
+                        "Failed to restore channel snapshot %s for user=%s channel=%s; cleaning up and falling back",
+                        snap_name,
                         uid,
+                        cid,
                         exc_info=True,
                     )
+                    self.store.snapshot_path(uid, channel_id=cid).unlink(missing_ok=True)
+                    self.store.delete_user_snapshot_meta(uid, channel_id=cid)
+                    await self.llama.chat_slot_action("erase")
+                    await self._try_restore_doc_snapshot_unlocked(uid, resolved_doc)
+            else:
+                await self.llama.chat_slot_action("restore", {"filename": snap_name})
+        else:
+            await self._try_restore_doc_snapshot_unlocked(uid, resolved_doc)
 
         self.active_user = uid
         self.active_channel = cid
@@ -880,7 +906,8 @@ class MemoryEngine:
             info["demotion_blocked"] = demotion_blocked
 
         if scope_type == "channel":
-            self._invalidate_channel_caches_unlocked(sid)
+            # Retain-for-LCP: keep existing channel snapshots and RAM slot state so the next turn reuses prefix KV up to ch_base
+            logger.info("cag dream committed scope=channel:%s; retaining channel snapshots for LCP reuse", sid)
             return info
 
         # Pre-warm clean hot memory into chat_slot and persist DM snapshot
@@ -925,7 +952,7 @@ class MemoryEngine:
         self.active_user = sid
         self.active_channel = None
         self.active_doc_key = target_doc_key
-        self._invalidate_user_channel_caches_unlocked(sid)
+        # Retain-for-LCP: keep user's channel snapshots so next channel turn reuses prefix KV up to u_base
         return info
 
     async def dream_compact(
@@ -1068,9 +1095,38 @@ class MemoryEngine:
         user_msgs = [m for m in messages if m.get("role") not in ("system", "developer")]
         windowed = self.apply_history_checkpoint(user_msgs)
         last_u = next((extract_text_content(m.get("content", "")) for m in reversed(windowed) if m.get("role") == "user"), "")
+        cid = sanitize_channel_id(channel_id)
+        if cid is not None:
+            volatile_block = self._build_channel_volatile_buffer_block(uid, cid)
+            if volatile_block:
+                windowed, attached = self._append_user_turn_suffix(windowed, f"\n\n{volatile_block}")
+                if not attached:
+                    logger.warning(
+                        "No user message found to attach channel volatile buffer for user=%s channel=%s; falling back to system prompt",
+                        uid,
+                        cid,
+                    )
+                    sys_prompt = f"{sys_prompt}\n\n{volatile_block}"
         if include_judge:
             windowed = self._append_judge_reminder(windowed)
         return [{"role": "system", "content": sys_prompt}] + windowed, last_u
+
+    @staticmethod
+    def _append_user_turn_suffix(windowed: list[dict[str, Any]], suffix: str) -> tuple[list[dict[str, Any]], bool]:
+        """最新のユーザーターン末尾に文字列を非破壊で追記する。"""
+        out = list(windowed)
+        for i in range(len(out) - 1, -1, -1):
+            if out[i].get("role") != "user":
+                continue
+            content = out[i].get("content", "")
+            if isinstance(content, str):
+                out[i] = {**out[i], "content": content + suffix}
+                return out, True
+            if isinstance(content, list):
+                out[i] = {**out[i], "content": [*content, {"type": "text", "text": suffix.lstrip("\n")}]}
+                return out, True
+            break
+        return out, False
 
     @staticmethod
     def _append_judge_reminder(windowed: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1079,16 +1135,7 @@ class MemoryEngine:
         呼び出し側の messages は変更しない。抽出に使う last_u はリマインダ付与前に
         取得済みのため、抽出器へはユーザーの原文がそのまま渡る。
         """
-        out = list(windowed)
-        for i in range(len(out) - 1, -1, -1):
-            if out[i].get("role") != "user":
-                continue
-            content = out[i].get("content", "")
-            if isinstance(content, str):
-                out[i] = {**out[i], "content": content + JUDGE_REMINDER}
-            elif isinstance(content, list):
-                out[i] = {**out[i], "content": [*content, {"type": "text", "text": JUDGE_REMINDER.lstrip("\n")}]}
-            break
+        out, _ = MemoryEngine._append_user_turn_suffix(windowed, JUDGE_REMINDER)
         return out
 
     @staticmethod
