@@ -7,6 +7,7 @@ import logging
 import re
 import unicodedata
 from collections.abc import AsyncIterator, Callable
+from datetime import datetime
 from typing import Any, cast
 
 from .config import GatewayConfig
@@ -31,6 +32,19 @@ logger = logging.getLogger(__name__)
 DEFAULT_PERSONA_PROMPT = "あなたは親しみやすく頼りになる日本語の個人向け会話アシスタントです。"
 BOT_SYSTEM_PROMPT = DEFAULT_PERSONA_PROMPT
 _AUTO_KNOWLEDGE = object()
+
+WEEKDAY_JA = ["月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日", "日曜日"]
+
+
+def render_state_template(template: str, now: datetime | None = None) -> str:
+    """テンプレート内の時刻・曜日プレースホルダをローカル時刻で置換する。"""
+    current = now if now is not None else datetime.now().astimezone()
+    return (
+        template.replace("{{date}}", current.strftime("%Y-%m-%d"))
+        .replace("{{time}}", current.strftime("%H:%M"))
+        .replace("{{weekday}}", WEEKDAY_JA[current.weekday()])
+    )
+
 
 MEMORY_CONTRACT_PROMPT = (
     "### 記憶の利用ルール\n"
@@ -265,6 +279,7 @@ class MemoryEngine:
         self.active_doc_key: tuple[str, str] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._default_persona = self._load_default_persona(config)
+        self._state_template = self._load_state_template(config)
         self._last_persona: dict[str, str] = {}
         self._on_schedule_idle = on_schedule_idle
         self._on_cancel_idle = on_cancel_idle
@@ -282,6 +297,29 @@ class MemoryEngine:
         except OSError:
             logger.warning("Failed to read system_prompt_file (%s); falling back to default persona", config.system_prompt_file)
         return DEFAULT_PERSONA_PROMPT
+
+    @staticmethod
+    def _load_state_template(config: GatewayConfig) -> str | None:
+        if config.state_template is not None:
+            inline = config.state_template.strip()
+            if inline:
+                return inline
+        if config.state_template_file is None:
+            return None
+        try:
+            text = config.state_template_file.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+            logger.warning("state_template_file is empty (%s); disabling state injection", config.state_template_file)
+        except OSError:
+            logger.warning("Failed to read state_template_file (%s); disabling state injection", config.state_template_file)
+        return None
+
+    def _build_state_block(self) -> str | None:
+        if self._state_template is None:
+            return None
+        rendered = render_state_template(self._state_template)
+        return rendered or None
 
     def bind_scheduler_callbacks(
         self,
@@ -1107,6 +1145,11 @@ class MemoryEngine:
                         cid,
                     )
                     sys_prompt = f"{sys_prompt}\n\n{volatile_block}"
+        state_block = self._build_state_block()
+        if state_block:
+            windowed, attached = self._append_user_turn_suffix(windowed, f"\n\n{state_block}")
+            if not attached:
+                logger.warning("No user message found to attach state block for user=%s; skipping state injection", uid)
         if include_judge:
             windowed = self._append_judge_reminder(windowed)
         return [{"role": "system", "content": sys_prompt}] + windowed, last_u

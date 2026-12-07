@@ -25,6 +25,8 @@ class GatewayConfig(BaseModel):
     model_id: str = Field(default="gemma-4-e4b-cag-bot")
     api_key: str | None = Field(default=None)
     system_prompt_file: Path | None = Field(default=None)
+    state_template: str | None = Field(default=None)
+    state_template_file: Path | None = Field(default=None)
 
     data_dir: Path = Field(default=Path("./data"))
     snapshot_dir: Path = Field(default=Path("./data/snapshots"))
@@ -67,6 +69,8 @@ class GatewayConfig(BaseModel):
             "CAG_MODEL_ID": ("model_id", str),
             "CAG_API_KEY": ("api_key", str),
             "CAG_SYSTEM_PROMPT_FILE": ("system_prompt_file", Path),
+            "CAG_STATE_TEMPLATE": ("state_template", str),
+            "CAG_STATE_TEMPLATE_FILE": ("state_template_file", Path),
             "CAG_DATA_DIR": ("data_dir", Path),
             "CAG_SNAPSHOT_DIR": ("snapshot_dir", Path),
             "CAG_CHAT_SLOT": ("chat_slot", int),
