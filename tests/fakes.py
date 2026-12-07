@@ -242,11 +242,7 @@ class FakeLlamaSlotClient:
             role = m.get("role", "")
             content = m.get("content", "")
             if isinstance(content, list):
-                text = "\n".join(
-                    str(item.get("text", ""))
-                    for item in content
-                    if isinstance(item, dict) and item.get("type") == "text"
-                )
+                text = "\n".join(str(item.get("text", "")) for item in content if isinstance(item, dict) and item.get("type") == "text")
             else:
                 text = str(content)
             parts.append(f"<|{role}|>\n{text}\n")

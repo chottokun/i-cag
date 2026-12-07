@@ -66,25 +66,22 @@ def test_channel_prompt_layout_stability_order(tmp_path: Path) -> None:
     assert "### このチャンネルの最新の追記" not in prompt_on
     assert "### 現在の話者に関する最新の追記" not in prompt_on
 
-    expected_on = (
-        f"{doc_prefix}{KNOWLEDGE_BLOCK_SEPARATOR}"
-        + "\n".join(
-            [
-                "人格A",
-                "",
-                decl,
-                "",
-                CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT,
-                "",
-                CHANNEL_JUDGE_CONTRACT_PROMPT,
-                "",
-                "### 現在の話者に関する個人記憶（現在の話者: タロウ の事実。他の参加者やあなたの属性ではない）",
-                "- 出身: 大阪",
-                "",
-                "### このチャンネルの共有記憶（複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）",
-                "- 議題: 設計会議",
-            ]
-        )
+    expected_on = f"{doc_prefix}{KNOWLEDGE_BLOCK_SEPARATOR}" + "\n".join(
+        [
+            "人格A",
+            "",
+            decl,
+            "",
+            CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT,
+            "",
+            CHANNEL_JUDGE_CONTRACT_PROMPT,
+            "",
+            "### 現在の話者に関する個人記憶（現在の話者: タロウ の事実。他の参加者やあなたの属性ではない）",
+            "- 出身: 大阪",
+            "",
+            "### このチャンネルの共有記憶（複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）",
+            "- 議題: 設計会議",
+        ]
     )
     assert prompt_on == expected_on
 
@@ -110,22 +107,19 @@ def test_channel_prompt_layout_stability_order(tmp_path: Path) -> None:
         speaker_name="タロウ",
     )
     assert "個人追記" not in prompt_off and "ch追記" not in prompt_off
-    expected_off = (
-        f"{doc_prefix}{KNOWLEDGE_BLOCK_SEPARATOR}"
-        + "\n".join(
-            [
-                "人格A",
-                "",
-                decl,
-                "",
-                CHANNEL_MEMORY_CONTRACT_PROMPT,
-                "",
-                CHANNEL_JUDGE_CONTRACT_PROMPT,
-                "",
-                "### このチャンネルの共有記憶（現在の話者: タロウ／複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）",
-                "- 議題: 設計会議",
-            ]
-        )
+    expected_off = f"{doc_prefix}{KNOWLEDGE_BLOCK_SEPARATOR}" + "\n".join(
+        [
+            "人格A",
+            "",
+            decl,
+            "",
+            CHANNEL_MEMORY_CONTRACT_PROMPT,
+            "",
+            CHANNEL_JUDGE_CONTRACT_PROMPT,
+            "",
+            "### このチャンネルの共有記憶（現在の話者: タロウ／複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）",
+            "- 議題: 設計会議",
+        ]
     )
     assert prompt_off == expected_off
 
@@ -181,7 +175,10 @@ def test_channel_volatile_buffers_attached_to_last_user_turn(tmp_path: Path, cap
     # Multimodal list content: non-destructive copy with text parts appended
     engine.config.mix_user_memory_in_channel = True
     mm_messages: list[dict[str, Any]] = [
-        {"role": "user", "content": [{"type": "text", "text": "画像を見て"}, {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]},
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "画像を見て"}, {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}],
+        },
     ]
     mm_orig_len = len(mm_messages[0]["content"])
     prepared_mm, last_u_mm = engine._prepare_messages("taro", mm_messages, include_judge=True, channel_id="ch1", speaker_name="タロウ")
@@ -320,9 +317,7 @@ async def test_user_dream_retains_channel_snapshots_and_preserves_dm_prewarm(tmp
 # 6. Channel snapshot restore failure degrades to doc snapshot or clean prefill
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_channel_snapshot_restore_failure_degrades_to_doc_or_clean_prefill(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_channel_snapshot_restore_failure_degrades_to_doc_or_clean_prefill(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     # Case A: without mounted doc -> clean prefill fallback and re-save
     engine_a, store_a, llama_a = _setup_engine(tmp_path / "case_a", mix_user_memory_in_channel=True)
     await engine_a.chat("alice", [{"role": "user", "content": "初回"}], channel_id="ch1", speaker_name="アリス")
@@ -424,7 +419,9 @@ async def test_knowledge_mount_invalidation_and_prefix_unchanged(tmp_path: Path)
     d1_row = store.get_doc("d1")
     assert d1_row is not None
     assert ("restore", {"filename": str(d1_row["snapshot_filename"])}) in llama.slot_actions[actions_before:]
-    chat_call_1 = [c for c in llama.calls if c["kind"] == "complete" and c["max_tokens"] != 4 and "JSON抽出器" not in c["messages"][0]["content"]][-1]
+    chat_call_1 = [
+        c for c in llama.calls if c["kind"] == "complete" and c["max_tokens"] != 4 and "JSON抽出器" not in c["messages"][0]["content"]
+    ][-1]
     assert chat_call_1["messages"][0]["content"].startswith(render_knowledge_prefix("ドキュメントV1") + KNOWLEDGE_BLOCK_SEPARATOR)
     assert ch_snap.exists()
 
