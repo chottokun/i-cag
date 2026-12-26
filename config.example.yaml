@@ -43,3 +43,5 @@ doc_prefill_timeout_sec: 300.0
 
 # チャンネル会話 (X-Channel-Id 指定時) に話者本人の個人記憶 (user 層) を混在させるか (既定: false = チャンネル層のみ)
 mix_user_memory_in_channel: false
+# 不変プレフィックス（人格＋契約ブロック）を KV スナップショットとして遅延キャッシュするか (既定: true)
+enable_base_prefix_cache: true

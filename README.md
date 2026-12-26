@@ -33,7 +33,7 @@ flowchart LR
 - **「参考にする」個人ボット設計**: 記憶を自然に踏まえつつ、記憶にない一般的な質問や雑談にもそのまま回答します。
 - **自己汚染の構造的遮断**: 事実抽出には**ユーザー自身の発言のみ**を渡し、アシスタント応答（幻覚や復唱）の取り込みを防ぎます（Open WebUI のタイトル生成などのメタタスクも自動スキップ）。
 - **`-np 2` スロット役割分離**: `chat_slot=0`（会話・KV スナップショット・Dreaming 後の pre-warm）と `extract_slot=1`（事実抽出・Dreaming LLM 整理）をクライアント層で強制分離します。
-- **自己訂正ループ（末尾判定 + 抽出スロットバックストップ → 訂正フラグ）**: 非ストリーム応答の末尾判定に加え、抽出スロット（`extract_slot`）へターン開始前の有効状態とユーザー発言を渡して訂正・撤回を同時検出（`source="extract_backstop"`）します。末尾判定の欠落・破損やストリーミング経路でも訂正を取りこぼさず、同一ターン重複・衝突（先着の末尾判定を優先）と差分ゲートでフィルタしたうえで Dreaming 時の見直しフェーズで `hot_memory` へ反映します。末尾判定の契約文は最小化して実例を1件添え、最新のユーザーターンの末尾にリマインダを1行追加しています（履歴が伸びても区切りが欠落しにくくするため）。
+- **自己訂正ループ（末尾判定 + 抽出スロットバックストップ → 訂正フラグ）**: 非ストリーム応答の末尾判定に加え、抽出スロット（`extract_slot`）へターン開始前の有効状態とユーザー発言を渡して訂正・撤回を同時検出（`source="extract_backstop"`）します。末尾判定の欠落・破損やストリーミング経路でも訂正を取りこぼさず、同一ターン重複・衝突（先着の末尾判定を優先）と差分ゲートでフィルタしたうえで Dreaming 時の見直しフェーズで `hot_memory` へ反映します。末尾判定の契約文は最小化して実例を1件添え、最新のユーザーターンの末尾に出力形式メモを1行追加しています（履歴が伸びても区切りが欠落しにくくするため）。
 - **ハイブリッド Dreaming + Cold RAG 蓄積**:
   - 会話中は `append_buffer` への追記のみで待ち時間を発生させません（`overflow_policy: "defer_to_idle_or_batch"` 時）。
   - アイドル検知（デフォルト 15 分）、夜間バッチ（`POST /admin/dream_all`）、または上限超過時の即時整理（`overflow_policy: "dream_now"`）で LLM による表記揺れ統合・矛盾削除・優先度剪定を実行します。統合指示文の KV キャッシュを prefix スナップショット（`dream_prefix_<hash>.bin`）として作り置きして再利用し、指示変更時はハッシュの変化で自動再生成します。
@@ -118,6 +118,7 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 | `CAG_DOC_SNAPSHOT_BUDGET_BYTES` | `doc_snapshot_budget_bytes` | `1073741824` | KV Knowledge Swap 用ドキュメントスナップショットの総容量上限（バイト） |
 | `CAG_DOC_PREFILL_TIMEOUT_SEC` | `doc_prefill_timeout_sec` | `300.0` | 知識ドキュメントの事前 prefill タイムアウト秒数 |
 | `CAG_MIX_USER_MEMORY_IN_CHANNEL` | `mix_user_memory_in_channel` | `false` | `X-Channel-Id` 指定時に話者本人の個人記憶もプロンプトへ混在させるか |
+| `CAG_ENABLE_BASE_PREFIX_CACHE` | `enable_base_prefix_cache` | `true` | 不変プレフィックス（人格＋契約ブロック）の KV スナップショット遅延キャッシュを有効化 |
 
 サーバー待受設定（CLI 起動時）: `CAG_HOST`（既定 `0.0.0.0`）、`CAG_PORT`（既定 `8090`）
 
@@ -185,12 +186,15 @@ CAG_LLAMA_URL=http://127.0.0.1:8086 uv run cag-gateway
 ├── docker-compose.yml         # llama-server + cag-gateway 構成
 ├── config.example.yaml        # 設定ファイルサンプル
 ├── pyproject.toml             # プロジェクト・ruff・mypy・pytest 設定
+├── docs/
+│   └── compiled-prefix-persona-demo.md  # 事前コンパイル KV スナップショット検証記録
 ├── src/cag_gateway/
 │   ├── config.py              # 設定ロード・バリデーション
 │   ├── knowledge.py           # KV Knowledge Swap テンプレート・ID/予算バリデーション
 │   ├── llama_client.py        # スロット分離強制 HTTP クライアント
 │   ├── main.py                # FastAPI アプリファクトリ・エンドポイント
 │   ├── memory.py              # 事実抽出・Dreaming 整理・会話制御エンジン
+│   ├── prompts.py             # プロンプト定数・状態テンプレート展開
 │   ├── scheduler.py           # アイドルタイマー・夜間バッチスケジューラ
 │   └── store.py               # SQLite (WAL) 永続化ストア
 └── tests/                     # 単体・結合テスト群
@@ -202,7 +206,7 @@ CAG_LLAMA_URL=http://127.0.0.1:8086 uv run cag-gateway
 - [unsloth/gemma-4-E4B-it-qat-GGUF](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF)（Apache 2.0 License）— 既定の動作確認モデル
 - [Brian J. Chan et al. (2024) Don't Do RAG: When Cache-Augmented Generation is All You Need for Knowledge Tasks](https://arxiv.org/abs/2412.15605) — CAG（Cache-Augmented Generation）の着想元
 - [Zhiyu Li et al. (2026) MemT-1.0: Towards Memory-Native Evolution](https://arxiv.org/abs/2610.26825) — 重みの外側に記憶状態を持つ設計の着想元
-- 検証記事・再現用ノートブック: [Incremental CAG と Dreaming の実証ブログ](https://bwgift.hatenadiary.jp/entry/2026/11/30/224849) / [Colab 再現ノート（Gist）](https://gist.github.com/chottokun/a768d1374f8c20564fa24e60373d187e)
+- 検証記事・再現用ノートブック: [Incremental CAG と Dreaming の実証ブログ](https://bwgift.hatenadiary.jp/entry/2026/11/30/224849) / [Colab 再現ノート（Gist）](https://gist.github.com/chottokun/a768d1374f8c20564fa24e60373d187e) / [事前コンパイル KV スナップショット検証記録](docs/compiled-prefix-persona-demo.md)
 
 ## ライセンス
 
