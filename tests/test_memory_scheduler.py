@@ -139,7 +139,7 @@ async def test_stream_error_skips_snapshot_and_extraction(tmp_path) -> None:
             pass
     await eng.wait_background_tasks()
     assert eng.store.get_buffer("alice") == []
-    assert not any(a == "save" for a, _ in fake.slot_actions)
+    assert not any(a == "save" and p.get("filename") == "user_alice_current.bin" for a, p in fake.slot_actions)
 
 
 async def test_persona_injection_priority_and_prewarm(tmp_path) -> None:

@@ -70,11 +70,11 @@ def test_channel_prompt_layout_stability_order(tmp_path: Path) -> None:
         [
             "人格A",
             "",
-            decl,
-            "",
             CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT,
             "",
             CHANNEL_JUDGE_CONTRACT_PROMPT,
+            "",
+            decl,
             "",
             "### 現在の話者に関する個人記憶（現在の話者: タロウ の事実。他の参加者やあなたの属性ではない）",
             "- 出身: 大阪",
@@ -111,11 +111,11 @@ def test_channel_prompt_layout_stability_order(tmp_path: Path) -> None:
         [
             "人格A",
             "",
-            decl,
-            "",
             CHANNEL_MEMORY_CONTRACT_PROMPT,
             "",
             CHANNEL_JUDGE_CONTRACT_PROMPT,
+            "",
+            decl,
             "",
             "### このチャンネルの共有記憶（現在の話者: タロウ／複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）",
             "- 議題: 設計会議",
@@ -216,7 +216,7 @@ async def test_buffer_append_preserves_full_system_and_history_lcp(tmp_path: Pat
         a_msg = {"role": "assistant", "content": res["choices"][0]["message"]["content"]}
         history.extend([u_msg, a_msg])
 
-    chat_calls_before = [c for c in llama.calls if c["max_tokens"] != 4 and "JSON抽出器" not in c["messages"][0]["content"]]
+    chat_calls_before = [c for c in llama.calls if c["max_tokens"] not in (1, 4) and "JSON抽出器" not in c["messages"][0]["content"]]
     assert len(chat_calls_before) == 4
 
     # Append to channel buffer (simulating fact extraction update)
@@ -456,13 +456,13 @@ def test_dm_byte_identical_prompt_snapshot_and_db_behavior(tmp_path: Path) -> No
             "",
             MEMORY_CONTRACT_PROMPT,
             "",
+            JUDGE_CONTRACT_PROMPT,
+            "",
             "### ユーザーに関する参考記憶（すべてユーザー本人の事実。あなたの属性ではない）",
             "- 職業: エンジニア",
             "",
             "### 最新の追記（すべてユーザー本人の事実。下にあるほど最新）",
             "- [1] 趣味: 将棋",
-            "",
-            JUDGE_CONTRACT_PROMPT,
         ]
     )
     expected_sys = f"{render_knowledge_prefix('DMマニュアル')}{KNOWLEDGE_BLOCK_SEPARATOR}{expected_body}"

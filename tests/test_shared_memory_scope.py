@@ -61,14 +61,14 @@ def test_no_channel_system_prompt_is_byte_identical_regardless_of_mix_flag(tmp_p
             "",
             MEMORY_CONTRACT_PROMPT,
             "",
+            JUDGE_CONTRACT_PROMPT,
+            "",
             "### ユーザーに関する参考記憶（すべてユーザー本人の事実。あなたの属性ではない）",
             "- 仕事: エンジニア",
             "- 居住地: 東京",
             "",
             "### 最新の追記（すべてユーザー本人の事実。下にあるほど最新）",
             "- [1] 趣味: 読書",
-            "",
-            JUDGE_CONTRACT_PROMPT,
         ]
     )
     assert p_off == expected
@@ -602,21 +602,21 @@ def test_speaker_declaration_mixed_on_and_off(tmp_path: Path) -> None:
     store = SQLiteMemoryStore(cfg.data_dir / "mem.db", cfg.snapshot_dir)
     engine = MemoryEngine(cfg, store, FakeLlamaSlotClient(cfg.snapshot_dir))
 
-    # Mix ON + speaker name: declaration after persona header, before CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT
+    # Mix ON + speaker name: declaration after invariant contracts (persona + memory contract + judge contract)
     p_on = engine.build_system_prompt("taro", persona_header="人格A", include_judge=True, channel_id="ch1", speaker_name="タロウ")
     decl_taro = "今あなたと話しているのは タロウ です。「私」は タロウ を指します。"
-    assert p_on.startswith(f"人格A\n\n{decl_taro}\n\n{CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT}")
+    assert p_on.startswith(f"人格A\n\n{CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT}\n\n{CHANNEL_JUDGE_CONTRACT_PROMPT}\n\n{decl_taro}\n\n")
 
     # Different speaker name yields a declaration containing that name
     p_hanako = engine.build_system_prompt("hanako", persona_header="人格A", include_judge=True, channel_id="ch1", speaker_name="ハナコ")
     decl_hanako = "今あなたと話しているのは ハナコ です。「私」は ハナコ を指します。"
-    assert p_hanako.startswith(f"人格A\n\n{decl_hanako}\n\n{CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT}")
+    assert p_hanako.startswith(f"人格A\n\n{CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT}\n\n{CHANNEL_JUDGE_CONTRACT_PROMPT}\n\n{decl_hanako}\n\n")
     assert decl_taro not in p_hanako
 
-    # Mix OFF + speaker name: declaration after persona header, before CHANNEL_MEMORY_CONTRACT_PROMPT
+    # Mix OFF + speaker name: declaration after invariant contracts
     cfg.mix_user_memory_in_channel = False
     p_off = engine.build_system_prompt("taro", persona_header="人格A", include_judge=True, channel_id="ch1", speaker_name="タロウ")
-    assert p_off.startswith(f"人格A\n\n{decl_taro}\n\n{CHANNEL_MEMORY_CONTRACT_PROMPT}")
+    assert p_off.startswith(f"人格A\n\n{CHANNEL_MEMORY_CONTRACT_PROMPT}\n\n{CHANNEL_JUDGE_CONTRACT_PROMPT}\n\n{decl_taro}\n\n")
 
 
 def test_speaker_declaration_absent_when_speaker_none_or_no_channel(tmp_path: Path) -> None:
