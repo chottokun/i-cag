@@ -389,14 +389,15 @@ def test_slot_conflict_resolution_and_stream_finalize_guard(tmp_path: Path) -> N
             ("save", {"filename": "user_alice_current.bin"}),
         ]
 
-        # 5) Unmount alice -> erase only (no restore)
+        # 5) Unmount alice -> erase + restore compiled base prefix (built on bob's turn)
         tc.delete("/admin/mounts/alice")
         fake.slot_actions.clear()
         tc.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "t5"}], "user": "alice"})
-        assert fake.slot_actions == [
-            ("erase", {}),
-            ("save", {"filename": "user_alice_current.bin"}),
-        ]
+        assert len(fake.slot_actions) == 3
+        assert fake.slot_actions[0] == ("erase", {})
+        assert fake.slot_actions[1][0] == "restore"
+        assert fake.slot_actions[1][1]["filename"].startswith("base_prefix_dm_")
+        assert fake.slot_actions[2] == ("save", {"filename": "user_alice_current.bin"})
 
 
 async def test_stream_finalize_expected_doc_key_guard(tmp_path: Path) -> None:

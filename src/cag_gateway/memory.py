@@ -8,7 +8,7 @@ import re
 import unicodedata
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from .config import GatewayConfig
 from .knowledge import (
@@ -28,6 +28,8 @@ from .llama_client import LlamaSlotClient
 from .store import ScopeType, SQLiteMemoryStore, is_unknown_value, sanitize_channel_id, sanitize_user_id, utc_now_iso
 
 logger = logging.getLogger(__name__)
+
+BasePrefixMode = Literal["dm", "channel_plain", "channel_mixed"]
 
 DEFAULT_PERSONA_PROMPT = "あなたは親しみやすく頼りになる日本語の個人向け会話アシスタントです。"
 BOT_SYSTEM_PROMPT = DEFAULT_PERSONA_PROMPT
@@ -345,6 +347,95 @@ class MemoryEngine:
         else:
             self._on_cancel_idle(target_id, scope_type=scope_type)
 
+    def _base_prefix_mode(self, channel_id: str | None) -> BasePrefixMode:
+        if sanitize_channel_id(channel_id) is None:
+            return "dm"
+        if self.config.mix_user_memory_in_channel:
+            return "channel_mixed"
+        return "channel_plain"
+
+    def _build_invariant_base_prefix(
+        self,
+        mode: BasePrefixMode,
+        persona_header: str | None = None,
+        *,
+        include_judge: bool = True,
+    ) -> str:
+        header = (persona_header or "").strip() or self._default_persona
+        if mode == "dm":
+            parts = [header, "", MEMORY_CONTRACT_PROMPT]
+            if include_judge:
+                parts.extend(["", JUDGE_CONTRACT_PROMPT])
+            return "\n".join(parts)
+        if mode == "channel_mixed":
+            parts = [header, "", CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT]
+            if include_judge:
+                parts.extend(["", CHANNEL_JUDGE_CONTRACT_PROMPT])
+            return "\n".join(parts)
+        parts = [header, "", CHANNEL_MEMORY_CONTRACT_PROMPT]
+        if include_judge:
+            parts.extend(["", CHANNEL_JUDGE_CONTRACT_PROMPT])
+        return "\n".join(parts)
+
+    def _base_prefix_snapshot_name(
+        self,
+        mode: BasePrefixMode,
+        persona_header: str | None = None,
+    ) -> tuple[str, str]:
+        prefix = self._build_invariant_base_prefix(mode, persona_header=persona_header, include_judge=True)
+        digest = hashlib.sha256(f"{prefix}|model={self.config.model_id}".encode()).hexdigest()[:12]
+        return f"base_prefix_{mode}_{digest}.bin", prefix
+
+    async def _ensure_base_prefix_unlocked(
+        self,
+        mode: BasePrefixMode,
+        persona_header: str | None = None,
+    ) -> bool:
+        """Restore or lazily build the compiled base-prefix KV snapshot on chat_slot.
+
+        Called under self.slot_lock only when no user/channel snapshot was restored
+        and no knowledge doc is mounted. Any failure logs a warning, removes any
+        broken snapshot file, erases chat_slot, and returns False so the caller
+        proceeds with normal uncached prefill.
+        """
+        if not self.config.enable_base_prefix_cache:
+            return False
+        name, prefix = self._base_prefix_snapshot_name(mode, persona_header=persona_header)
+        snap_path = self.store.snapshot_dir / name
+        if snap_path.exists():
+            try:
+                await self.llama.chat_slot_action("restore", {"filename": name})
+                return True
+            except Exception:
+                logger.warning("base prefix restore failed; rebuilding: %s", name, exc_info=True)
+                snap_path.unlink(missing_ok=True)
+        try:
+            await self.llama.chat_slot_action("erase")
+            await self.llama.complete(
+                messages=[
+                    {"role": "system", "content": prefix},
+                    {"role": "user", "content": "ok"},
+                ],
+                slot=self.config.chat_slot,
+                cache_prompt=True,
+                max_tokens=1,
+                temperature=0.0,
+            )
+            await self.llama.chat_slot_action("save", {"filename": name})
+            for stale in self.store.snapshot_dir.glob(f"base_prefix_{mode}_*.bin"):
+                if stale.name != name:
+                    stale.unlink(missing_ok=True)
+            logger.info("base prefix snapshot prepared: %s", name)
+            return True
+        except Exception:
+            logger.warning("base prefix build failed; falling back to uncached prefill: %s", name, exc_info=True)
+            snap_path.unlink(missing_ok=True)
+            try:
+                await self.llama.chat_slot_action("erase")
+            except Exception:
+                logger.warning("base prefix fallback erase failed", exc_info=True)
+            return False
+
     def _build_persona_and_memory_prompt(
         self,
         user_id: str,
@@ -361,9 +452,7 @@ class MemoryEngine:
             buf = self.store.get_buffer(user_id)
             base_txt = "\n".join(f"- {k}: {v}" for k, v in base.items()) if base else "（まだ記録はありません）"
             parts = [
-                header,
-                "",
-                MEMORY_CONTRACT_PROMPT,
+                self._build_invariant_base_prefix("dm", persona_header=header, include_judge=include_judge),
                 "",
                 "### ユーザーに関する参考記憶（すべてユーザー本人の事実。あなたの属性ではない）",
                 base_txt,
@@ -373,29 +462,24 @@ class MemoryEngine:
                 parts.append("### 最新の追記（すべてユーザー本人の事実。下にあるほど最新）")
                 for idx, item in enumerate(buf, 1):
                     parts.append(f"- [{idx}] {item['key']}: {item['value']}")
-            if include_judge:
-                parts.append("")
-                parts.append(JUDGE_CONTRACT_PROMPT)
             return "\n".join(parts)
 
         clean_speaker = sanitize_speaker_name(speaker_name)
         ch_base = self.store.get_hot_base(cid, scope_type="channel")
         ch_base_txt = "\n".join(f"- {k}: {v}" for k, v in ch_base.items()) if ch_base else "（まだ記録はありません）"
 
-        parts = [header, ""]
+        mode: BasePrefixMode = "channel_mixed" if self.config.mix_user_memory_in_channel else "channel_plain"
+        parts = [self._build_invariant_base_prefix(mode, persona_header=header, include_judge=include_judge)]
         if clean_speaker:
-            parts.extend([f"今あなたと話しているのは {clean_speaker} です。「私」は {clean_speaker} を指します。", ""])
+            parts.extend(["", f"今あなたと話しているのは {clean_speaker} です。「私」は {clean_speaker} を指します。"])
 
-        if self.config.mix_user_memory_in_channel:
+        if mode == "channel_mixed":
             u_base = self.store.get_hot_base(user_id, scope_type="user")
             u_base_txt = "\n".join(f"- {k}: {v}" for k, v in u_base.items()) if u_base else "（まだ記録はありません）"
             if clean_speaker:
                 u_heading = f"### 現在の話者に関する個人記憶（現在の話者: {clean_speaker} の事実。他の参加者やあなたの属性ではない）"
             else:
                 u_heading = "### 現在の話者に関する個人記憶（現在の話者本人の事実。他の参加者やあなたの属性ではない）"
-            parts.append(CHANNEL_MIXED_MEMORY_CONTRACT_PROMPT)
-            if include_judge:
-                parts.extend(["", CHANNEL_JUDGE_CONTRACT_PROMPT])
             parts.extend(
                 [
                     "",
@@ -414,9 +498,6 @@ class MemoryEngine:
                 )
             else:
                 ch_heading = "### このチャンネルの共有記憶（複数人の発言・共有事項を含む。主語を区別して扱うこと。あなたの属性ではない）"
-            parts.append(CHANNEL_MEMORY_CONTRACT_PROMPT)
-            if include_judge:
-                parts.extend(["", CHANNEL_JUDGE_CONTRACT_PROMPT])
             parts.extend(
                 [
                     "",
@@ -509,6 +590,7 @@ class MemoryEngine:
         mounted_doc: dict[str, Any] | None | object = _AUTO_KNOWLEDGE,
         *,
         channel_id: str | None = None,
+        persona_header: str | None = None,
     ) -> None:
         cid = sanitize_channel_id(channel_id)
         resolved_doc = self.store.get_mounted_doc(uid) if mounted_doc is _AUTO_KNOWLEDGE else cast("dict[str, Any] | None", mounted_doc)
@@ -521,6 +603,7 @@ class MemoryEngine:
         self.active_doc_key = None
         await self.llama.chat_slot_action("erase")
 
+        restored_user_snap = False
         snap_meta = self.store.get_user_snapshot_meta(uid, channel_id=cid)
         meta_doc_key = (str(snap_meta["doc_id"]), str(snap_meta["doc_prefix_hash"])) if (snap_meta and snap_meta["doc_id"]) else None
         if self.store.snapshot_path(uid, channel_id=cid).exists() and meta_doc_key == target_doc_key:
@@ -528,6 +611,7 @@ class MemoryEngine:
             if cid is not None:
                 try:
                     await self.llama.chat_slot_action("restore", {"filename": snap_name})
+                    restored_user_snap = True
                 except Exception:
                     logger.warning(
                         "Failed to restore channel snapshot %s for user=%s channel=%s; cleaning up and falling back",
@@ -539,11 +623,15 @@ class MemoryEngine:
                     self.store.snapshot_path(uid, channel_id=cid).unlink(missing_ok=True)
                     self.store.delete_user_snapshot_meta(uid, channel_id=cid)
                     await self.llama.chat_slot_action("erase")
-                    await self._try_restore_doc_snapshot_unlocked(uid, resolved_doc)
             else:
                 await self.llama.chat_slot_action("restore", {"filename": snap_name})
-        else:
-            await self._try_restore_doc_snapshot_unlocked(uid, resolved_doc)
+                restored_user_snap = True
+
+        if not restored_user_snap:
+            if resolved_doc is not None:
+                await self._try_restore_doc_snapshot_unlocked(uid, resolved_doc)
+            else:
+                await self._ensure_base_prefix_unlocked(self._base_prefix_mode(cid), persona_header=persona_header)
 
         self.active_user = uid
         self.active_channel = cid
@@ -1106,6 +1194,11 @@ class MemoryEngine:
             meta["facts_dropped_count"] = facts_dropped_count
         return meta
 
+    @staticmethod
+    def _extract_persona_header(messages: list[dict[str, Any]]) -> str | None:
+        persona_parts = [extract_text_content(m.get("content", "")).strip() for m in messages if m.get("role") in ("system", "developer")]
+        return "\n\n".join(p for p in persona_parts if p) or None
+
     def _prepare_messages(
         self,
         uid: str,
@@ -1116,8 +1209,7 @@ class MemoryEngine:
         channel_id: str | None = None,
         speaker_name: str | None = None,
     ) -> tuple[list[dict[str, Any]], str]:
-        persona_parts = [extract_text_content(m.get("content", "")).strip() for m in messages if m.get("role") in ("system", "developer")]
-        persona_header = "\n\n".join(p for p in persona_parts if p) or None
+        persona_header = self._extract_persona_header(messages)
         if persona_header is not None:
             self._last_persona[uid] = persona_header
         resolved_doc = self.store.get_mounted_doc(uid) if mounted_doc is _AUTO_KNOWLEDGE else cast("dict[str, Any] | None", mounted_doc)
@@ -1235,7 +1327,8 @@ class MemoryEngine:
             pre_turn_state = self.store.get_effective_state(target_id, scope_type=target_type)
             mounted_doc = self.store.get_mounted_doc(uid)
             target_doc_key = (str(mounted_doc["doc_id"]), str(mounted_doc["prefix_hash"])) if mounted_doc else None
-            await self._ensure_chat_slot_for_user(uid, mounted_doc, channel_id=cid)
+            persona_header = self._extract_persona_header(messages)
+            await self._ensure_chat_slot_for_user(uid, mounted_doc, channel_id=cid, persona_header=persona_header)
             req_msgs, last_u = self._prepare_messages(
                 uid,
                 messages,

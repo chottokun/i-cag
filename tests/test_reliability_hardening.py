@@ -298,7 +298,7 @@ async def test_chat_stream_mid_stream_disconnect_before_done_skips_finalization(
     await gen.aclose()  # Simulate client disconnect mid-stream before [DONE]
     await engine.wait_background_tasks()
 
-    save_actions = [a for a in llama.slot_actions if a[0] == "save"]
+    save_actions = [a for a in llama.slot_actions if a[0] == "save" and not str(a[1].get("filename", "")).startswith("base_prefix_")]
     assert save_actions == []
     assert store.get_buffer("alice") == []
 
@@ -323,7 +323,7 @@ async def test_chat_stream_immediate_close_on_split_done_marker_still_finalizes(
     await gen.aclose()  # OpenAI SDK closes immediately on [DONE]
     await engine.wait_background_tasks()
 
-    save_actions = [a for a in llama.slot_actions if a[0] == "save"]
+    save_actions = [a for a in llama.slot_actions if a[0] == "save" and not str(a[1].get("filename", "")).startswith("base_prefix_")]
     assert len(save_actions) == 1
 
 
@@ -352,7 +352,7 @@ async def test_chat_stream_done_text_inside_content_does_not_finalize_on_disconn
     await gen.aclose()
     await engine.wait_background_tasks()
 
-    save_actions = [a for a in llama.slot_actions if a[0] == "save"]
+    save_actions = [a for a in llama.slot_actions if a[0] == "save" and not str(a[1].get("filename", "")).startswith("base_prefix_")]
     assert save_actions == []
     assert store.get_buffer("alice") == []
 
@@ -372,7 +372,7 @@ async def test_chat_stream_done_followed_by_padding_in_same_chunk_still_finalize
     await gen.aclose()
     await engine.wait_background_tasks()
 
-    save_actions = [a for a in llama.slot_actions if a[0] == "save"]
+    save_actions = [a for a in llama.slot_actions if a[0] == "save" and not str(a[1].get("filename", "")).startswith("base_prefix_")]
     assert len(save_actions) == 1
 
 
@@ -393,5 +393,5 @@ async def test_chat_stream_done_without_space_still_finalizes(tmp_path: Path) ->
     await gen.aclose()
     await engine.wait_background_tasks()
 
-    save_actions = [a for a in llama.slot_actions if a[0] == "save"]
+    save_actions = [a for a in llama.slot_actions if a[0] == "save" and not str(a[1].get("filename", "")).startswith("base_prefix_")]
     assert len(save_actions) == 1
