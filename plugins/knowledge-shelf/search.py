@@ -49,16 +49,68 @@ TOKEN_PATTERN = re.compile(
     r"|(?P<katakana>[\u30a1-\u30fa\u30fc]+)"
     r"|(?P<cjk>[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u309f]+)"
 )
-JAPANESE_STOPWORDS: frozenset[str] = frozenset({
-    # 1-character particles
-    "は", "が", "の", "を", "に", "で", "と", "へ", "も", "や", "か", "よ", "ね",
-    # 2-character particles / copulas / auxiliary verbs
-    "のに", "では", "から", "より", "です", "ます", "へと", "など", "また",
-    "その", "この", "あの", "どの", "され", "する", "して", "した", "ある",
-    "あり", "ない", "こと", "もの", "ため", "よう", "いう", "いる", "いた",
-    "れば", "なら", "のか", "かも", "ので", "たら", "ても", "でも", "って",
-    "には", "とは", "ばか", "ほど", "まで", "だけ", "しか",
-})
+JAPANESE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        # 1-character particles
+        "は",
+        "が",
+        "の",
+        "を",
+        "に",
+        "で",
+        "と",
+        "へ",
+        "も",
+        "や",
+        "か",
+        "よ",
+        "ね",
+        # 2-character particles / copulas / auxiliary verbs
+        "のに",
+        "では",
+        "から",
+        "より",
+        "です",
+        "ます",
+        "へと",
+        "など",
+        "また",
+        "その",
+        "この",
+        "あの",
+        "どの",
+        "され",
+        "する",
+        "して",
+        "した",
+        "ある",
+        "あり",
+        "ない",
+        "こと",
+        "もの",
+        "ため",
+        "よう",
+        "いう",
+        "いる",
+        "いた",
+        "れば",
+        "なら",
+        "のか",
+        "かも",
+        "ので",
+        "たら",
+        "ても",
+        "でも",
+        "って",
+        "には",
+        "とは",
+        "ばか",
+        "ほど",
+        "まで",
+        "だけ",
+        "しか",
+    }
+)
 JP_PARTICLES: frozenset[str] = frozenset(t for t in JAPANESE_STOPWORDS if len(t) == 1)
 
 
@@ -123,9 +175,7 @@ def tokenize_bm25(
                     bg = cjk[i : i + 2]
                     if bg in JAPANESE_STOPWORDS:
                         continue
-                    if drop_particle_bigrams and (
-                        bg[0] in JP_PARTICLES or bg[1] in JP_PARTICLES
-                    ):
+                    if drop_particle_bigrams and (bg[0] in JP_PARTICLES or bg[1] in JP_PARTICLES):
                         continue
                     tokens.append(bg)
     return tokens
@@ -146,13 +196,15 @@ def build_bm25_index(
         c = concepts[cid]
         id_words = cid.replace("-", " ").replace("_", " ")
         tag_words = " ".join(t.replace("/", " ").replace("-", " ") for t in c.get("tags", []))
-        text = " ".join([
-            id_words,
-            c.get("title", ""),
-            " ".join(c.get("aliases", [])),
-            tag_words,
-            c.get("description", ""),
-        ])
+        text = " ".join(
+            [
+                id_words,
+                c.get("title", ""),
+                " ".join(c.get("aliases", [])),
+                tag_words,
+                c.get("description", ""),
+            ]
+        )
         toks = tokenize_bm25(text)
         tf = collections.Counter(toks)
         doc_tfs[cid] = tf
@@ -162,10 +214,7 @@ def build_bm25_index(
 
     n_docs = len(doc_ids)
     avgdl = (sum(doc_lens.values()) / n_docs) if n_docs else 1.0
-    idf: dict[str, float] = {
-        tok: math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5))
-        for tok, freq in df.items()
-    }
+    idf: dict[str, float] = {tok: math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5)) for tok, freq in df.items()}
 
     return {
         "doc_ids": doc_ids,
@@ -299,7 +348,7 @@ class RuriV3LiteBackend(EmbeddingBackend):
                 raise RuntimeError(f"Failed to load module spec from {loader_path}")
             loader_mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(loader_mod)
-            embedder_cls = getattr(loader_mod, "RuriV3Lite")
+            embedder_cls = loader_mod.RuriV3Lite
 
             t0 = time.perf_counter()
             self._model = embedder_cls(
@@ -373,12 +422,16 @@ def load_or_build_concept_embeddings(
             and isinstance(cached.get("vectors"), list)
             and len(cached["vectors"]) == len(doc_ids)
         ):
-            return doc_ids, cached["vectors"], {
-                "cache_hit": True,
-                "cache_path": str(cache_path),
-                "fingerprint": fp,
-                "encode_passages_ms": 0.0,
-            }
+            return (
+                doc_ids,
+                cached["vectors"],
+                {
+                    "cache_hit": True,
+                    "cache_path": str(cache_path),
+                    "fingerprint": fp,
+                    "encode_passages_ms": 0.0,
+                },
+            )
 
     texts = [concept_passage_text(concepts[cid]) for cid in doc_ids]
     t0 = time.perf_counter()
@@ -396,16 +449,20 @@ def load_or_build_concept_embeddings(
         }
         cache_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
-    return doc_ids, vectors, {
-        "cache_hit": False,
-        "cache_path": str(cache_path) if cache_path else None,
-        "fingerprint": fp,
-        "encode_passages_ms": round(encode_ms, 2),
-    }
+    return (
+        doc_ids,
+        vectors,
+        {
+            "cache_hit": False,
+            "cache_path": str(cache_path) if cache_path else None,
+            "fingerprint": fp,
+            "encode_passages_ms": round(encode_ms, 2),
+        },
+    )
 
 
 def cosine_dot(a: list[float], b: list[float]) -> float:
-    return sum(x * y for x, y in zip(a, b))
+    return sum(x * y for x, y in zip(a, b, strict=True))
 
 
 def rank_embeddings(
@@ -418,7 +475,7 @@ def rank_embeddings(
     t0 = time.perf_counter()
     q_vec = backend.encode_query(query_text)
     t1 = time.perf_counter()
-    scored = [(cosine_dot(q_vec, dv), cid) for cid, dv in zip(doc_ids, doc_vectors)]
+    scored = [(cosine_dot(q_vec, dv), cid) for cid, dv in zip(doc_ids, doc_vectors, strict=True)]
     scored.sort(key=lambda x: (-x[0], x[1]))
     t2 = time.perf_counter()
     return [(cid, round(s, 6)) for s, cid in scored], {
@@ -504,17 +561,19 @@ def score_strands(
         rrf_max = max(r_vals) if r_vals else 0.0
 
         hybrid = compute_hybrid_score(bm25_max, emb_max)
-        strand_scores.append({
-            "kb": kb_name,
-            "topic": topic,
-            "hybrid_score": hybrid,
-            "bm25_max": round(bm25_max, 3),
-            "bm25_top_cid": bm25_top_cid if bm25_max > 0 else None,
-            "bm25_matched": bm25_matched_map.get(bm25_top_cid, []) if bm25_max > 0 else [],
-            "emb_max": round(emb_max, 4),
-            "emb_top_cid": emb_top_cid,
-            "rrf_max": round(rrf_max, 5),
-        })
+        strand_scores.append(
+            {
+                "kb": kb_name,
+                "topic": topic,
+                "hybrid_score": hybrid,
+                "bm25_max": round(bm25_max, 3),
+                "bm25_top_cid": bm25_top_cid if bm25_max > 0 else None,
+                "bm25_matched": bm25_matched_map.get(bm25_top_cid, []) if bm25_max > 0 else [],
+                "emb_max": round(emb_max, 4),
+                "emb_top_cid": emb_top_cid,
+                "rrf_max": round(rrf_max, 5),
+            }
+        )
 
     if not strand_scores:
         return {
@@ -588,10 +647,12 @@ def score_utterance(
             emb_map = {}
             emb_ids = []
 
-        rrf = reciprocal_rank_fusion({
-            "bm25": [cid for cid, _, _ in bm25_ranked[:rrf_top_k]],
-            "embed": emb_ids,
-        })
+        rrf = reciprocal_rank_fusion(
+            {
+                "bm25": [cid for cid, _, _ in bm25_ranked[:rrf_top_k]],
+                "embed": emb_ids,
+            }
+        )
         rrf_map = {cid: sc for cid, sc, _ in rrf}
         per_kb_scores[kb_name] = (bm25_map, bm25_matched_map, emb_map, rrf_map)
 

@@ -17,11 +17,14 @@ or personal identifiers.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import pathlib
+import re
 import time
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -37,6 +40,19 @@ def sha256_bytes(data: bytes) -> str:
 
 def sha256_file(path: pathlib.Path) -> str:
     return sha256_bytes(path.read_bytes())
+
+
+def sanitize_topic_token(topic: str) -> str:
+    """Sanitize a topic identifier for safe inclusion in a snapshot filename."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", topic).strip("._-")
+    return cleaned or "topic"
+
+
+def _validate_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Unsupported URL scheme or host: {url!r}")
+    return url
 
 
 def build_knowledge_block(topic: str, excerpt_text: str) -> str:
@@ -60,8 +76,7 @@ def build_system_prompt(
 
 def snapshot_filename(topic: str) -> str:
     """Return the canonical snapshot filename for a shelf topic."""
-    safe = topic.strip().replace("/", "_").replace(" ", "_")
-    return f"shelf_{safe}.bin"
+    return f"shelf_{sanitize_topic_token(topic)}.bin"
 
 
 def _post_json(
@@ -71,25 +86,25 @@ def _post_json(
     *,
     timeout: int = 300,
 ) -> tuple[dict[str, Any], float]:
-    url = base_url.rstrip("/") + path
+    url = _validate_http_url(base_url.rstrip("/") + path)
     body = json.dumps(payload if payload is not None else {}).encode("utf-8")
-    req = urllib.request.Request(
+    req = urllib.request.Request(  # noqa: S310
         url,
         data=body,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     t0 = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
         raw = resp.read().decode("utf-8", errors="replace")
         dt = time.perf_counter() - t0
         return (json.loads(raw) if raw.strip() else {}), dt
 
 
 def _get_json(base_url: str, path: str, *, timeout: int = 30) -> dict[str, Any]:
-    url = base_url.rstrip("/") + path
-    req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    url = _validate_http_url(base_url.rstrip("/") + path)
+    req = urllib.request.Request(url, method="GET")  # noqa: S310
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
@@ -193,28 +208,28 @@ def bake_topics(
                 _, save_s = slot_action(llama_url, slot, "save", snap_name)
                 snap_bytes = snap_path.stat().st_size
 
-            baked.append({
-                "topic": topic,
-                "snapshot_name": snap_name,
-                "snapshot_sha256": sha256_file(snap_path),
-                "bytes": snap_bytes,
-                "mib": round(snap_bytes / (1024 * 1024), 2),
-                "persona_tokens": persona_tokens,
-                "contract_tokens": contract_tokens,
-                "knowledge_tokens": kb_tokens,
-                "system_tokens": sys_tokens,
-                "prompt_n": comp["prompt_n"],
-                "prompt_ms": comp["prompt_ms"],
-                "prompt_per_second": comp["prompt_per_second"],
-                "compile_wall_s": comp["wall_s"],
-                "save_ms": round(save_s * 1000.0, 2),
-                "bake_seconds": round(comp["wall_s"] + save_s, 4),
-            })
+            baked.append(
+                {
+                    "topic": topic,
+                    "snapshot_name": snap_name,
+                    "snapshot_sha256": sha256_file(snap_path),
+                    "bytes": snap_bytes,
+                    "mib": round(snap_bytes / (1024 * 1024), 2),
+                    "persona_tokens": persona_tokens,
+                    "contract_tokens": contract_tokens,
+                    "knowledge_tokens": kb_tokens,
+                    "system_tokens": sys_tokens,
+                    "prompt_n": comp["prompt_n"],
+                    "prompt_ms": comp["prompt_ms"],
+                    "prompt_per_second": comp["prompt_per_second"],
+                    "compile_wall_s": comp["wall_s"],
+                    "save_ms": round(save_s * 1000.0, 2),
+                    "bake_seconds": round(comp["wall_s"] + save_s, 4),
+                }
+            )
     finally:
-        try:
+        with contextlib.suppress(Exception):
             slot_action(llama_url, slot, "erase")
-        except Exception:
-            pass
 
     return {
         "llama_props": {

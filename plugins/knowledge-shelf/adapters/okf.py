@@ -84,11 +84,7 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
             if val == "":
                 block: list[str] = []
                 i += 1
-                while i < len(lines) and (
-                    lines[i].startswith(" ")
-                    or lines[i].startswith("\t")
-                    or not lines[i].strip()
-                ):
+                while i < len(lines) and (lines[i].startswith(" ") or lines[i].startswith("\t") or not lines[i].strip()):
                     if lines[i].strip():
                         block.append(lines[i])
                     i += 1
@@ -203,9 +199,7 @@ def load_kb(
     if not concepts_dir.is_dir():
         raise FileNotFoundError(f"concepts directory not found: {concepts_dir}")
 
-    md_files = sorted(
-        p for p in concepts_dir.glob("*.md") if not INDEX_NAME_RE.match(p.name)
-    )
+    md_files = sorted(p for p in concepts_dir.glob("*.md") if not INDEX_NAME_RE.match(p.name))
     synonyms = load_synonyms(kb_path)
 
     parsed_items: list[tuple[Path, str, dict[str, Any], dict[str, str]]] = []

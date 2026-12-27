@@ -233,31 +233,13 @@ class TestOkfAdapterFtoExclusion(unittest.TestCase):
                 "Should be excluded.\n"
             ),
             "tagged-patent.md": (
-                "---\n"
-                "title: Some Patent Entry\n"
-                "description: Tagged as patent.\n"
-                "tags: [hea, patent]\n"
-                "---\n\n"
-                "## 主張\n"
-                "Should be excluded.\n"
+                "---\ntitle: Some Patent Entry\ndescription: Tagged as patent.\ntags: [hea, patent]\n---\n\n## 主張\nShould be excluded.\n"
             ),
             "desc-fto.md": (
-                "---\n"
-                "title: Risk Assessment\n"
-                "description: Internal FTO review memo.\n"
-                "tags: [review]\n"
-                "---\n\n"
-                "## 主張\n"
-                "Should be excluded.\n"
+                "---\ntitle: Risk Assessment\ndescription: Internal FTO review memo.\ntags: [review]\n---\n\n## 主張\nShould be excluded.\n"
             ),
             "hea-patent-002.md": (
-                "---\n"
-                "title: Alloy Filing\n"
-                "description: Filing summary.\n"
-                "tags: [alloy]\n"
-                "---\n\n"
-                "## 主張\n"
-                "Should be excluded.\n"
+                "---\ntitle: Alloy Filing\ndescription: Filing summary.\ntags: [alloy]\n---\n\n## 主張\nShould be excluded.\n"
             ),
         }
         for name, content in files.items():
@@ -311,10 +293,7 @@ class TestExcerptSelectionBudget(unittest.TestCase):
             }
             for i in range(10)
         }
-        edges = [
-            {"src": f"concept-{i:02d}", "dst": f"concept-{i + 1:02d}", "type": "related"}
-            for i in range(9)
-        ]
+        edges = [{"src": f"concept-{i:02d}", "dst": f"concept-{i + 1:02d}", "type": "related"} for i in range(9)]
         hop_map, sub_edges = select.expand_subgraph(["concept-00"], edges, {"related"}, max_hops=2)
         budget = 150
         excerpt, manifest = select.build_excerpt_and_manifest(
@@ -399,6 +378,10 @@ class TestBakeAndShelfHelpers(unittest.TestCase):
         self.assertIn("【所蔵資料（inference-serving）】", prompt)
         self.assertEqual(bake.snapshot_filename("inference-serving"), "shelf_inference-serving.bin")
         self.assertEqual(bake.snapshot_filename("a/b c"), "shelf_a_b_c.bin")
+        self.assertEqual(bake.snapshot_filename("../evil/path"), "shelf_evil_path.bin")
+        self.assertEqual(bake._validate_http_url("http://127.0.0.1:8086/props"), "http://127.0.0.1:8086/props")
+        with self.assertRaises(ValueError):
+            bake._validate_http_url("file:///etc/passwd")
 
     def test_manifest_round_trip_and_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -416,7 +399,7 @@ class TestBakeAndShelfHelpers(unittest.TestCase):
             self.assertEqual(idx["agents"]["_shelf_dir"], str(shelf_dir.resolve()))
 
     def test_strip_judge_block_and_extract_concept_ids(self) -> None:
-        raw = "Prefix Caching keeps KV cache (prefix-caching).\n<<<JUDGE>>>{\"save\": false}"
+        raw = 'Prefix Caching keeps KV cache (prefix-caching).\n<<<JUDGE>>>{"save": false}'
         cleaned = shelf.strip_judge_block(raw)
         self.assertEqual(cleaned, "Prefix Caching keeps KV cache (prefix-caching).")
         self.assertEqual(search.extract_concept_ids(cleaned), ["prefix-caching"])

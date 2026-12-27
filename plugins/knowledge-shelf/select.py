@@ -32,11 +32,13 @@ def compute_term_idf(
     """Compute document frequency and IDF over concept title + description + aliases."""
     n_docs = len(concepts)
     haystacks = [
-        " ".join([
-            normalize(str(c.get("title", ""))),
-            normalize(str(c.get("description", ""))),
-            " ".join(normalize(str(a)) for a in c.get("aliases", [])),
-        ])
+        " ".join(
+            [
+                normalize(str(c.get("title", ""))),
+                normalize(str(c.get("description", ""))),
+                " ".join(normalize(str(a)) for a in c.get("aliases", [])),
+            ]
+        )
         for c in concepts.values()
     ]
     stats: dict[str, dict[str, Any]] = {}
@@ -148,11 +150,7 @@ def expand_subgraph(
                 hop[dst] = cur_hop + 1
                 queue.append(dst)
 
-    used_edges = [
-        e
-        for e in edges
-        if e["type"] in allowed_types and e["src"] in hop and e["dst"] in hop
-    ]
+    used_edges = [e for e in edges if e["type"] in allowed_types and e["src"] in hop and e["dst"] in hop]
     used_edges.sort(key=lambda e: (e["src"], e["dst"], e["type"]))
     return hop, used_edges
 
@@ -292,12 +290,8 @@ def build_excerpt_and_manifest(
     token_est = round(char_count * tokens_per_char, 1)
 
     included_set = set(included_ids)
-    relations_used = [
-        e for e in all_subgraph_edges if e["src"] in included_set and e["dst"] in included_set
-    ]
-    edge_type_counts = dict(
-        sorted(collections.Counter(e["type"] for e in relations_used).items())
-    )
+    relations_used = [e for e in all_subgraph_edges if e["src"] in included_set and e["dst"] in included_set]
+    edge_type_counts = dict(sorted(collections.Counter(e["type"] for e in relations_used).items()))
     anchor_score_map = {cid: {"score": s, "matched_terms": m} for cid, s, m in anchors_info}
 
     manifest: dict[str, Any] = {
@@ -323,10 +317,7 @@ def build_excerpt_and_manifest(
             "budget_tokens": token_budget,
             "fits_budget": token_est <= token_budget,
         },
-        "anchors": [
-            {"id": cid, "score": s, "matched_terms": m}
-            for cid, s, m in anchors_info
-        ],
+        "anchors": [{"id": cid, "score": s, "matched_terms": m} for cid, s, m in anchors_info],
         "included_concepts": [
             {
                 "id": cid,

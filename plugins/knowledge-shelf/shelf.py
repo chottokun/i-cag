@@ -16,7 +16,6 @@ import os
 import pathlib
 import re
 import shutil
-import time
 from typing import Any
 
 from .bake import (
@@ -25,6 +24,7 @@ from .bake import (
     DEFAULT_SNAPSHOT_DIR,
     _post_json,
     build_system_prompt,
+    sanitize_topic_token,
     sha256_file,
     slot_action,
 )
@@ -82,7 +82,7 @@ def build_manifest(
     """Construct a shelf manifest dict summarizing baked items."""
     total_bytes = sum(int(i.get("bytes", 0)) for i in items)
     return {
-        "created_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "created_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "extractor": extractor,
         "persona_file": persona_file,
         "persona_sha256": persona_sha256,
@@ -151,7 +151,7 @@ def restore_and_query(
     if not verify_snapshot_hash(snap_src, item.get("snapshot_sha256")):
         raise ValueError(f"Snapshot SHA-256 mismatch for topic '{topic}': {snap_src}")
 
-    tmp_snap_name = f"shelf_restore_{topic}_{os.getpid()}.bin"
+    tmp_snap_name = f"shelf_restore_{sanitize_topic_token(str(topic))}_{os.getpid()}.bin"
     tmp_snap_dst = snapshot_dir / tmp_snap_name
     excerpt_text = excerpt_path.read_text(encoding="utf-8").strip()
     sys_prompt = build_system_prompt(persona_text, contract_text, topic, excerpt_text)
