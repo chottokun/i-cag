@@ -56,11 +56,11 @@ All IDs, paths, and endpoints are configured via environment variables. Placehol
 | --- | --- | --- | --- |
 | `SARA_BOT_TOKEN` | Yes* | — | Bot token override (prefer `SARA_BOT_TOKEN_FILE`). |
 | `SARA_BOT_TOKEN_FILE` | Yes* | `~/.secrets/sara-bot/token.txt` | Path to file containing the Discord bot token. |
-| `ICAG_API_KEY` | Yes* | — | Gateway API key override (prefer `ICAG_API_KEY_FILE`). |
-| `ICAG_API_KEY_FILE` | Yes* | `~/.secrets/i-cag/api-key.txt` | Path to file containing the i-cag API key. |
+| `ICAG_API_KEY` | No | — | Optional gateway API key override (omit when gateway `CAG_API_KEY` is unset; prefer `ICAG_API_KEY_FILE`). |
+| `ICAG_API_KEY_FILE` | No | `~/.secrets/i-cag/api-key.txt` | Optional path to file containing the i-cag API key. |
 | `SARA_CHANNEL_IDS` | Yes | `""` | Comma-separated Discord channel IDs (e.g. `111111111111111111,222222222222222222`). |
 | `ICAG_API_URL` | No | `http://localhost:8090/v1/chat/completions` | i-cag gateway chat completions URL. |
-| `ICAG_MODEL` | No | `cag-bot` | Model name sent to the gateway. |
+| `ICAG_MODEL` | No | `gemma-4-e4b-cag-bot` | Model name sent to the gateway. |
 | `SARA_MENTION_ONLY` | No | `1` | Require mentioning Sara before replying (`1` or `0`). |
 | `SARA_LORE_BOT_ID` | No | unset | Optional Lore bot user ID; Sara records its posts into history and stays silent on Lore-only mentions. |
 | `SARA_ALLOWED_BOT_IDS` | No | `""` | Optional comma-separated peer bot IDs allowed to trigger Sara. |

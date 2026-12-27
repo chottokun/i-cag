@@ -16,30 +16,29 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-from collections import deque
+import contextlib
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
+from collections import deque
 from typing import Literal
 from urllib.parse import quote
 
 DEFAULT_API_URL = "http://localhost:8090/v1/chat/completions"
-DEFAULT_MODEL_NAME = "cag-bot"
+DEFAULT_MODEL_NAME = "gemma-4-e4b-cag-bot"
 DEFAULT_MAX_TOKENS = 200
 DEFAULT_HISTORY_TURNS = 6
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
-DEFAULT_TOKEN_FILE = "~/.secrets/sara-bot/token.txt"
+DEFAULT_TOKEN_FILE = "~/.secrets/sara-bot/token.txt"  # noqa: S105
 DEFAULT_API_KEY_FILE = "~/.secrets/i-cag/api-key.txt"
 DEFAULT_DOCKER_PYTHON = "python3"
 
-TIMEOUT_FALLBACK_MSG = (
-    "ごめんね、応答がタイムアウトしちゃった。"
-    "少し待ってからもう一度話しかけてみてね。"
-)
+TIMEOUT_FALLBACK_MSG = "ごめんね、応答がタイムアウトしちゃった。少し待ってからもう一度話しかけてみてね。"
 ERROR_FALLBACK_MSG = "ごめんね、うまくお返事できなかった。少し待ってから試してみてね。"
 
 SaraAction = Literal["ignore", "record_lore", "reply"]
@@ -114,11 +113,7 @@ def message_mentions_id(content: str, mention_ids: set[int] | frozenset[int], ta
     """Return True if target_id is in mention_ids or appears as a raw mention in content."""
     if target_id is None:
         return False
-    return (
-        target_id in mention_ids
-        or f"<@{target_id}>" in content
-        or f"<@!{target_id}>" in content
-    )
+    return target_id in mention_ids or f"<@{target_id}>" in content or f"<@!{target_id}>" in content
 
 
 def decide_sara_action(
@@ -183,6 +178,15 @@ def build_messages_payload(
     return messages
 
 
+def split_discord_message(text: str, limit: int = 1900) -> list[str]:
+    """Split a reply into chunks safe for Discord's 2000-character message limit."""
+    if not text:
+        return []
+    if limit <= 0:
+        raise ValueError(f"limit must be > 0, got {limit}")
+    return [text[i : i + limit] for i in range(0, len(text), limit)]
+
+
 def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[str, object]:
     """Load runtime configuration from environment variables."""
     source = os.environ if env is None else env
@@ -196,17 +200,11 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
         "channel_ids": parse_id_tuple(source.get("SARA_CHANNEL_IDS", "")),
         "allowed_bot_ids": parse_id_tuple(source.get("SARA_ALLOWED_BOT_IDS", "")),
         "lore_bot_id": parse_optional_int(source.get("SARA_LORE_BOT_ID", ""), "SARA_LORE_BOT_ID"),
-        "expected_client_id": parse_optional_int(
-            source.get("SARA_EXPECTED_CLIENT_ID", ""), "SARA_EXPECTED_CLIENT_ID"
-        ),
+        "expected_client_id": parse_optional_int(source.get("SARA_EXPECTED_CLIENT_ID", ""), "SARA_EXPECTED_CLIENT_ID"),
         "api_url": (source.get("ICAG_API_URL", DEFAULT_API_URL).strip() or DEFAULT_API_URL),
         "model_name": (source.get("ICAG_MODEL", DEFAULT_MODEL_NAME).strip() or DEFAULT_MODEL_NAME),
-        "max_tokens": parse_positive_int(
-            source.get("SARA_MAX_TOKENS", ""), DEFAULT_MAX_TOKENS, "SARA_MAX_TOKENS"
-        ),
-        "history_turns": parse_positive_int(
-            source.get("SARA_HISTORY_TURNS", ""), DEFAULT_HISTORY_TURNS, "SARA_HISTORY_TURNS"
-        ),
+        "max_tokens": parse_positive_int(source.get("SARA_MAX_TOKENS", ""), DEFAULT_MAX_TOKENS, "SARA_MAX_TOKENS"),
+        "history_turns": parse_positive_int(source.get("SARA_HISTORY_TURNS", ""), DEFAULT_HISTORY_TURNS, "SARA_HISTORY_TURNS"),
         "timeout_seconds": parse_positive_int(
             source.get("SARA_REQUEST_TIMEOUT_SECONDS", ""),
             DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -256,20 +254,23 @@ def load_discord_token(token_file: str) -> str:
         return env_tok
     if os.path.exists(token_file):
         return _read_secret_file(token_file)
-    raise FileNotFoundError(
-        f"Sara bot token not found at {token_file} or SARA_BOT_TOKEN environment variable"
-    )
+    raise FileNotFoundError(f"Sara bot token not found at {token_file} or SARA_BOT_TOKEN environment variable")
 
 
-def load_api_key(api_key_file: str) -> str:
+def load_api_key(api_key_file: str) -> str | None:
     env_key = os.environ.get("ICAG_API_KEY", "").strip()
     if env_key:
         return env_key
     if os.path.exists(api_key_file):
         return _read_secret_file(api_key_file)
-    raise FileNotFoundError(
-        f"i-cag API key not found at {api_key_file} or ICAG_API_KEY environment variable"
-    )
+    return None
+
+
+def _resolve_docker_bin() -> str:
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        raise FileNotFoundError("docker executable not found in PATH")
+    return docker_bin
 
 
 def _has_discord_deps() -> bool:
@@ -357,8 +358,8 @@ if targets:
             pass
 print(len(targets))
 """
-    proc = subprocess.run(
-        ["docker", "exec", "-i", container, python_bin, "-"],
+    proc = subprocess.run(  # noqa: S603
+        [_resolve_docker_bin(), "exec", "-i", container, python_bin, "-"],
         input=script,
         capture_output=True,
         text=True,
@@ -384,13 +385,11 @@ def _write_pidfile(pid_file: str) -> None:
         fh.write(f"{os.getpid()}\n")
 
     def _remove() -> None:
-        try:
+        with contextlib.suppress(OSError):
             if os.path.exists(pid_file):
                 with open(pid_file, encoding="utf-8") as fh:
                     if fh.read().strip() == str(os.getpid()):
                         os.unlink(pid_file)
-        except Exception:
-            pass
 
     atexit.register(_remove)
 
@@ -421,7 +420,6 @@ def _exec_in_container(cfg: dict[str, object]) -> int:
     forwarded_env = {
         "SARA_BOT_TOKEN": token,
         "SARA_BOT_WORKER": "1",
-        "ICAG_API_KEY": api_key,
         "SARA_CHANNEL_IDS": ",".join(str(cid) for cid in cfg["channel_ids"]),  # type: ignore[union-attr]
         "SARA_ALLOWED_BOT_IDS": ",".join(str(bid) for bid in cfg["allowed_bot_ids"]),  # type: ignore[union-attr]
         "SARA_LORE_BOT_ID": "" if cfg["lore_bot_id"] is None else str(cfg["lore_bot_id"]),
@@ -434,22 +432,22 @@ def _exec_in_container(cfg: dict[str, object]) -> int:
         "SARA_MENTION_ONLY": "1" if cfg["mention_only"] else "0",
         "PYTHONUNBUFFERED": "1",
     }
+    if api_key:
+        forwarded_env["ICAG_API_KEY"] = api_key
 
     env = os.environ.copy()
     env.update(forwarded_env)
 
-    cmd = ["docker", "exec", "-i"]
+    cmd = [_resolve_docker_bin(), "exec", "-i"]
     for key in forwarded_env:
         cmd.extend(["-e", key])
     cmd.extend([container, python_bin, "-"])
 
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, env=env)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, env=env)  # noqa: S603
 
     def _forward_signal(sig: int, _frame: object) -> None:
-        try:
+        with contextlib.suppress(OSError):
             proc.send_signal(sig)
-        except Exception:
-            pass
 
     signal.signal(signal.SIGINT, _forward_signal)
     signal.signal(signal.SIGTERM, _forward_signal)
@@ -495,15 +493,13 @@ def run_bot(cfg: dict[str, object]) -> None:
         _cleanup_stale_host_pid(pid_file)
         _write_pidfile(pid_file)
 
-    redactor = SecretRedactingFilter([token, api_key])
+    redactor = SecretRedactingFilter([s for s in (token, api_key) if s])
     root_logger = logging.getLogger()
     root_logger.addFilter(redactor)
     for handler in root_logger.handlers:
         handler.addFilter(redactor)
 
-    channel_histories: dict[int, deque[dict[str, str]]] = {
-        cid: deque(maxlen=history_turns * 2) for cid in channel_ids
-    }
+    channel_histories: dict[int, deque[dict[str, str]]] = {cid: deque(maxlen=history_turns * 2) for cid in channel_ids}
     channel_lock = asyncio.Lock()
     http_session_holder: dict[str, aiohttp.ClientSession] = {}
 
@@ -514,13 +510,6 @@ def run_bot(cfg: dict[str, object]) -> None:
 
     client = discord.Client(intents=intents)
 
-    def _sig_handler(sig: int, _frame: object) -> None:
-        logger.info("Received signal %s, shutting down...", sig)
-        sys.exit(0)
-
-    signal.signal(signal.SIGINT, _sig_handler)
-    signal.signal(signal.SIGTERM, _sig_handler)
-
     async def query_icag(
         session: aiohttp.ClientSession,
         channel_id: int,
@@ -530,10 +519,11 @@ def run_bot(cfg: dict[str, object]) -> None:
     ) -> tuple[str, bool]:
         """Return (reply_text, is_error)."""
         headers = {
-            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "X-Channel-Id": f"discord-{channel_id}",
         }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         if speaker_name:
             headers["X-Speaker-Name"] = quote(speaker_name, safe="")
         payload = {
@@ -544,9 +534,7 @@ def run_bot(cfg: dict[str, object]) -> None:
         }
         timeout = aiohttp.ClientTimeout(total=timeout_seconds)
         try:
-            async with session.post(
-                api_url, headers=headers, json=payload, timeout=timeout
-            ) as resp:
+            async with session.post(api_url, headers=headers, json=payload, timeout=timeout) as resp:
                 if resp.status != 200:
                     err_text = await resp.text()
                     logger.error("i-cag API error %s: %s", resp.status, err_text[:300])
@@ -623,9 +611,7 @@ def run_bot(cfg: dict[str, object]) -> None:
             lore_raw = message.clean_content if hasattr(message, "clean_content") else message.content
             lore_text = (lore_raw or "").strip()
             if lore_text:
-                channel_histories[message.channel.id].append(
-                    {"role": "user", "content": f"Lore: {lore_text}"}
-                )
+                channel_histories[message.channel.id].append({"role": "user", "content": f"Lore: {lore_text}"})
                 logger.info(
                     "Recorded Lore message in history ch=%s [history_msgs=%s]: %s",
                     message.channel.id,
@@ -642,11 +628,7 @@ def run_bot(cfg: dict[str, object]) -> None:
         if not content:
             return
 
-        author_name = (
-            getattr(message.author, "display_name", None)
-            or getattr(message.author, "name", None)
-            or "User"
-        ).strip()
+        author_name = (getattr(message.author, "display_name", None) or getattr(message.author, "name", None) or "User").strip()
 
         session = http_session_holder.get("session")
         if session is None or session.closed:
@@ -684,7 +666,8 @@ def run_bot(cfg: dict[str, object]) -> None:
                 if not reply_text:
                     return
                 try:
-                    await message.channel.send(reply_text)
+                    for chunk in split_discord_message(reply_text):
+                        await message.channel.send(chunk)
                     if not is_error:
                         channel_history.append({"role": "user", "content": f"{author_name}: {content}"})
                         channel_history.append({"role": "assistant", "content": reply_text})

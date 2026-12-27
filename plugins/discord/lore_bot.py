@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import fcntl
 import importlib.util
 import json
@@ -31,18 +32,20 @@ import logging
 import os
 import pathlib
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent
-DEFAULT_TOKEN_FILE = "~/.secrets/librarian-bot/token.txt"
+DEFAULT_TOKEN_FILE = "~/.secrets/librarian-bot/token.txt"  # noqa: S105
 DEFAULT_PERSONA_FILE = str(ROOT / "persona-librarian.txt")
 DEFAULT_PID_FILE = str(ROOT / "lore_bot.pid")
-DEFAULT_SLOT_LOCK_FILE = "/tmp/cag-slot0-turn.lock"
+DEFAULT_SLOT_LOCK_FILE = str(pathlib.Path(tempfile.gettempdir()) / "cag-slot0-turn.lock")
 DEFAULT_GATEWAY_CONTAINER = "cag-memory-gateway"
 DEFAULT_GATEWAY_SNAPSHOT_DIR = "/snapshots"
 DEFAULT_DOCKER_PYTHON = "python3"
@@ -54,14 +57,8 @@ GREETING_PATTERNS = [
     r"^(hi|hello|hey|good morning|good evening)\b",
 ]
 OUT_OF_KNOWLEDGE_REPLY = "所蔵資料には記載がございません。確認できませんでした。"
-GREETING_REPLY = (
-    "こんにちは。お調べ司書でございます。"
-    "所蔵資料に関することがございましたら、どうぞお尋ねください。"
-)
-ERROR_FALLBACK_REPLY = (
-    "申し訳ございません。お調べ中にエラーが発生いたしました。"
-    "少し待ってからもう一度お尋ねください。"
-)
+GREETING_REPLY = "こんにちは。お調べ司書でございます。所蔵資料に関することがございましたら、どうぞお尋ねください。"
+ERROR_FALLBACK_REPLY = "申し訳ございません。お調べ中にエラーが発生いたしました。少し待ってからもう一度お尋ねください。"
 
 IPC_PREFIX = "__LORE_IPC__"
 
@@ -149,11 +146,7 @@ def should_lore_respond(
     if author_is_bot and author_id not in allowed_bot_ids:
         return False
 
-    mentioned = (
-        bot_id in mention_ids
-        or f"<@{bot_id}>" in content
-        or f"<@!{bot_id}>" in content
-    )
+    mentioned = bot_id in mention_ids or f"<@{bot_id}>" in content or f"<@!{bot_id}>" in content
     in_dedicated = dedicated_channel_id is not None and channel_id == dedicated_channel_id
     return mentioned or in_dedicated
 
@@ -167,6 +160,12 @@ def split_discord_message(text: str, limit: int = 1900) -> list[str]:
     return [text[i : i + limit] for i in range(0, len(text), limit)]
 
 
+def sanitize_topic_token(topic: str) -> str:
+    """Sanitize a topic identifier for safe inclusion in a temporary snapshot filename."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", topic).strip("._-")
+    return cleaned or "topic"
+
+
 def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[str, Any]:
     """Load runtime configuration from environment variables."""
     source = os.environ if env is None else env
@@ -174,9 +173,7 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
     shelf_dir = pathlib.Path(shelf_dir_raw).expanduser() if shelf_dir_raw else None
     manifest_raw = source.get("LORE_MANIFEST_PATH", "").strip()
     manifest_path = (
-        pathlib.Path(manifest_raw).expanduser()
-        if manifest_raw
-        else (shelf_dir / "manifest.json" if shelf_dir is not None else None)
+        pathlib.Path(manifest_raw).expanduser() if manifest_raw else (shelf_dir / "manifest.json" if shelf_dir is not None else None)
     )
     delegate_raw = source.get("LORE_DELEGATE_SCRIPT", "").strip()
     delegate_path = pathlib.Path(delegate_raw).expanduser() if delegate_raw else None
@@ -195,21 +192,17 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
         "persona_file": pathlib.Path(persona_raw).expanduser(),
         "pid_file": pathlib.Path(pid_raw).expanduser(),
         "slot_lock_file": pathlib.Path(lock_raw).expanduser(),
-        "gateway_container": source.get("LORE_GATEWAY_CONTAINER", DEFAULT_GATEWAY_CONTAINER).strip()
-        or DEFAULT_GATEWAY_CONTAINER,
+        "gateway_container": source.get("LORE_GATEWAY_CONTAINER", DEFAULT_GATEWAY_CONTAINER).strip() or DEFAULT_GATEWAY_CONTAINER,
         "gateway_snapshot_dir": source.get("LORE_GATEWAY_SNAPSHOT_DIR", DEFAULT_GATEWAY_SNAPSHOT_DIR).strip()
         or DEFAULT_GATEWAY_SNAPSHOT_DIR,
-        "max_tokens": parse_positive_int(
-            source.get("LORE_MAX_TOKENS", ""), DEFAULT_MAX_TOKENS, "LORE_MAX_TOKENS"
-        ),
+        "max_tokens": parse_positive_int(source.get("LORE_MAX_TOKENS", ""), DEFAULT_MAX_TOKENS, "LORE_MAX_TOKENS"),
         "timeout_seconds": parse_positive_int(
             source.get("LORE_REQUEST_TIMEOUT_SECONDS", ""),
             DEFAULT_REQUEST_TIMEOUT_SECONDS,
             "LORE_REQUEST_TIMEOUT_SECONDS",
         ),
         "docker_container": source.get("LORE_DOCKER_CONTAINER", "").strip(),
-        "docker_python": source.get("LORE_DOCKER_PYTHON", DEFAULT_DOCKER_PYTHON).strip()
-        or DEFAULT_DOCKER_PYTHON,
+        "docker_python": source.get("LORE_DOCKER_PYTHON", DEFAULT_DOCKER_PYTHON).strip() or DEFAULT_DOCKER_PYTHON,
     }
 
 
@@ -243,9 +236,7 @@ def _read_token(token_file: pathlib.Path) -> str:
         if not val:
             raise ValueError(f"Token file is empty: {token_file}")
         return val
-    raise FileNotFoundError(
-        f"Librarian bot token not found at {token_file} or LORE_BOT_TOKEN environment variable"
-    )
+    raise FileNotFoundError(f"Librarian bot token not found at {token_file} or LORE_BOT_TOKEN environment variable")
 
 
 def _has_discord_deps() -> bool:
@@ -261,8 +252,7 @@ def _has_discord_deps() -> bool:
 def _load_delegate_module(delegate_script: pathlib.Path) -> Any:
     if not delegate_script.exists():
         raise FileNotFoundError(
-            f"Topic-scoring delegate script not found at {delegate_script}. "
-            "Set LORE_DELEGATE_SCRIPT to a valid Python module path."
+            f"Topic-scoring delegate script not found at {delegate_script}. Set LORE_DELEGATE_SCRIPT to a valid Python module path."
         )
     spec = importlib.util.spec_from_file_location("lore_delegate", str(delegate_script))
     if spec is None or spec.loader is None:
@@ -306,6 +296,13 @@ def _cleanup_stale_host_pid(pid_file: pathlib.Path) -> None:
         pass
 
 
+def _resolve_docker_bin() -> str:
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        raise FileNotFoundError("docker executable not found in PATH")
+    return docker_bin
+
+
 def _cleanup_stale_container_workers(container: str, python_bin: str) -> int:
     """Kill only container python processes tagged with LORE_BOT_WORKER=1 (never Sara)."""
     script = r"""
@@ -340,8 +337,8 @@ if targets:
             pass
 print(len(targets))
 """
-    proc = subprocess.run(
-        ["docker", "exec", "-i", container, python_bin, "-"],
+    proc = subprocess.run(  # noqa: S603
+        [_resolve_docker_bin(), "exec", "-i", container, python_bin, "-"],
         input=script,
         capture_output=True,
         text=True,
@@ -364,11 +361,9 @@ def _write_pidfile(pid_file: pathlib.Path) -> None:
     pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
 
     def _remove() -> None:
-        try:
+        with contextlib.suppress(OSError):
             if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
                 pid_file.unlink(missing_ok=True)
-        except Exception:
-            pass
 
     atexit.register(_remove)
 
@@ -385,15 +380,17 @@ def ask_librarian_standalone(
     max_tokens: int,
 ) -> dict[str, Any]:
     """Restore shelf snapshot, query librarian using local persona, erase slot & delete temp snap."""
+    docker_bin = _resolve_docker_bin()
     topic = item["topic"]
+    safe_topic = sanitize_topic_token(str(topic))
     snap_src = shelf_dir / item["snapshot_file"]
     excerpt_path = shelf_dir / item["excerpt_file"]
-    tmp_snap = f"lore_bot_{topic}_{os.getpid()}.bin"
+    tmp_snap = f"lore_bot_{safe_topic}_{os.getpid()}.bin"
     dest_path = f"{gateway_snapshot_dir.rstrip('/')}/{tmp_snap}"
 
     t0 = time.perf_counter()
-    cp = subprocess.run(
-        ["docker", "cp", str(snap_src), f"{gateway_container}:{dest_path}"],
+    cp = subprocess.run(  # noqa: S603
+        [docker_bin, "cp", str(snap_src), f"{gateway_container}:{dest_path}"],
         capture_output=True,
         text=True,
         timeout=120,
@@ -402,31 +399,40 @@ def ask_librarian_standalone(
     if cp.returncode != 0:
         raise RuntimeError(f"docker cp failed: {cp.stderr}")
 
-    payload = {
-        "persona_text": persona_text.strip(),
-        "topic": topic,
-        "excerpt_text": excerpt_path.read_text(encoding="utf-8").strip(),
-        "snap_name": tmp_snap,
-        "question": question,
-        "max_tokens": max_tokens,
-    }
-    inner = delegate_mod.LIBRARIAN_INNER_SCRIPT.replace(
-        "__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False)
-    )
-    t1 = time.perf_counter()
-    proc = subprocess.run(
-        ["docker", "exec", "-i", gateway_container, "python3", "-"],
-        input=inner,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    exec_wall_s = time.perf_counter() - t1
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"Librarian exec failed (rc={proc.returncode}):\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}"
+    succeeded = False
+    try:
+        payload = {
+            "persona_text": persona_text.strip(),
+            "topic": topic,
+            "excerpt_text": excerpt_path.read_text(encoding="utf-8").strip(),
+            "snap_name": tmp_snap,
+            "question": question,
+            "max_tokens": max_tokens,
+        }
+        inner = delegate_mod.LIBRARIAN_INNER_SCRIPT.replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
+        t1 = time.perf_counter()
+        proc = subprocess.run(  # noqa: S603
+            [docker_bin, "exec", "-i", gateway_container, "python3", "-"],
+            input=inner,
+            capture_output=True,
+            text=True,
+            timeout=300,
         )
-    data: dict[str, Any] = json.loads(proc.stdout)
+        exec_wall_s = time.perf_counter() - t1
+        if proc.returncode != 0:
+            raise RuntimeError(f"Librarian exec failed (rc={proc.returncode}):\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
+        data: dict[str, Any] = json.loads(proc.stdout)
+        succeeded = True
+    finally:
+        if not succeeded:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(  # noqa: S603
+                    [docker_bin, "exec", gateway_container, "rm", "-f", dest_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+
     data["copy_ms"] = round(copy_ms, 2)
     data["exec_wall_s"] = round(exec_wall_s, 4)
     return data
@@ -443,9 +449,7 @@ class LoreEngine:
 
         persona_file: pathlib.Path = cfg["persona_file"]
         if not persona_file.exists():
-            raise FileNotFoundError(
-                f"Librarian persona file not found at {persona_file}. Set LORE_PERSONA_FILE."
-            )
+            raise FileNotFoundError(f"Librarian persona file not found at {persona_file}. Set LORE_PERSONA_FILE.")
         self.persona_text = persona_file.read_text(encoding="utf-8").strip()
 
         shelf_dir: pathlib.Path | None = cfg["shelf_dir"]
@@ -803,13 +807,6 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
     client = discord.Client(intents=intents)
     turn_lock = asyncio.Lock()
 
-    def _sig_handler(sig: int, _frame: object) -> None:
-        logger.info("Received signal %s, shutting down Lore bot...", sig)
-        sys.exit(0)
-
-    signal.signal(signal.SIGINT, _sig_handler)
-    signal.signal(signal.SIGTERM, _sig_handler)
-
     @client.event
     async def on_ready() -> None:
         assert client.user is not None
@@ -838,21 +835,13 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
         ):
             return
 
-        mentioned = (
-            client.user.id in mention_ids
-            or f"<@{client.user.id}>" in message.content
-            or f"<@!{client.user.id}>" in message.content
-        )
+        mentioned = client.user.id in mention_ids or f"<@{client.user.id}>" in message.content or f"<@!{client.user.id}>" in message.content
         raw_content = message.clean_content if hasattr(message, "clean_content") else message.content
         content = strip_bot_mention(message.content, client.user.id) if mentioned else raw_content.strip()
         if mentioned and not content:
             content = raw_content.replace(f"@{client.user.display_name}", "").strip()
 
-        author_name = (
-            getattr(message.author, "display_name", None)
-            or getattr(message.author, "name", None)
-            or "User"
-        ).strip()
+        author_name = (getattr(message.author, "display_name", None) or getattr(message.author, "name", None) or "User").strip()
 
         async with message.channel.typing():
             async with turn_lock:
@@ -904,7 +893,7 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
     env = os.environ.copy()
     env.update(forwarded_env)
 
-    cmd = ["docker", "exec", "-i"]
+    cmd = [_resolve_docker_bin(), "exec", "-i"]
     for key in forwarded_env:
         cmd.extend(["-e", key])
     cmd.extend(
@@ -923,7 +912,7 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
         dedicated_channel_id,
         sorted(allowed_bot_ids),
     )
-    proc = subprocess.Popen(
+    proc = subprocess.Popen(  # noqa: S603
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -941,11 +930,9 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
     def _send_to_worker(obj: dict[str, Any]) -> None:
         line = json.dumps(obj, ensure_ascii=False) + "\n"
         with stdin_lock:
-            try:
+            with contextlib.suppress(BrokenPipeError):
                 proc.stdin.write(line)
                 proc.stdin.flush()
-            except BrokenPipeError:
-                pass
 
     def _shutdown(sig: int | None = None, _frame: object = None) -> None:
         if stopping.is_set():
@@ -953,17 +940,13 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
         stopping.set()
         if sig is not None:
             logger.info("Received signal %s, shutting down Lore bot...", sig)
-        try:
+        with contextlib.suppress(OSError):
             proc.terminate()
-        except Exception:
-            pass
         try:
             proc.wait(timeout=5)
         except Exception:
-            try:
+            with contextlib.suppress(OSError):
                 proc.kill()
-            except Exception:
-                pass
         sys.exit(0)
 
     signal.signal(signal.SIGINT, _shutdown)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections import deque
 import importlib.util
+import os
 import pathlib
 import sys
+import tempfile
 import unittest
+from collections import deque
 
 PLUGIN_DIR = pathlib.Path(__file__).resolve().parent
 
@@ -60,16 +62,12 @@ class TestSaraHelpers(unittest.TestCase):
         )
         # Wrong channel -> ignore
         self.assertEqual(
-            sara_bot.decide_sara_action(
-                channel_id=99, author_id=1, author_is_bot=False, mention_ids={100}, content="<@100> hi", **common
-            ),
+            sara_bot.decide_sara_action(channel_id=99, author_id=1, author_is_bot=False, mention_ids={100}, content="<@100> hi", **common),
             "ignore",
         )
         # Self -> ignore
         self.assertEqual(
-            sara_bot.decide_sara_action(
-                channel_id=10, author_id=100, author_is_bot=True, mention_ids=set(), content="self", **common
-            ),
+            sara_bot.decide_sara_action(channel_id=10, author_id=100, author_is_bot=True, mention_ids=set(), content="self", **common),
             "ignore",
         )
         # Lore message -> record_lore (never reply)
@@ -81,16 +79,12 @@ class TestSaraHelpers(unittest.TestCase):
         )
         # Unknown bot -> ignore
         self.assertEqual(
-            sara_bot.decide_sara_action(
-                channel_id=10, author_id=999, author_is_bot=True, mention_ids={100}, content="<@100> hi", **common
-            ),
+            sara_bot.decide_sara_action(channel_id=10, author_id=999, author_is_bot=True, mention_ids={100}, content="<@100> hi", **common),
             "ignore",
         )
         # Allowed peer bot mentioning Sara -> reply
         self.assertEqual(
-            sara_bot.decide_sara_action(
-                channel_id=10, author_id=300, author_is_bot=True, mention_ids={100}, content="<@100> hi", **common
-            ),
+            sara_bot.decide_sara_action(channel_id=10, author_id=300, author_is_bot=True, mention_ids={100}, content="<@100> hi", **common),
             "reply",
         )
         # Mentioning Lore only -> ignore
@@ -114,17 +108,13 @@ class TestSaraHelpers(unittest.TestCase):
         )
         # Mention-only without mention -> ignore
         self.assertEqual(
-            sara_bot.decide_sara_action(
-                channel_id=10, author_id=1, author_is_bot=False, mention_ids=set(), content="hello", **common
-            ),
+            sara_bot.decide_sara_action(channel_id=10, author_id=1, author_is_bot=False, mention_ids=set(), content="hello", **common),
             "ignore",
         )
         # Non-mention-only without mention -> reply
         common_open = dict(common, mention_only=False)
         self.assertEqual(
-            sara_bot.decide_sara_action(
-                channel_id=10, author_id=1, author_is_bot=False, mention_ids=set(), content="hello", **common_open
-            ),
+            sara_bot.decide_sara_action(channel_id=10, author_id=1, author_is_bot=False, mention_ids=set(), content="hello", **common_open),
             "reply",
         )
 
@@ -144,6 +134,21 @@ class TestSaraHelpers(unittest.TestCase):
         self.assertEqual(cfg["timeout_seconds"], 180)
         self.assertTrue(cfg["mention_only"])
         self.assertEqual(cfg["api_url"], "http://localhost:8090/v1/chat/completions")
+        self.assertEqual(cfg["model_name"], "gemma-4-e4b-cag-bot")
+
+    def test_split_discord_message(self) -> None:
+        self.assertEqual(sara_bot.split_discord_message(""), [])
+        self.assertEqual(sara_bot.split_discord_message("abcdef", limit=4), ["abcd", "ef"])
+
+    def test_load_api_key_optional_when_missing(self) -> None:
+        prev = os.environ.pop("ICAG_API_KEY", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                missing = str(pathlib.Path(tmpdir) / "nonexistent-key.txt")
+                self.assertIsNone(sara_bot.load_api_key(missing))
+        finally:
+            if prev is not None:
+                os.environ["ICAG_API_KEY"] = prev
 
 
 class TestLoreHelpers(unittest.TestCase):
@@ -159,27 +164,19 @@ class TestLoreHelpers(unittest.TestCase):
         kwargs = dict(bot_id=200, dedicated_channel_id=50, allowed_bot_ids=frozenset({300}))
         # Self -> False
         self.assertFalse(
-            lore_bot.should_lore_respond(
-                author_id=200, author_is_bot=True, channel_id=50, content="hi", mention_ids=set(), **kwargs
-            )
+            lore_bot.should_lore_respond(author_id=200, author_is_bot=True, channel_id=50, content="hi", mention_ids=set(), **kwargs)
         )
         # Disallowed bot -> False
         self.assertFalse(
-            lore_bot.should_lore_respond(
-                author_id=999, author_is_bot=True, channel_id=50, content="<@200> hi", mention_ids={200}, **kwargs
-            )
+            lore_bot.should_lore_respond(author_id=999, author_is_bot=True, channel_id=50, content="<@200> hi", mention_ids={200}, **kwargs)
         )
         # Allowed bot in dedicated channel -> True
         self.assertTrue(
-            lore_bot.should_lore_respond(
-                author_id=300, author_is_bot=True, channel_id=50, content="question", mention_ids=set(), **kwargs
-            )
+            lore_bot.should_lore_respond(author_id=300, author_is_bot=True, channel_id=50, content="question", mention_ids=set(), **kwargs)
         )
         # Human outside dedicated channel without mention -> False
         self.assertFalse(
-            lore_bot.should_lore_respond(
-                author_id=1, author_is_bot=False, channel_id=99, content="question", mention_ids=set(), **kwargs
-            )
+            lore_bot.should_lore_respond(author_id=1, author_is_bot=False, channel_id=99, content="question", mention_ids=set(), **kwargs)
         )
         # Human outside dedicated channel with mention -> True
         self.assertTrue(
@@ -192,11 +189,18 @@ class TestLoreHelpers(unittest.TestCase):
         self.assertEqual(lore_bot.split_discord_message(""), [])
         self.assertEqual(lore_bot.split_discord_message("abcdef", limit=4), ["abcd", "ef"])
 
+    def test_sanitize_topic_token(self) -> None:
+        self.assertEqual(lore_bot.sanitize_topic_token("my-topic_01"), "my-topic_01")
+        self.assertEqual(lore_bot.sanitize_topic_token("../evil/path name"), "evil_path_name")
+        self.assertEqual(lore_bot.sanitize_topic_token("///"), "topic")
+
     def test_load_config_shelf_manifest_default(self) -> None:
-        cfg = lore_bot.load_config({"LORE_SHELF_DIR": "/tmp/example-shelf"})
-        self.assertEqual(cfg["shelf_dir"], pathlib.Path("/tmp/example-shelf"))
-        self.assertEqual(cfg["manifest_path"], pathlib.Path("/tmp/example-shelf/manifest.json"))
-        self.assertIsNone(cfg["dedicated_channel_id"])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shelf = pathlib.Path(tmpdir) / "example-shelf"
+            cfg = lore_bot.load_config({"LORE_SHELF_DIR": str(shelf)})
+            self.assertEqual(cfg["shelf_dir"], shelf)
+            self.assertEqual(cfg["manifest_path"], shelf / "manifest.json")
+            self.assertIsNone(cfg["dedicated_channel_id"])
 
 
 if __name__ == "__main__":
