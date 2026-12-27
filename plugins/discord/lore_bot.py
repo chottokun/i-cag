@@ -1,0 +1,1047 @@
+#!/usr/bin/env python3
+"""
+Lore librarian Discord bridge for i-cag compiled knowledge shelves.
+
+Architecture:
+- Enforces single instance via a host pidfile (and optional targeted cleanup of
+  stale LORE_BOT_WORKER=1 processes when delegating the Discord worker to a
+  Docker container).
+- Loads the Discord bot token from LORE_BOT_TOKEN or LORE_BOT_TOKEN_FILE
+  (never printed; redacted in logs).
+- Scores incoming questions with a configurable topic-scoring module
+  (LORE_DELEGATE_SCRIPT), restores the matching compiled shelf snapshot into
+  the i-cag gateway container (LORE_GATEWAY_CONTAINER), queries the librarian
+  persona (LORE_PERSONA_FILE), and erases slot 0 / deletes the temporary
+  snapshot after each turn.
+- Serializes all turns with a threading.Lock and an fcntl.flock file lock
+  (LORE_SLOT_LOCK_FILE) to prevent KV-slot contention with other bots.
+- Connects to Discord directly when discord.py is installed locally, or spawns
+  a lightweight IPC worker inside LORE_DOCKER_CONTAINER over stdin/stdout JSON
+  lines (no secrets on CLI args, no temp files in the container).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import contextlib
+import fcntl
+import importlib.util
+import json
+import logging
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+
+ROOT = pathlib.Path(__file__).resolve().parent
+DEFAULT_TOKEN_FILE = "~/.secrets/librarian-bot/token.txt"  # noqa: S105
+DEFAULT_PERSONA_FILE = str(ROOT / "persona-librarian.txt")
+DEFAULT_PID_FILE = str(ROOT / "lore_bot.pid")
+DEFAULT_SLOT_LOCK_FILE = str(pathlib.Path(tempfile.gettempdir()) / "cag-slot0-turn.lock")
+DEFAULT_GATEWAY_CONTAINER = "cag-memory-gateway"
+DEFAULT_GATEWAY_SNAPSHOT_DIR = "/snapshots"
+DEFAULT_DOCKER_PYTHON = "python3"
+DEFAULT_MAX_TOKENS = 220
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
+
+GREETING_PATTERNS = [
+    r"^(こんにちは|こんばんは|おはよう|おはようございます|はじめまして|お疲れ様|おつかれさま|よろしく)",
+    r"^(hi|hello|hey|good morning|good evening)\b",
+]
+OUT_OF_KNOWLEDGE_REPLY = "所蔵資料には記載がございません。確認できませんでした。"
+GREETING_REPLY = "こんにちは。お調べ司書でございます。所蔵資料に関することがございましたら、どうぞお尋ねください。"
+ERROR_FALLBACK_REPLY = "申し訳ございません。お調べ中にエラーが発生いたしました。少し待ってからもう一度お尋ねください。"
+
+IPC_PREFIX = "__LORE_IPC__"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("lore_bot")
+
+
+def parse_id_set(raw: str) -> frozenset[int]:
+    """Parse a comma-separated string of Discord snowflake IDs into a frozenset."""
+    ids: set[int] = set()
+    for part in (raw or "").split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            ids.add(int(token))
+        except ValueError as exc:
+            raise ValueError(f"Invalid Discord ID {token!r}; expected integer") from exc
+    return frozenset(ids)
+
+
+def parse_optional_channel_id(raw: str) -> int | None:
+    """Parse an optional dedicated channel ID environment variable."""
+    token = (raw or "").strip()
+    if not token:
+        return None
+    try:
+        return int(token)
+    except ValueError:
+        logger.warning("Ignoring invalid LORE_CHANNEL_ID=%r (must be integer)", raw)
+        return None
+
+
+def parse_positive_int(raw: str, default: int, name: str = "value") -> int:
+    """Parse an optional positive integer environment variable with a default."""
+    token = (raw or "").strip()
+    if not token:
+        return default
+    try:
+        value = int(token)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer for {name}: {token!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be > 0, got {value}")
+    return value
+
+
+def is_greeting(text: str) -> bool:
+    """Return True if text starts with a recognized greeting pattern."""
+    normalized = text.strip().lower()
+    return any(re.search(pat, normalized) for pat in GREETING_PATTERNS)
+
+
+def strip_bot_mention(content: str, bot_id: int) -> str:
+    """Remove direct mentions (<@id> or <@!id>) for bot_id and collapse whitespace."""
+    cleaned = re.sub(rf"<@!?{bot_id}>", "", content)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def should_lore_respond(
+    *,
+    author_id: int,
+    author_is_bot: bool,
+    bot_id: int,
+    channel_id: int,
+    content: str,
+    mention_ids: set[int] | frozenset[int],
+    dedicated_channel_id: int | None = None,
+    allowed_bot_ids: frozenset[int] | set[int] = frozenset(),
+) -> bool:
+    """
+    Pure routing decision for Lore.
+
+    Responds when:
+    - Message is not from Lore itself
+    - Author is human, or a bot explicitly listed in allowed_bot_ids
+    - Lore is mentioned, OR the message is in the optional dedicated_channel_id
+    """
+    if author_id == bot_id:
+        return False
+
+    if author_is_bot and author_id not in allowed_bot_ids:
+        return False
+
+    mentioned = bot_id in mention_ids or f"<@{bot_id}>" in content or f"<@!{bot_id}>" in content
+    in_dedicated = dedicated_channel_id is not None and channel_id == dedicated_channel_id
+    return mentioned or in_dedicated
+
+
+def split_discord_message(text: str, limit: int = 1900) -> list[str]:
+    """Split a reply into chunks safe for Discord's 2000-character message limit."""
+    if not text:
+        return []
+    if limit <= 0:
+        raise ValueError(f"limit must be > 0, got {limit}")
+    return [text[i : i + limit] for i in range(0, len(text), limit)]
+
+
+def sanitize_topic_token(topic: str) -> str:
+    """Sanitize a topic identifier for safe inclusion in a temporary snapshot filename."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", topic).strip("._-")
+    return cleaned or "topic"
+
+
+def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[str, Any]:
+    """Load runtime configuration from environment variables."""
+    source = os.environ if env is None else env
+    shelf_dir_raw = source.get("LORE_SHELF_DIR", "").strip()
+    shelf_dir = pathlib.Path(shelf_dir_raw).expanduser() if shelf_dir_raw else None
+    manifest_raw = source.get("LORE_MANIFEST_PATH", "").strip()
+    manifest_path = (
+        pathlib.Path(manifest_raw).expanduser() if manifest_raw else (shelf_dir / "manifest.json" if shelf_dir is not None else None)
+    )
+    delegate_raw = source.get("LORE_DELEGATE_SCRIPT", "").strip()
+    delegate_path = pathlib.Path(delegate_raw).expanduser() if delegate_raw else None
+    persona_raw = source.get("LORE_PERSONA_FILE", DEFAULT_PERSONA_FILE).strip() or DEFAULT_PERSONA_FILE
+    token_file_raw = source.get("LORE_BOT_TOKEN_FILE", DEFAULT_TOKEN_FILE).strip() or DEFAULT_TOKEN_FILE
+    pid_raw = source.get("LORE_PID_FILE", DEFAULT_PID_FILE).strip() or DEFAULT_PID_FILE
+    lock_raw = source.get("LORE_SLOT_LOCK_FILE", DEFAULT_SLOT_LOCK_FILE).strip() or DEFAULT_SLOT_LOCK_FILE
+
+    return {
+        "token_file": pathlib.Path(token_file_raw).expanduser(),
+        "dedicated_channel_id": parse_optional_channel_id(source.get("LORE_CHANNEL_ID", "")),
+        "allowed_bot_ids": parse_id_set(source.get("LORE_ALLOWED_BOT_IDS", "")),
+        "delegate_script": delegate_path,
+        "shelf_dir": shelf_dir,
+        "manifest_path": manifest_path,
+        "persona_file": pathlib.Path(persona_raw).expanduser(),
+        "pid_file": pathlib.Path(pid_raw).expanduser(),
+        "slot_lock_file": pathlib.Path(lock_raw).expanduser(),
+        "gateway_container": source.get("LORE_GATEWAY_CONTAINER", DEFAULT_GATEWAY_CONTAINER).strip() or DEFAULT_GATEWAY_CONTAINER,
+        "gateway_snapshot_dir": source.get("LORE_GATEWAY_SNAPSHOT_DIR", DEFAULT_GATEWAY_SNAPSHOT_DIR).strip()
+        or DEFAULT_GATEWAY_SNAPSHOT_DIR,
+        "max_tokens": parse_positive_int(source.get("LORE_MAX_TOKENS", ""), DEFAULT_MAX_TOKENS, "LORE_MAX_TOKENS"),
+        "timeout_seconds": parse_positive_int(
+            source.get("LORE_REQUEST_TIMEOUT_SECONDS", ""),
+            DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            "LORE_REQUEST_TIMEOUT_SECONDS",
+        ),
+        "docker_container": source.get("LORE_DOCKER_CONTAINER", "").strip(),
+        "docker_python": source.get("LORE_DOCKER_PYTHON", DEFAULT_DOCKER_PYTHON).strip() or DEFAULT_DOCKER_PYTHON,
+    }
+
+
+class SecretRedactingFilter(logging.Filter):
+    """Ensure secret values never appear in logs."""
+
+    def __init__(self, secrets: list[str]):
+        super().__init__()
+        self._secrets = [s for s in secrets if s and len(s) >= 8]
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not self._secrets:
+            return True
+        msg = record.getMessage()
+        redacted = msg
+        for secret in self._secrets:
+            if secret in redacted:
+                redacted = redacted.replace(secret, "[REDACTED]")
+        if redacted != msg:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+def _read_token(token_file: pathlib.Path) -> str:
+    env_tok = os.environ.get("LORE_BOT_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    if token_file.exists():
+        val = token_file.read_text(encoding="utf-8").strip()
+        if not val:
+            raise ValueError(f"Token file is empty: {token_file}")
+        return val
+    raise FileNotFoundError(f"Librarian bot token not found at {token_file} or LORE_BOT_TOKEN environment variable")
+
+
+def _has_discord_deps() -> bool:
+    try:
+        import aiohttp  # noqa: F401
+        import discord  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _load_delegate_module(delegate_script: pathlib.Path) -> Any:
+    if not delegate_script.exists():
+        raise FileNotFoundError(
+            f"Topic-scoring delegate script not found at {delegate_script}. Set LORE_DELEGATE_SCRIPT to a valid Python module path."
+        )
+    spec = importlib.util.spec_from_file_location("lore_delegate", str(delegate_script))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load delegate module spec from {delegate_script}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _pid_is_lore_host(pid: int) -> bool:
+    try:
+        cmdline = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return False
+    return "lore_bot.py" in cmdline
+
+
+def _cleanup_stale_host_pid(pid_file: pathlib.Path) -> None:
+    my_pid = os.getpid()
+    if not pid_file.exists():
+        return
+    try:
+        old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    except Exception:
+        pid_file.unlink(missing_ok=True)
+        return
+    if old_pid <= 0 or old_pid == my_pid or not _pid_is_lore_host(old_pid):
+        return
+    logger.info("Terminating stale lore_bot host pid=%s", old_pid)
+    try:
+        os.kill(old_pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    for _ in range(25):
+        if not _pid_is_lore_host(old_pid):
+            return
+        time.sleep(0.2)
+    try:
+        os.kill(old_pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _resolve_docker_bin() -> str:
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        raise FileNotFoundError("docker executable not found in PATH")
+    return docker_bin
+
+
+def _cleanup_stale_container_workers(container: str, python_bin: str) -> int:
+    """Kill only container python processes tagged with LORE_BOT_WORKER=1 (never Sara)."""
+    script = r"""
+import glob, os, signal, time
+my_pid = os.getpid()
+targets = []
+for env_path in glob.glob("/proc/[0-9]*/environ"):
+    pid = int(env_path.split("/")[2])
+    if pid == my_pid:
+        continue
+    try:
+        raw = open(env_path, "rb").read()
+    except OSError:
+        continue
+    entries = dict(item.split(b"=", 1) for item in raw.split(b"\x00") if b"=" in item)
+    if entries.get(b"LORE_BOT_WORKER") == b"1" and b"SARA_BOT_TOKEN" not in entries:
+        targets.append(pid)
+
+for pid in targets:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+if targets:
+    time.sleep(0.8)
+    for pid in targets:
+        try:
+            os.kill(pid, 0)
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+print(len(targets))
+"""
+    proc = subprocess.run(  # noqa: S603
+        [_resolve_docker_bin(), "exec", "-i", container, python_bin, "-"],
+        input=script,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        logger.warning("Failed to inspect stale container workers: %s", proc.stderr.strip())
+        return 0
+    try:
+        killed = int(proc.stdout.strip().splitlines()[-1])
+    except Exception:
+        killed = 0
+    if killed:
+        logger.info("Cleaned up %s stale Lore worker(s) in container '%s'", killed, container)
+    return killed
+
+
+def _write_pidfile(pid_file: pathlib.Path) -> None:
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    def _remove() -> None:
+        with contextlib.suppress(OSError):
+            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink(missing_ok=True)
+
+    atexit.register(_remove)
+
+
+def ask_librarian_standalone(
+    delegate_mod: Any,
+    item: dict[str, Any],
+    question: str,
+    persona_text: str,
+    *,
+    shelf_dir: pathlib.Path,
+    gateway_container: str,
+    gateway_snapshot_dir: str,
+    max_tokens: int,
+) -> dict[str, Any]:
+    """Restore shelf snapshot, query librarian using local persona, erase slot & delete temp snap."""
+    docker_bin = _resolve_docker_bin()
+    topic = item["topic"]
+    safe_topic = sanitize_topic_token(str(topic))
+    snap_src = shelf_dir / item["snapshot_file"]
+    excerpt_path = shelf_dir / item["excerpt_file"]
+    tmp_snap = f"lore_bot_{safe_topic}_{os.getpid()}.bin"
+    dest_path = f"{gateway_snapshot_dir.rstrip('/')}/{tmp_snap}"
+
+    t0 = time.perf_counter()
+    cp = subprocess.run(  # noqa: S603
+        [docker_bin, "cp", str(snap_src), f"{gateway_container}:{dest_path}"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    copy_ms = (time.perf_counter() - t0) * 1000.0
+    if cp.returncode != 0:
+        raise RuntimeError(f"docker cp failed: {cp.stderr}")
+
+    succeeded = False
+    try:
+        payload = {
+            "persona_text": persona_text.strip(),
+            "topic": topic,
+            "excerpt_text": excerpt_path.read_text(encoding="utf-8").strip(),
+            "snap_name": tmp_snap,
+            "question": question,
+            "max_tokens": max_tokens,
+        }
+        inner = delegate_mod.LIBRARIAN_INNER_SCRIPT.replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
+        t1 = time.perf_counter()
+        proc = subprocess.run(  # noqa: S603
+            [docker_bin, "exec", "-i", gateway_container, "python3", "-"],
+            input=inner,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        exec_wall_s = time.perf_counter() - t1
+        if proc.returncode != 0:
+            raise RuntimeError(f"Librarian exec failed (rc={proc.returncode}):\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
+        data: dict[str, Any] = json.loads(proc.stdout)
+        succeeded = True
+    finally:
+        if not succeeded:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(  # noqa: S603
+                    [docker_bin, "exec", gateway_container, "rm", "-f", dest_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+
+    data["copy_ms"] = round(copy_ms, 2)
+    data["exec_wall_s"] = round(exec_wall_s, 4)
+    return data
+
+
+class LoreEngine:
+    """Thread-safe serialized topic scorer + compiled shelf librarian runner."""
+
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        delegate_script: pathlib.Path | None = cfg["delegate_script"]
+        if delegate_script is None:
+            raise ValueError("LORE_DELEGATE_SCRIPT must be set to a topic-scoring Python script path")
+        self.delegate_mod = _load_delegate_module(delegate_script)
+
+        persona_file: pathlib.Path = cfg["persona_file"]
+        if not persona_file.exists():
+            raise FileNotFoundError(f"Librarian persona file not found at {persona_file}. Set LORE_PERSONA_FILE.")
+        self.persona_text = persona_file.read_text(encoding="utf-8").strip()
+
+        shelf_dir: pathlib.Path | None = cfg["shelf_dir"]
+        if shelf_dir is None:
+            shelf_dir = getattr(self.delegate_mod, "SHELF_DIR", None)
+        if shelf_dir is None:
+            raise ValueError("LORE_SHELF_DIR must be set (or provided as SHELF_DIR by the delegate module)")
+        self.shelf_dir = pathlib.Path(shelf_dir).expanduser()
+
+        manifest_path: pathlib.Path | None = cfg["manifest_path"]
+        if manifest_path is None:
+            manifest_path = getattr(self.delegate_mod, "MANIFEST_PATH", None)
+        if manifest_path is None:
+            manifest_path = self.shelf_dir / "manifest.json"
+        self.manifest_path = pathlib.Path(manifest_path).expanduser()
+
+        self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        self.items_by_topic = {item["topic"]: item for item in self.manifest["items"]}
+        self.slot_lock_file: pathlib.Path = cfg["slot_lock_file"]
+        self.gateway_container: str = cfg["gateway_container"]
+        self.gateway_snapshot_dir: str = cfg["gateway_snapshot_dir"]
+        self.max_tokens: int = cfg["max_tokens"]
+        self._lock = threading.Lock()
+        logger.info(
+            "LoreEngine initialized: %s shelf topics from %s (shelf_dir=%s)",
+            len(self.items_by_topic),
+            self.manifest_path,
+            self.shelf_dir,
+        )
+
+    def handle_query(
+        self,
+        content: str,
+        author: str,
+        author_id: int,
+        channel_id: int,
+        mentioned: bool,
+    ) -> dict[str, Any]:
+        cleaned = content.strip()
+        if not cleaned:
+            return {
+                "mode": "greeting",
+                "topic": None,
+                "reply": GREETING_REPLY,
+                "citations": [],
+                "slot_erased": None,
+            }
+
+        if self._lock.locked():
+            logger.info(
+                "Queued turn from %s (%s) in channel %s waiting for lock",
+                author,
+                author_id,
+                channel_id,
+            )
+
+        with self._lock:
+            self.slot_lock_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.slot_lock_file, "a+", encoding="utf-8") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    return self._handle_query_locked(cleaned, author, author_id, channel_id, mentioned)
+                finally:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    def _handle_query_locked(
+        self,
+        content: str,
+        author: str,
+        author_id: int,
+        channel_id: int,
+        mentioned: bool,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        logger.info(
+            "Processing turn from %s (%s) ch=%s mentioned=%s: %s",
+            author,
+            author_id,
+            channel_id,
+            mentioned,
+            content[:80],
+        )
+
+        if is_greeting(content) and len(content) <= 24:
+            logger.info("Fast greeting reply (%.1f ms)", (time.perf_counter() - t0) * 1000.0)
+            return {
+                "mode": "greeting",
+                "topic": None,
+                "reply": GREETING_REPLY,
+                "citations": [],
+                "slot_erased": None,
+            }
+
+        scoring_out = self.delegate_mod.score_utterances(self.manifest, [content])
+        sres = scoring_out["results"][0]
+        route = sres["route"]
+        topic = sres["selected_topic"]
+        logger.info(
+            "Topic score: route=%s topic=%s hybrid=%.4f bm25=%.3f emb=%.4f best=%s score_ms=%.1f",
+            route,
+            topic or "-",
+            sres["best_hybrid_score"],
+            sres["best_bm25_max"],
+            sres["best_emb_max"],
+            sres["best_candidate"],
+            sres["score_ms"],
+        )
+
+        if route == "delegate" and topic is not None and topic in self.items_by_topic:
+            item = self.items_by_topic[topic]
+            lib = ask_librarian_standalone(
+                self.delegate_mod,
+                item,
+                content,
+                self.persona_text,
+                shelf_dir=self.shelf_dir,
+                gateway_container=self.gateway_container,
+                gateway_snapshot_dir=self.gateway_snapshot_dir,
+                max_tokens=self.max_tokens,
+            )
+            answer = lib["answer"].strip() or OUT_OF_KNOWLEDGE_REPLY
+            cids = self.delegate_mod.extract_concept_ids(answer)
+            logger.info(
+                "Shelf reply: topic=%s restore=%.1fms cache_n=%s gen=%.2fs total=%.2fs erased=%s deleted=%s citations=%s",
+                topic,
+                lib.get("restore_ms", 0.0),
+                lib.get("cache_n", 0),
+                lib.get("gen_s", 0.0),
+                lib.get("total_s", 0.0),
+                lib.get("slot_erased"),
+                lib.get("temp_snap_deleted"),
+                cids,
+            )
+            return {
+                "mode": "shelf_answer",
+                "topic": topic,
+                "reply": answer,
+                "citations": cids,
+                "slot_erased": lib.get("slot_erased"),
+                "temp_snap_deleted": lib.get("temp_snap_deleted"),
+                "latency_s": round(time.perf_counter() - t0, 3),
+            }
+
+        if is_greeting(content):
+            return {
+                "mode": "greeting",
+                "topic": None,
+                "reply": GREETING_REPLY,
+                "citations": [],
+                "slot_erased": None,
+                "latency_s": round(time.perf_counter() - t0, 3),
+            }
+
+        return {
+            "mode": "out_of_knowledge",
+            "topic": None,
+            "reply": OUT_OF_KNOWLEDGE_REPLY,
+            "citations": [],
+            "slot_erased": None,
+            "latency_s": round(time.perf_counter() - t0, 3),
+        }
+
+
+# Optional IPC worker script executed inside LORE_DOCKER_CONTAINER when
+# discord.py is not installed on the host.
+CONTAINER_WORKER_CODE = r"""
+import asyncio
+import json
+import logging
+import os
+import re
+import signal
+import sys
+import threading
+
+import discord
+
+IPC_PREFIX = "__LORE_IPC__"
+ALLOWED_BOT_IDS = frozenset(
+    int(part.strip())
+    for part in os.environ.get("LORE_ALLOWED_BOT_IDS", "").split(",")
+    if part.strip().isdigit()
+)
+RAW_CHANNEL_ID = os.environ.get("LORE_CHANNEL_ID", "").strip()
+DEDICATED_CHANNEL_ID = int(RAW_CHANNEL_ID) if RAW_CHANNEL_ID.isdigit() else None
+TIMEOUT_SECONDS = float(os.environ.get("LORE_REQUEST_TIMEOUT_SECONDS", "180"))
+TOKEN = os.environ.get("LORE_BOT_TOKEN", "").strip()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] [%(levelname)s] lore_worker: %(message)s",
+    stream=sys.stderr,
+)
+log = logging.getLogger("lore_worker")
+
+class RedactFilter(logging.Filter):
+    def __init__(self, secret):
+        super().__init__()
+        self.secret = secret
+    def filter(self, record):
+        if self.secret and len(self.secret) >= 8:
+            msg = record.getMessage()
+            if self.secret in msg:
+                record.msg = msg.replace(self.secret, "[REDACTED]")
+                record.args = ()
+        return True
+
+logging.getLogger().addFilter(RedactFilter(TOKEN))
+
+if not TOKEN:
+    log.error("LORE_BOT_TOKEN is empty")
+    sys.exit(2)
+
+def emit(obj):
+    sys.stdout.write(IPC_PREFIX + json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def strip_bot_mention(content, bot_id):
+    cleaned = re.sub(rf"<@!?{bot_id}>", "", content)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.messages = True
+intents.guilds = True
+
+client = discord.Client(intents=intents)
+pending = {}
+req_seq = 0
+loop_ref = {"loop": None}
+turn_lock = asyncio.Lock()
+
+def stdin_reader():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception as exc:
+            log.warning("Invalid IPC line from host: %s", exc)
+            continue
+        rid = msg.get("id")
+        loop = loop_ref["loop"]
+        if rid is not None and loop is not None:
+            fut = pending.pop(rid, None)
+            if fut is not None and not fut.done():
+                loop.call_soon_threadsafe(fut.set_result, msg)
+    log.info("Host stdin closed; exiting worker")
+    os._exit(0)
+
+def _sig_handler(sig, _frame):
+    log.info("Worker received signal %s, shutting down", sig)
+    os._exit(0)
+
+signal.signal(signal.SIGINT, _sig_handler)
+signal.signal(signal.SIGTERM, _sig_handler)
+
+@client.event
+async def on_ready():
+    assert client.user is not None
+    loop_ref["loop"] = asyncio.get_running_loop()
+    log.info(
+        "Lore bot logged in as %s (ID: %s) | dedicated_channel=%s | allowed_bot_ids=%s",
+        client.user,
+        client.user.id,
+        DEDICATED_CHANNEL_ID,
+        sorted(ALLOWED_BOT_IDS),
+    )
+    emit({
+        "type": "ready",
+        "user": str(client.user),
+        "user_id": client.user.id,
+        "dedicated_channel_id": DEDICATED_CHANNEL_ID,
+    })
+
+@client.event
+async def on_message(message):
+    global req_seq
+    if client.user is None:
+        return
+    if message.author.id == client.user.id:
+        return
+    if message.author.bot and message.author.id not in ALLOWED_BOT_IDS:
+        return
+
+    mentioned = (
+        client.user in message.mentions
+        or f"<@{client.user.id}>" in message.content
+        or f"<@!{client.user.id}>" in message.content
+    )
+    in_dedicated = DEDICATED_CHANNEL_ID is not None and message.channel.id == DEDICATED_CHANNEL_ID
+    if not mentioned and not in_dedicated:
+        return
+
+    raw_content = message.clean_content if hasattr(message, "clean_content") else message.content
+    content = strip_bot_mention(message.content, client.user.id) if mentioned else raw_content.strip()
+    if mentioned and not content:
+        content = raw_content.replace(f"@{client.user.display_name}", "").strip()
+
+    author_name = (
+        getattr(message.author, "display_name", None)
+        or getattr(message.author, "name", None)
+        or "User"
+    ).strip()
+
+    async with message.channel.typing():
+        async with turn_lock:
+            req_seq += 1
+            rid = req_seq
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            pending[rid] = fut
+            emit({
+                "type": "message",
+                "id": rid,
+                "channel_id": message.channel.id,
+                "channel_name": getattr(message.channel, "name", str(message.channel.id)),
+                "author": author_name,
+                "author_id": message.author.id,
+                "mentioned": mentioned,
+                "in_dedicated": in_dedicated,
+                "content": content,
+            })
+            try:
+                resp = await asyncio.wait_for(fut, timeout=TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                pending.pop(rid, None)
+                log.warning("Timed out waiting for host reply on req_id=%s", rid)
+                await message.channel.send("申し訳ございません。お調べがタイムアウトいたしました。")
+                return
+
+            reply = (resp.get("reply") or "").strip()
+            if reply:
+                for i in range(0, len(reply), 1900):
+                    await message.channel.send(reply[i:i+1900])
+
+threading.Thread(target=stdin_reader, daemon=True).start()
+client.run(TOKEN, log_handler=None)
+"""
+
+
+def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
+    """Run Lore directly in-process when discord.py is installed locally."""
+    import discord
+
+    dedicated_channel_id: int | None = cfg["dedicated_channel_id"]
+    allowed_bot_ids: frozenset[int] = cfg["allowed_bot_ids"]
+
+    intents = discord.Intents.default()
+    intents.message_content = True
+    intents.messages = True
+    intents.guilds = True
+
+    client = discord.Client(intents=intents)
+    turn_lock = asyncio.Lock()
+
+    @client.event
+    async def on_ready() -> None:
+        assert client.user is not None
+        logger.info(
+            "Lore bot logged in as %s (ID: %s) | dedicated_channel=%s | allowed_bot_ids=%s",
+            client.user,
+            client.user.id,
+            dedicated_channel_id,
+            sorted(allowed_bot_ids),
+        )
+
+    @client.event
+    async def on_message(message: discord.Message) -> None:
+        if client.user is None:
+            return
+        mention_ids = {u.id for u in message.mentions}
+        if not should_lore_respond(
+            author_id=message.author.id,
+            author_is_bot=bool(message.author.bot),
+            bot_id=client.user.id,
+            channel_id=message.channel.id,
+            content=message.content,
+            mention_ids=mention_ids,
+            dedicated_channel_id=dedicated_channel_id,
+            allowed_bot_ids=allowed_bot_ids,
+        ):
+            return
+
+        mentioned = client.user.id in mention_ids or f"<@{client.user.id}>" in message.content or f"<@!{client.user.id}>" in message.content
+        raw_content = message.clean_content if hasattr(message, "clean_content") else message.content
+        content = strip_bot_mention(message.content, client.user.id) if mentioned else raw_content.strip()
+        if mentioned and not content:
+            content = raw_content.replace(f"@{client.user.display_name}", "").strip()
+
+        author_name = (getattr(message.author, "display_name", None) or getattr(message.author, "name", None) or "User").strip()
+
+        async with message.channel.typing():
+            async with turn_lock:
+                try:
+                    res = await asyncio.to_thread(
+                        engine.handle_query,
+                        content,
+                        author_name,
+                        message.author.id,
+                        message.channel.id,
+                        mentioned,
+                    )
+                    reply = str(res["reply"]).strip()
+                    logger.info(
+                        "Delivered mode=%s topic=%s erased=%s reply=%s",
+                        res.get("mode"),
+                        res.get("topic") or "-",
+                        res.get("slot_erased"),
+                        reply[:60],
+                    )
+                except Exception as exc:
+                    logger.error("Error handling message: %s", exc, exc_info=True)
+                    reply = ERROR_FALLBACK_REPLY
+
+                for chunk in split_discord_message(reply):
+                    await message.channel.send(chunk)
+
+    client.run(token, log_handler=None)
+    return 0
+
+
+def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
+    """Spawn the Discord gateway worker inside LORE_DOCKER_CONTAINER over JSON-lines IPC."""
+    container: str = cfg["docker_container"]
+    python_bin: str = cfg["docker_python"]
+    dedicated_channel_id: int | None = cfg["dedicated_channel_id"]
+    allowed_bot_ids: frozenset[int] = cfg["allowed_bot_ids"]
+
+    _cleanup_stale_container_workers(container, python_bin)
+
+    forwarded_env = {
+        "LORE_BOT_TOKEN": token,
+        "LORE_BOT_WORKER": "1",
+        "LORE_ALLOWED_BOT_IDS": ",".join(str(bid) for bid in sorted(allowed_bot_ids)),
+        "LORE_CHANNEL_ID": str(dedicated_channel_id) if dedicated_channel_id is not None else "",
+        "LORE_REQUEST_TIMEOUT_SECONDS": str(cfg["timeout_seconds"]),
+        "PYTHONUNBUFFERED": "1",
+    }
+    env = os.environ.copy()
+    env.update(forwarded_env)
+
+    cmd = [_resolve_docker_bin(), "exec", "-i"]
+    for key in forwarded_env:
+        cmd.extend(["-e", key])
+    cmd.extend(
+        [
+            container,
+            python_bin,
+            "-u",
+            "-c",
+            "import json, sys; exec(compile(json.loads(sys.stdin.readline()), '<lore_worker>', 'exec'))",
+        ]
+    )
+
+    logger.info(
+        "Starting Lore Discord worker in container '%s' (dedicated_channel=%s, allowed_bot_ids=%s)",
+        container,
+        dedicated_channel_id,
+        sorted(allowed_bot_ids),
+    )
+    proc = subprocess.Popen(  # noqa: S603
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=None,
+        env=env,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+
+    stdin_lock = threading.Lock()
+    stopping = threading.Event()
+
+    def _send_to_worker(obj: dict[str, Any]) -> None:
+        line = json.dumps(obj, ensure_ascii=False) + "\n"
+        with stdin_lock:
+            with contextlib.suppress(BrokenPipeError):
+                proc.stdin.write(line)
+                proc.stdin.flush()
+
+    def _shutdown(sig: int | None = None, _frame: object = None) -> None:
+        if stopping.is_set():
+            return
+        stopping.set()
+        if sig is not None:
+            logger.info("Received signal %s, shutting down Lore bot...", sig)
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
+    proc.stdin.write(json.dumps(CONTAINER_WORKER_CODE) + "\n")
+    proc.stdin.flush()
+
+    def _handle_event(ev: dict[str, Any]) -> None:
+        etype = ev.get("type")
+        if etype == "ready":
+            logger.info(
+                "Lore bot ready: user=%s id=%s dedicated_channel=%s",
+                ev.get("user"),
+                ev.get("user_id"),
+                ev.get("dedicated_channel_id"),
+            )
+            return
+        if etype == "message":
+            rid = ev["id"]
+            try:
+                res = engine.handle_query(
+                    content=ev.get("content", ""),
+                    author=ev.get("author", "User"),
+                    author_id=int(ev.get("author_id", 0)),
+                    channel_id=int(ev.get("channel_id", 0)),
+                    mentioned=bool(ev.get("mentioned", False)),
+                )
+                reply = res["reply"]
+                logger.info(
+                    "Delivered req_id=%s mode=%s topic=%s erased=%s reply=%s",
+                    rid,
+                    res.get("mode"),
+                    res.get("topic") or "-",
+                    res.get("slot_erased"),
+                    reply[:60],
+                )
+            except Exception as exc:
+                logger.error("Error handling req_id=%s: %s", rid, exc, exc_info=True)
+                reply = ERROR_FALLBACK_REPLY
+            _send_to_worker({"id": rid, "reply": reply})
+
+    try:
+        for line in proc.stdout:
+            if line.startswith(IPC_PREFIX):
+                raw = line[len(IPC_PREFIX) :].strip()
+                try:
+                    ev = json.loads(raw)
+                except Exception as exc:
+                    logger.warning("Failed to parse worker IPC JSON: %s", exc)
+                    continue
+                threading.Thread(target=_handle_event, args=(ev,), daemon=True).start()
+            else:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+    except KeyboardInterrupt:
+        _shutdown(signal.SIGINT)
+    finally:
+        rc = proc.wait()
+        logger.info("Lore worker exited with code %s", rc)
+    return proc.returncode or 0
+
+
+def run_host() -> int:
+    cfg = load_config()
+    try:
+        token = _read_token(cfg["token_file"])
+    except Exception as exc:
+        logger.error("Failed to load credentials: %s", exc)
+        return 1
+
+    redactor = SecretRedactingFilter([token])
+    root_logger = logging.getLogger()
+    root_logger.addFilter(redactor)
+    for handler in root_logger.handlers:
+        handler.addFilter(redactor)
+
+    _cleanup_stale_host_pid(cfg["pid_file"])
+    _write_pidfile(cfg["pid_file"])
+
+    engine = LoreEngine(cfg)
+
+    if _has_discord_deps():
+        return _run_direct(cfg, token, engine)
+
+    container: str = cfg["docker_container"]
+    if container:
+        return _run_with_container_worker(cfg, token, engine)
+
+    logger.error(
+        "discord.py and aiohttp are not installed. Install them with "
+        "'pip install -r plugins/discord/requirements.txt' or set LORE_DOCKER_CONTAINER."
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(run_host())
