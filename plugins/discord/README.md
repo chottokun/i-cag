@@ -119,6 +119,17 @@ export LORE_CHANNEL_ID=444444444444444444
 python3 plugins/discord/lore_bot.py
 ```
 
+## Measurement Conditions
+
+Representative compiled knowledge-shelf KV snapshot figures (about 20 MB snapshot size, about 5 ms restore time) were measured under the following conditions:
+
+- **Model:** Gemma 4 E4B (QAT Q4 GGUF)
+- **Environment:** Local CPU environment
+- **Excerpt length:** About 1200 tokens
+- **Mechanism:** `llama.cpp` slot snapshot
+
+Actual snapshot sizes and restore latencies will vary depending on model architecture, quantization, hardware, and excerpt length.
+
 ## Testing Helpers
 
 Pure routing and formatting helpers have zero Discord or network dependencies and can be tested with the standard library:
