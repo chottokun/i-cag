@@ -1,0 +1,128 @@
+# Discord Bridges for i-cag
+
+Optional Discord bot bridges for connecting an **i-cag** gateway to Discord without adding Discord dependencies to core `pyproject.toml`.
+
+- **`sara_bot.py`** — conversational chat bridge backed by the live OpenAI-compatible i-cag HTTP endpoint (`/v1/chat/completions`).
+- **`lore_bot.py`** — librarian bridge backed by compiled knowledge-shelf KV snapshots and a pluggable topic-scoring module.
+
+## Architecture
+
+```
+Discord Server
+  ├── Sara Bot (sara_bot.py)
+  │     • Mention-only by default (SARA_MENTION_ONLY=1)
+  │     • Ignores Lore-only mentions so both bots never talk over each other
+  │     • Records Lore's messages into channel history for shared context
+  │     • Serializes turns with an asyncio.Lock queue lock
+  │     • Calls i-cag gateway /v1/chat/completions (default timeout 180s)
+  │
+  └── Lore Bot (lore_bot.py)
+        • Responds when mentioned, or always-on in optional LORE_CHANNEL_ID
+        • Runs topic scoring via LORE_DELEGATE_SCRIPT against LORE_SHELF_DIR
+        • Restores the matched shelf snapshot into LORE_GATEWAY_CONTAINER
+        • Queries the librarian persona, erases slot 0, and deletes temp snapshot
+        • Serializes turns with threading.Lock + fcntl.flock slot lock
+```
+
+Both bots enforce a single running instance via pidfiles and redact secrets from log output.
+
+## Discord Developer Portal Setup
+
+1. Create two bot applications (one for Sara, one for Lore) in the [Discord Developer Portal](https://discord.com/developers/applications).
+2. Under **Bot → Privileged Gateway Intents**, enable:
+   - **Message Content Intent** (required so the bots can read message text and detect mentions/commands).
+3. Generate an invite URL under **OAuth2 → URL Generator**:
+   - Scopes: `bot`
+   - Permissions integer: **`85056`** (includes reading messages/history and sending messages/embeds cleanly without administrator rights).
+4. Copy each bot token into a local secret file (recommended permissions `600`), never committing tokens to git.
+
+## Installation
+
+Install the optional dependencies into a dedicated virtual environment (they are intentionally excluded from core `i-cag` dependencies):
+
+```bash
+python3 -m venv .venv-discord
+. .venv-discord/bin/activate
+pip install -r plugins/discord/requirements.txt
+```
+
+## Environment Variables
+
+All IDs, paths, and endpoints are configured via environment variables. Placeholders below must be replaced with your own values.
+
+### `sara_bot.py`
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `SARA_BOT_TOKEN` | Yes* | — | Bot token override (prefer `SARA_BOT_TOKEN_FILE`). |
+| `SARA_BOT_TOKEN_FILE` | Yes* | `~/.secrets/sara-bot/token.txt` | Path to file containing the Discord bot token. |
+| `ICAG_API_KEY` | Yes* | — | Gateway API key override (prefer `ICAG_API_KEY_FILE`). |
+| `ICAG_API_KEY_FILE` | Yes* | `~/.secrets/i-cag/api-key.txt` | Path to file containing the i-cag API key. |
+| `SARA_CHANNEL_IDS` | Yes | `""` | Comma-separated Discord channel IDs (e.g. `111111111111111111,222222222222222222`). |
+| `ICAG_API_URL` | No | `http://localhost:8090/v1/chat/completions` | i-cag gateway chat completions URL. |
+| `ICAG_MODEL` | No | `cag-bot` | Model name sent to the gateway. |
+| `SARA_MENTION_ONLY` | No | `1` | Require mentioning Sara before replying (`1` or `0`). |
+| `SARA_LORE_BOT_ID` | No | unset | Optional Lore bot user ID; Sara records its posts into history and stays silent on Lore-only mentions. |
+| `SARA_ALLOWED_BOT_IDS` | No | `""` | Optional comma-separated peer bot IDs allowed to trigger Sara. |
+| `SARA_EXPECTED_CLIENT_ID` | No | unset | Optional client ID check logged at startup. |
+| `SARA_HISTORY_TURNS` | No | `6` | Number of user/assistant turn pairs kept per channel. |
+| `SARA_MAX_TOKENS` | No | `200` | Maximum completion tokens requested from i-cag. |
+| `SARA_REQUEST_TIMEOUT_SECONDS` | No | `180` | HTTP timeout for gateway requests. |
+| `SARA_PID_FILE` | No | `./sara_bot.pid` | Path to the single-instance pidfile. |
+| `SARA_DOCKER_CONTAINER` | No | unset | Optional container name to re-exec into if `discord.py`/`aiohttp` are not installed on the host. |
+| `SARA_DOCKER_PYTHON` | No | `python3` | Python executable path inside `SARA_DOCKER_CONTAINER`. |
+
+\*Provide either the direct env var or the corresponding secret file.
+
+### `lore_bot.py`
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `LORE_BOT_TOKEN` | Yes* | — | Bot token override (prefer `LORE_BOT_TOKEN_FILE`). |
+| `LORE_BOT_TOKEN_FILE` | Yes* | `~/.secrets/librarian-bot/token.txt` | Path to file containing the Discord bot token. |
+| `LORE_DELEGATE_SCRIPT` | Yes | unset | Path to the Python module implementing `score_utterances`, `extract_concept_ids`, and `LIBRARIAN_INNER_SCRIPT`. |
+| `LORE_SHELF_DIR` | Yes | unset | Directory containing compiled knowledge shelf snapshots, excerpts, and `manifest.json`. |
+| `LORE_MANIFEST_PATH` | No | `<LORE_SHELF_DIR>/manifest.json` | Optional explicit path to the shelf manifest JSON. |
+| `LORE_PERSONA_FILE` | No | `plugins/discord/persona-librarian.txt` | Path to the librarian persona prompt file. |
+| `LORE_CHANNEL_ID` | No | unset | Optional dedicated channel ID where Lore replies without requiring a mention. |
+| `LORE_ALLOWED_BOT_IDS` | No | `""` | Optional comma-separated peer bot IDs allowed to trigger Lore. |
+| `LORE_GATEWAY_CONTAINER` | No | `cag-memory-gateway` | Container name hosting the i-cag gateway and KV snapshot directory. |
+| `LORE_GATEWAY_SNAPSHOT_DIR` | No | `/snapshots` | Snapshot directory path inside `LORE_GATEWAY_CONTAINER`. |
+| `LORE_SLOT_LOCK_FILE` | No | `/tmp/cag-slot0-turn.lock` | Cross-process `flock` file used to serialize KV-slot access. |
+| `LORE_MAX_TOKENS` | No | `220` | Maximum completion tokens generated by the librarian. |
+| `LORE_REQUEST_TIMEOUT_SECONDS` | No | `180` | Timeout waiting for a librarian response. |
+| `LORE_PID_FILE` | No | `./lore_bot.pid` | Path to the single-instance pidfile. |
+| `LORE_DOCKER_CONTAINER` | No | unset | Optional container name used to run a lightweight Discord IPC worker when `discord.py` is absent on the host. |
+| `LORE_DOCKER_PYTHON` | No | `python3` | Python executable path inside `LORE_DOCKER_CONTAINER`. |
+
+## Running
+
+### Sara
+
+```bash
+export SARA_BOT_TOKEN_FILE=/path/to/sara-token.txt
+export ICAG_API_KEY_FILE=/path/to/icag-api-key.txt
+export SARA_CHANNEL_IDS=111111111111111111,222222222222222222
+export SARA_LORE_BOT_ID=333333333333333333
+export ICAG_API_URL=http://localhost:8090/v1/chat/completions
+python3 plugins/discord/sara_bot.py
+```
+
+### Lore
+
+```bash
+export LORE_BOT_TOKEN_FILE=/path/to/lore-token.txt
+export LORE_DELEGATE_SCRIPT=/path/to/delegate.py
+export LORE_SHELF_DIR=/path/to/compiled-shelf
+export LORE_PERSONA_FILE=/path/to/persona-librarian.txt
+export LORE_CHANNEL_ID=444444444444444444
+python3 plugins/discord/lore_bot.py
+```
+
+## Testing Helpers
+
+Pure routing and formatting helpers have zero Discord or network dependencies and can be tested with the standard library:
+
+```bash
+python3 -m unittest discover -s plugins/discord -p "test_*.py" -v
+```
