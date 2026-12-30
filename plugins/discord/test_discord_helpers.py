@@ -417,7 +417,11 @@ class TestLoreDeepMode(unittest.TestCase):
             res = engine.handle_query("!deep KVキャッシュ", "Alice", 1, 10, True)
             self.assertEqual(res["mode"], "deep_graph_map")
             self.assertFalse(res["progress_delivered"])
-            self.assertLessEqual(len(res["reply"]), 1400)
+            self.assertLessEqual(len(res["reply"]), 1900)
+            self.assertIn("reply_chunks", res)
+            self.assertLessEqual(len(res["reply_chunks"]), 2)
+            for rchunk in res["reply_chunks"]:
+                self.assertLessEqual(len(rchunk), 1900)
             self.assertIn("kv-cache", res["reply"])
             self.assertIsNotNone(res["attachment"])
             self.assertTrue(res["attachment"]["filename"].endswith(".md"))

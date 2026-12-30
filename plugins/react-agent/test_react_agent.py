@@ -1018,14 +1018,55 @@ class TestGraphMap(unittest.TestCase):
             cats = [e.category for e in res.merged_edges]
             self.assertLess(cats.index("bridge"), cats.index("seed_unique"))
 
-            # Compact card <= 1400 chars, full md + Mermaid attachment, thread chunks <= 1900
-            self.assertLessEqual(len(res.compact_card), 1400)
+            # Compact card <= 1900 chars, full md + Mermaid attachment, thread chunks <= 1900
+            self.assertLessEqual(len(res.compact_card), 1900)
             self.assertIn("Alpha System", res.compact_card)
+            self.assertIn("Alphaの説明文を優先して表示する。", res.compact_card)
+            self.assertNotIn("共通橋渡し概念。", res.compact_card)
             self.assertIn("```mermaid", res.attachment_markdown)
             self.assertTrue(res.attachment_filename.endswith(".md"))
             self.assertIn("other", dict(res.strand_counts))
             for chunk in res.thread_chunks:
                 self.assertLessEqual(len(chunk), 1900)
+
+    def test_compact_card_full_center_desc_periphery_names_only_and_section_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            concepts = root / "concepts"
+            concepts.mkdir(parents=True)
+            long_desc_a = "Alphaの詳細な説明文です。" + ("推論最適化とキャッシュ再利用の仕組みを長く解説します。" * 18)
+            long_desc_b = "Betaの詳細な説明文です。" + ("ページングとブロック管理の設計を長く解説します。" * 18)
+            (concepts / "alpha.md").write_text(
+                f"---\ntitle: Alpha System\ndescription: {long_desc_a}\ntags: [strand/core]\n---\n\n"
+                "## 主張\n主張A。\n\n## 関連概念\n- [beta](beta.md)\n- [bridge-1](bridge-1.md)\n",
+                encoding="utf-8",
+            )
+            (concepts / "beta.md").write_text(
+                f"---\ntitle: Beta System\ndescription: {long_desc_b}\ntags: [strand/core]\n---\n\n"
+                "## 主張\n主張B。\n\n## 関連概念\n- [alpha](alpha.md)\n- [bridge-1](bridge-1.md)\n",
+                encoding="utf-8",
+            )
+            (concepts / "bridge-1.md").write_text(
+                "---\ntitle: Bridge Hub\ndescription: この橋渡し説明文はコンパクトカードに出してはいけない。\ntags: [strand/other]\n---\n\n## 主張\n橋渡し。\n",
+                encoding="utf-8",
+            )
+            tk = tools.OkfKbToolkit(root, exclude_fto=True)
+            res = graph_map.build_graph_map(tk, "Alpha Beta", graph_map.GraphMapConfig(seed_top_k=2, hops=1))
+
+            # Full descriptions preserved without truncation
+            self.assertIn(long_desc_a, res.compact_card)
+            self.assertIn(long_desc_b, res.compact_card)
+            # Periphery/bridge shows name only, no description
+            self.assertIn("Bridge Hub", res.compact_card)
+            self.assertNotIn("この橋渡し説明文はコンパクトカードに出してはいけない。", res.compact_card)
+            # Splits cleanly into <= 2 messages of <= 1900 chars at section boundary
+            msgs = graph_map.split_card_messages(res.compact_card, max_chars=1900, max_messages=2)
+            self.assertGreaterEqual(len(msgs), 1)
+            self.assertLessEqual(len(msgs), 2)
+            for msg in msgs:
+                self.assertLessEqual(len(msg), 1900)
+            if len(msgs) == 2:
+                self.assertIn("**🔗 直接関係**", msgs[1])
 
 
 if __name__ == "__main__":
