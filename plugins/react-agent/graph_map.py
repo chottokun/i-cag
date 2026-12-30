@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import collections
+import os
 import re
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .tools import OkfKbToolkit, _clamp_int
@@ -13,6 +16,8 @@ from .tools import OkfKbToolkit, _clamp_int
 COMPACT_CARD_MAX_CHARS = 1900
 COMPACT_CARD_MAX_MESSAGES = 2
 THREAD_CHUNK_MAX_CHARS = 1900
+DEFAULT_MIN_SEED_SCORE = 6.0
+DEFAULT_MIN_SEED_COVERAGE = 0.30
 _LEADING_NOTE_RE = re.compile(r"^[（(]要旨[^）)]*[）)]\s*")
 _TRAILING_PAREN_RE = re.compile(r"\s*[（(][^（()）]*[）)]\s*$")
 _NON_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
@@ -30,6 +35,8 @@ class GraphMapConfig:
     summary_max_chars: int = 120
     compact_max_chars: int = COMPACT_CARD_MAX_CHARS
     compact_max_bridges: int = 6
+    min_seed_score: float = 0.0
+    min_seed_coverage: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -94,11 +101,19 @@ class GraphMapResult:
     thread_chunks: tuple[str, ...] = ()
     attachment_filename: str = ""
     attachment_markdown: str = ""
+    kb_name: str = ""
+    top_seed_score: float = 0.0
+    top_seed_coverage: float = 0.0
+    below_threshold: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the graph map result to a JSON-compatible dictionary."""
         return {
             "question": self.question,
+            "kb_name": self.kb_name,
+            "top_seed_score": round(self.top_seed_score, 6),
+            "top_seed_coverage": round(self.top_seed_coverage, 4),
+            "below_threshold": self.below_threshold,
             "seed_ids": self.seed_ids,
             "ranking_mode": self.ranking_mode,
             "kb_concept_count": self.kb_concept_count,
@@ -582,6 +597,7 @@ def format_compact_card(
     max_bridges: int = 6,
     center_descriptions: dict[str, str] | None = None,
     max_messages: int = COMPACT_CARD_MAX_MESSAGES,
+    kb_name: str = "",
 ) -> str:
     """Format the main-channel Discord compact card.
 
@@ -598,7 +614,11 @@ def format_compact_card(
     top_bridge_count = bridge_groups[0][0] if bridge_groups else 0
     bridge_total = len(all_bridges)
 
-    footer = f"⏱ `graph_map` / nodes={shown_nodes}/{total_nodes_found} / edges={unique_edges_found} unique ({total_edges_found} found) / {elapsed_ms:.1f}ms"
+    kb_suffix = f" / kb={kb_name}" if kb_name else ""
+    footer = (
+        f"⏱ `graph_map`{kb_suffix} / nodes={shown_nodes}/{total_nodes_found}"
+        f" / edges={unique_edges_found} unique ({total_edges_found} found) / {elapsed_ms:.1f}ms"
+    )
     if not center_nodes:
         empty_card = f"**🗺️ 知識マップ: `{title_q}`**\n該当する中心概念は見つかりませんでした。\n{footer}"
         return _clip_text(empty_card, max_chars)
@@ -890,10 +910,48 @@ def format_full_markdown_with_mermaid(
     return "\n\n".join(sections)
 
 
-def _empty_result(toolkit: OkfKbToolkit, question: str, t0: float) -> GraphMapResult:
+def parse_kb_roots(raw: str | Path | Sequence[str | Path]) -> list[Path]:
+    """Parse one or more KB root paths from a ``:``/``,``-delimited string or sequence."""
+    items: list[str] = []
+    if isinstance(raw, Path):
+        items.append(str(raw))
+    elif isinstance(raw, str):
+        for chunk in raw.replace(",", os.pathsep).split(os.pathsep):
+            items.append(chunk)
+    else:
+        for entry in raw:
+            items.append(str(entry))
+
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for item in items:
+        text = item.strip()
+        if not text:
+            continue
+        resolved = Path(text).expanduser().resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return roots
+
+
+def _empty_result(
+    toolkit: OkfKbToolkit | None,
+    question: str,
+    t0: float,
+    *,
+    kb_name: str = "",
+    kb_concept_count: int | None = None,
+    top_seed_score: float = 0.0,
+    top_seed_coverage: float = 0.0,
+    below_threshold: bool = False,
+) -> GraphMapResult:
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    concepts = toolkit.concepts if toolkit is not None else {}
+    concept_count = kb_concept_count if kb_concept_count is not None else (toolkit.concept_count if toolkit is not None else 0)
+    resolved_kb_name = kb_name or (toolkit.kb_root.name if toolkit is not None else "")
     markdown = format_graph_map_markdown(
-        concepts=toolkit.concepts,
+        concepts=concepts,
         center_nodes=[],
         periphery_nodes=[],
         edges=[],
@@ -916,6 +974,7 @@ def _empty_result(toolkit: OkfKbToolkit, question: str, t0: float) -> GraphMapRe
         node_seed_neighbors={},
         strand_counts=(),
         attachment_filename="",
+        kb_name=resolved_kb_name if not below_threshold else "",
     )
     return GraphMapResult(
         question=question,
@@ -930,29 +989,50 @@ def _empty_result(toolkit: OkfKbToolkit, question: str, t0: float) -> GraphMapRe
         truncated_nodes=False,
         truncated_edges=False,
         elapsed_ms=elapsed_ms,
-        kb_concept_count=toolkit.concept_count,
+        kb_concept_count=concept_count,
         ranking_mode="bm25",
         compact_card=compact,
         thread_title="",
         thread_chunks=(),
         attachment_filename="",
         attachment_markdown="",
+        kb_name="" if below_threshold else resolved_kb_name,
+        top_seed_score=top_seed_score,
+        top_seed_coverage=top_seed_coverage,
+        below_threshold=below_threshold,
     )
 
 
-def build_graph_map(
-    toolkit: OkfKbToolkit,
-    question: str,
-    config: GraphMapConfig | None = None,
-) -> GraphMapResult:
-    """Build a deterministic 1-2 hop concept map using existing KB BM25 search and graph edges.
+def _passes_seed_gate(
+    top_score: float,
+    top_matched: Sequence[str],
+    q_tokens: Sequence[str],
+    min_seed_score: float,
+    min_seed_coverage: float,
+) -> tuple[bool, float]:
+    """Return ``(passed, coverage)`` for the low-similarity gate."""
+    coverage = (len(top_matched) / len(q_tokens)) if q_tokens else 0.0
+    if min_seed_score > 0.0 and top_score < min_seed_score:
+        return False, coverage
+    if min_seed_coverage > 0.0 and coverage < min_seed_coverage:
+        return False, coverage
+    return True, coverage
 
-    FTO/patent concepts are excluded whenever ``toolkit`` was initialized with ``exclude_fto=True``.
-    No LLM calls are performed.
-    """
-    t0 = time.perf_counter()
-    cfg = config or GraphMapConfig()
-    seed_top_k = _clamp_int(cfg.seed_top_k, default=3, minimum=1, maximum=10)
+
+def _build_graph_map_from_seeds(
+    toolkit: OkfKbToolkit,
+    cleaned: str,
+    seed_ids: list[str],
+    seed_scores: dict[str, float],
+    cfg: GraphMapConfig,
+    t0: float,
+    *,
+    kb_name: str = "",
+    kb_concept_count: int | None = None,
+    top_seed_score: float = 0.0,
+    top_seed_coverage: float = 0.0,
+) -> GraphMapResult:
+    """Expand pre-selected seeds inside ``toolkit`` and format all graph-map outputs."""
     max_hops = _clamp_int(cfg.hops, default=2, minimum=1, maximum=2)
     max_nodes = _clamp_int(cfg.max_nodes, default=40, minimum=1, maximum=200)
     max_edges = _clamp_int(cfg.max_edges, default=60, minimum=1, maximum=300)
@@ -960,17 +1040,8 @@ def build_graph_map(
     compact_max_chars = _clamp_int(cfg.compact_max_chars, default=COMPACT_CARD_MAX_CHARS, minimum=200, maximum=1900)
     compact_max_bridges = _clamp_int(cfg.compact_max_bridges, default=6, minimum=0, maximum=12)
 
-    cleaned = str(question or "").strip()
-    if not cleaned:
-        return _empty_result(toolkit, cleaned, t0)
-
-    bm25_ranked, _q_tokens = toolkit._search.rank_bm25(toolkit.bm25_index, cleaned)
-    seed_rows = bm25_ranked[:seed_top_k]
-    seed_ids = [cid for cid, _score, _matched in seed_rows if cid in toolkit.concepts]
-    seed_scores = {cid: float(score) for cid, score, _matched in seed_rows if cid in toolkit.concepts}
-
-    if not seed_ids:
-        return _empty_result(toolkit, cleaned, t0)
+    resolved_kb_name = kb_name or toolkit.kb_root.name
+    concept_count = kb_concept_count if kb_concept_count is not None else toolkit.concept_count
 
     allowed_all = set(toolkit._okf.ALL_EDGE_TYPES)
     if cfg.edge_types:
@@ -1116,6 +1187,7 @@ def build_graph_map(
         max_chars=compact_max_chars,
         max_bridges=compact_max_bridges,
         center_descriptions=center_descriptions,
+        kb_name=resolved_kb_name,
     )
     thread_title = _clip_text(f"📚 詳細マップ: {cleaned}", 95)
     thread_chunks = format_detail_chunks(
@@ -1158,7 +1230,7 @@ def build_graph_map(
         truncated_nodes=truncated_nodes,
         truncated_edges=truncated_edges,
         elapsed_ms=elapsed_ms,
-        kb_concept_count=toolkit.concept_count,
+        kb_concept_count=concept_count,
         ranking_mode="bm25",
         merged_edges=tuple(merged_edges),
         unique_edges_found=unique_edges_found,
@@ -1169,4 +1241,154 @@ def build_graph_map(
         thread_chunks=tuple(thread_chunks),
         attachment_filename=attachment_filename,
         attachment_markdown=attachment_markdown,
+        kb_name=resolved_kb_name,
+        top_seed_score=top_seed_score,
+        top_seed_coverage=top_seed_coverage,
+        below_threshold=False,
+    )
+
+
+def build_graph_map(
+    toolkit: OkfKbToolkit,
+    question: str,
+    config: GraphMapConfig | None = None,
+) -> GraphMapResult:
+    """Build a deterministic 1-2 hop concept map using existing KB BM25 search and graph edges.
+
+    FTO/patent concepts are excluded whenever ``toolkit`` was initialized with ``exclude_fto=True``.
+    No LLM calls are performed.
+    """
+    t0 = time.perf_counter()
+    cfg = config or GraphMapConfig()
+    seed_top_k = _clamp_int(cfg.seed_top_k, default=3, minimum=1, maximum=10)
+
+    cleaned = str(question or "").strip()
+    if not cleaned:
+        return _empty_result(toolkit, cleaned, t0)
+
+    bm25_ranked, q_tokens = toolkit._search.rank_bm25(toolkit.bm25_index, cleaned)
+    seed_rows = bm25_ranked[:seed_top_k]
+    valid_rows = [(cid, float(score), matched) for cid, score, matched in seed_rows if cid in toolkit.concepts]
+    if not valid_rows:
+        return _empty_result(toolkit, cleaned, t0, below_threshold=True)
+
+    _top_cid, top_score, top_matched = valid_rows[0]
+    passed, coverage = _passes_seed_gate(top_score, top_matched, q_tokens, cfg.min_seed_score, cfg.min_seed_coverage)
+    if not passed:
+        return _empty_result(
+            toolkit,
+            cleaned,
+            t0,
+            top_seed_score=top_score,
+            top_seed_coverage=coverage,
+            below_threshold=True,
+        )
+
+    seed_ids = [cid for cid, _score, _matched in valid_rows]
+    seed_scores = {cid: score for cid, score, _matched in valid_rows}
+    return _build_graph_map_from_seeds(
+        toolkit,
+        cleaned,
+        seed_ids,
+        seed_scores,
+        cfg,
+        t0,
+        top_seed_score=top_score,
+        top_seed_coverage=coverage,
+    )
+
+
+def build_multi_kb_graph_map(
+    toolkits: Sequence[OkfKbToolkit] | Mapping[str, OkfKbToolkit],
+    question: str,
+    config: GraphMapConfig | None = None,
+) -> GraphMapResult:
+    """Search seeds across multiple KBs using a shared BM25 IDF index and map the best KB.
+
+    Using a shared global BM25 index makes scores comparable across KBs even when
+    a domain term (e.g. "entropy" in ``kb-lw-hea``) appears in most documents of
+    its own KB. If the top hit falls below ``min_seed_score`` or
+    ``min_seed_coverage``, returns an empty ``below_threshold=True`` result so
+    callers reply "not found" instead of noise.
+    """
+    t0 = time.perf_counter()
+    cfg = config or GraphMapConfig(
+        min_seed_score=DEFAULT_MIN_SEED_SCORE,
+        min_seed_coverage=DEFAULT_MIN_SEED_COVERAGE,
+    )
+    seed_top_k = _clamp_int(cfg.seed_top_k, default=3, minimum=1, maximum=10)
+
+    if isinstance(toolkits, Mapping):
+        named_toolkits = list(toolkits.items())
+    else:
+        named_toolkits = [(tk.kb_root.name, tk) for tk in toolkits]
+
+    cleaned = str(question or "").strip()
+    if not named_toolkits:
+        return _empty_result(None, cleaned, t0, kb_concept_count=0, below_threshold=True)
+
+    total_concepts = sum(tk.concept_count for _name, tk in named_toolkits)
+    if not cleaned:
+        return _empty_result(None, cleaned, t0, kb_concept_count=total_concepts)
+
+    if len(named_toolkits) == 1:
+        only_name, only_tk = named_toolkits[0]
+        res = build_graph_map(only_tk, cleaned, cfg)
+        if not res.below_threshold and res.kb_name != only_name:
+            return GraphMapResult(**{**res.__dict__, "kb_name": only_name})
+        return res
+
+    search_mod = named_toolkits[0][1]._search
+    combined_concepts: dict[str, dict[str, Any]] = {}
+    key_to_kb: dict[str, tuple[str, OkfKbToolkit, str]] = {}
+    for idx, (kb_name, tk) in enumerate(named_toolkits):
+        prefix = f"{idx}:{kb_name}::"
+        for cid, concept in tk.concepts.items():
+            key = prefix + cid
+            combined_concepts[key] = concept
+            key_to_kb[key] = (kb_name, tk, cid)
+
+    global_index = search_mod.build_bm25_index(combined_concepts)
+    ranked, q_tokens = search_mod.rank_bm25(global_index, cleaned)
+    if not ranked:
+        return _empty_result(None, cleaned, t0, kb_concept_count=total_concepts, below_threshold=True)
+
+    top_key, top_score_raw, top_matched = ranked[0]
+    top_score = float(top_score_raw)
+    passed, coverage = _passes_seed_gate(top_score, top_matched, q_tokens, cfg.min_seed_score, cfg.min_seed_coverage)
+    if not passed:
+        return _empty_result(
+            None,
+            cleaned,
+            t0,
+            kb_concept_count=total_concepts,
+            top_seed_score=top_score,
+            top_seed_coverage=coverage,
+            below_threshold=True,
+        )
+
+    best_kb_name, best_tk, _top_cid = key_to_kb[top_key]
+    seed_ids: list[str] = []
+    seed_scores: dict[str, float] = {}
+    for key, score, _matched in ranked:
+        kb_name, _tk, cid = key_to_kb[key]
+        if kb_name != best_kb_name:
+            continue
+        if cid not in seed_scores:
+            seed_ids.append(cid)
+            seed_scores[cid] = float(score)
+        if len(seed_ids) >= seed_top_k:
+            break
+
+    return _build_graph_map_from_seeds(
+        best_tk,
+        cleaned,
+        seed_ids,
+        seed_scores,
+        cfg,
+        t0,
+        kb_name=best_kb_name,
+        kb_concept_count=total_concepts,
+        top_seed_score=top_score,
+        top_seed_coverage=coverage,
     )

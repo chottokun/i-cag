@@ -432,6 +432,40 @@ class TestLoreDeepMode(unittest.TestCase):
                 self.assertLessEqual(len(chunk), 1900)
             self.assertTrue(cfg["deep_trace_file"].is_file())
 
+    def test_lore_engine_deep_multi_kb_and_low_similarity_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            kb_ai = root / "kb-ai-research"
+            kb_hea = root / "kb-lw-hea"
+            (kb_ai / "concepts").mkdir(parents=True)
+            (kb_hea / "concepts").mkdir(parents=True)
+            (kb_ai / "concepts" / "kv-cache.md").write_text(
+                "---\ntitle: KVキャッシュ\ndescription: TransformerのKey/Valueを再利用する機構。\n---\n\n## 主張\n主張。\n",
+                encoding="utf-8",
+            )
+            (kb_hea / "concepts" / "lwhea-alloy.md").write_text(
+                "---\ntitle: 軽量ハイエントロピー合金\ndescription: 比強度に優れるLW-HEA合金材料。\n---\n\n## 主張\n主張。\n",
+                encoding="utf-8",
+            )
+            engine, _cfg = self._create_synthetic_kb_and_engine(tmpdir, with_deep_kb=True, deep_mode="map")
+            engine.deep_kb_roots = [kb_ai, kb_hea]
+            engine._deep_toolkits = None
+            engine.deep_map_min_score = 0.5
+            engine.deep_map_min_coverage = 0.5
+
+            res_hea = engine.handle_query("!deep 軽量ハイエントロピー合金", "Alice", 1, 10, True)
+            self.assertEqual(res_hea["mode"], "deep_graph_map")
+            self.assertEqual(res_hea["kb"], "kb-lw-hea")
+            self.assertIn("lwhea-alloy", res_hea["reply"])
+
+            res_noise = engine.handle_query("!deep 美味しいカレーの軽量レシピ", "Alice", 1, 10, True)
+            self.assertEqual(res_noise["mode"], "deep_graph_map")
+            self.assertEqual(res_noise["stop_reason"], "below_threshold")
+            self.assertIsNone(res_noise["kb"])
+            self.assertEqual(res_noise["citations"], [])
+            self.assertIsNone(res_noise["attachment"])
+            self.assertEqual(res_noise["reply"], lore_bot.OUT_OF_KNOWLEDGE_REPLY)
+
 
 if __name__ == "__main__":
     unittest.main()

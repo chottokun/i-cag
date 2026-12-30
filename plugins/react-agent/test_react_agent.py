@@ -1068,6 +1068,121 @@ class TestGraphMap(unittest.TestCase):
             if len(msgs) == 2:
                 self.assertIn("**🔗 直接関係**", msgs[1])
 
+    def test_parse_kb_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            a = pathlib.Path(tmp) / "kb-a"
+            b = pathlib.Path(tmp) / "kb-b"
+            parsed = graph_map.parse_kb_roots(f" {a} , {b} : {a} , ")
+            self.assertEqual(parsed, [a.resolve(), b.resolve()])
+
+    def test_multi_kb_shared_idf_and_low_similarity_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            kb_ai = root / "kb-ai"
+            kb_hea = root / "kb-hea"
+            (kb_ai / "concepts").mkdir(parents=True)
+            (kb_hea / "concepts").mkdir(parents=True)
+
+            # In kb-ai, "エントロピー" is rare (1 doc), which inflates per-KB IDF.
+            (kb_ai / "concepts" / "blt.md").write_text(
+                "---\ntitle: Byte Latent Transformer\ndescription: 軽量なバイト列モデルでエントロピーに基づくパッチ分割を行う。\n"
+                "tags: [strand/arch]\n---\n\n## 主張\n主張。\n",
+                encoding="utf-8",
+            )
+            (kb_ai / "concepts" / "kv-cache.md").write_text(
+                "---\ntitle: KVキャッシュ\ndescription: AttentionのKeyとValueを再利用して推論を高速化する。\n"
+                "tags: [strand/inference]\n---\n\n## 主張\n主張。\n",
+                encoding="utf-8",
+            )
+            (kb_ai / "concepts" / "paged-attn.md").write_text(
+                "---\ntitle: PagedAttention\ndescription: KVキャッシュをページ単位で管理する。\n"
+                "tags: [strand/inference]\n---\n\n## 主張\n主張。\n\n## 関連概念\n- [kv-cache](kv-cache.md)\n",
+                encoding="utf-8",
+            )
+
+            # In kb-hea, "エントロピー" appears in every doc, which collapses per-KB IDF.
+            for idx in range(5):
+                (kb_hea / "concepts" / f"hea-{idx}.md").write_text(
+                    f"---\ntitle: 軽量ハイエントロピー合金 {idx}\n"
+                    "description: 多元素固溶体のエントロピー安定化と比強度を設計する合金材料。\n"
+                    "tags: [strand/alloy]\n---\n\n## 主張\n主張。\n"
+                    + (f"\n## 関連概念\n- [hea-{idx - 1}](hea-{idx - 1}.md)\n" if idx > 0 else ""),
+                    encoding="utf-8",
+                )
+            # FTO patent concept must be excluded by OkfKbToolkit(..., exclude_fto=True).
+            (kb_hea / "concepts" / "fto-patent.md").write_text(
+                "---\ntitle: 特許 FTO 合金\ndescription: 特許クレーム対象のエントロピー合金。\n"
+                "tags: [fto, patent]\n---\n\n## 主張\n特許。\n",
+                encoding="utf-8",
+            )
+
+            tk_ai = tools.OkfKbToolkit(kb_ai, exclude_fto=True)
+            tk_hea = tools.OkfKbToolkit(kb_hea, exclude_fto=True)
+            cfg = graph_map.GraphMapConfig(seed_top_k=2, hops=1, min_seed_score=1.0, min_seed_coverage=0.5)
+
+            # HEA query must pick kb-hea despite "エントロピー" being ubiquitous inside kb-hea.
+            res_hea = graph_map.build_multi_kb_graph_map({"kb-ai": tk_ai, "kb-hea": tk_hea}, "軽量ハイエントロピー合金", cfg)
+            self.assertFalse(res_hea.below_threshold)
+            self.assertEqual(res_hea.kb_name, "kb-hea")
+            self.assertIn("kb=kb-hea", res_hea.compact_card)
+            self.assertNotIn("fto-patent", res_hea.citations)
+
+            # AI query must pick kb-ai.
+            res_ai = graph_map.build_multi_kb_graph_map({"kb-ai": tk_ai, "kb-hea": tk_hea}, "KVキャッシュの仕組み", cfg)
+            self.assertFalse(res_ai.below_threshold)
+            self.assertEqual(res_ai.kb_name, "kb-ai")
+            self.assertIn("kv-cache", res_ai.seed_ids)
+
+            # Noise query with partial incidental token match fails coverage gate.
+            res_noise = graph_map.build_multi_kb_graph_map(
+                {"kb-ai": tk_ai, "kb-hea": tk_hea},
+                "美味しいカレーの軽量レシピ",
+                graph_map.GraphMapConfig(seed_top_k=2, hops=1, min_seed_score=1.0, min_seed_coverage=0.5),
+            )
+            self.assertTrue(res_noise.below_threshold)
+            self.assertEqual(res_noise.seed_ids, [])
+            self.assertEqual(res_noise.citations, [])
+            self.assertIn("見つかりませんでした", res_noise.compact_card)
+
+            # High score gate blocks low-score matches.
+            res_high_gate = graph_map.build_multi_kb_graph_map(
+                {"kb-ai": tk_ai, "kb-hea": tk_hea},
+                "KVキャッシュ",
+                graph_map.GraphMapConfig(seed_top_k=2, hops=1, min_seed_score=999.0, min_seed_coverage=0.0),
+            )
+            self.assertTrue(res_high_gate.below_threshold)
+            self.assertEqual(res_high_gate.citations, [])
+
+    def test_cli_map_multi_kb_and_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            kb_ai = root / "kb-ai"
+            kb_hea = root / "kb-hea"
+            _create_synthetic_kb(kb_ai)
+            (kb_hea / "concepts").mkdir(parents=True)
+            (kb_hea / "concepts" / "lwhea-alloy.md").write_text(
+                "---\ntitle: LW-HEA合金\ndescription: 軽量ハイエントロピー合金の比強度設計。\n---\n\n## 主張\n主張。\n",
+                encoding="utf-8",
+            )
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                code = cli.main(
+                    [
+                        "--map",
+                        "--kb-root",
+                        f"{kb_ai},{kb_hea}",
+                        "--map-min-score",
+                        "0.5",
+                        "--map-min-coverage",
+                        "0.3",
+                        "LW-HEA合金",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            text = out.getvalue()
+            self.assertIn("lwhea-alloy", text)
+            self.assertIn("kb=kb-hea", text)
+
 
 if __name__ == "__main__":
     unittest.main()
