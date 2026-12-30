@@ -201,6 +201,205 @@ class TestLoreHelpers(unittest.TestCase):
             self.assertEqual(cfg["shelf_dir"], shelf)
             self.assertEqual(cfg["manifest_path"], shelf / "manifest.json")
             self.assertIsNone(cfg["dedicated_channel_id"])
+            self.assertIsNone(cfg["deep_kb_root"])
+            self.assertEqual(cfg["deep_llama_slot"], 1)
+            self.assertEqual(cfg["deep_max_steps"], 4)
+            self.assertFalse(cfg["deep_post_per_step"])
+
+
+class TestLoreDeepMode(unittest.TestCase):
+    def _create_synthetic_kb_and_engine(self, tmpdir: str, *, with_deep_kb: bool = True):
+        import json
+
+        root = pathlib.Path(tmpdir)
+        shelf = root / "shelf"
+        shelf.mkdir()
+        manifest = shelf / "manifest.json"
+        manifest.write_text(json.dumps({"items": []}), encoding="utf-8")
+        persona = root / "persona.txt"
+        persona.write_text("あなたは司書です。", encoding="utf-8")
+        delegate = root / "delegate.py"
+        delegate.write_text(
+            "def score_utterances(manifest, texts):\n"
+            "    return {'results': [{'route': 'direct', 'selected_topic': None, "
+            "'best_hybrid_score': 0.0, 'best_bm25_max': 0.0, 'best_emb_max': 0.0, "
+            "'best_candidate': None, 'score_ms': 0.1}]}\n"
+            "def extract_concept_ids(text):\n"
+            "    return []\n",
+            encoding="utf-8",
+        )
+
+        kb_root = None
+        if with_deep_kb:
+            kb_root = root / "okf-kb"
+            concepts = kb_root / "concepts"
+            concepts.mkdir(parents=True)
+            (concepts / "kv-cache.md").write_text(
+                "---\ntitle: KVキャッシュ\ndescription: attention key/value cache\ntags: [inference]\n---\n\n"
+                "## 主張\nKVキャッシュを再利用するとprefillを削減できます。\n",
+                encoding="utf-8",
+            )
+
+        cfg = lore_bot.load_config(
+            {
+                "LORE_SHELF_DIR": str(shelf),
+                "LORE_MANIFEST_PATH": str(manifest),
+                "LORE_DELEGATE_SCRIPT": str(delegate),
+                "LORE_PERSONA_FILE": str(persona),
+                "LORE_SLOT_LOCK_FILE": str(root / "slot0.lock"),
+                "LORE_DEEP_KB_ROOT": str(kb_root) if kb_root else "",
+                "LORE_DEEP_LLAMA_SLOT": "1",
+                "LORE_DEEP_MAX_STEPS": "3",
+                "LORE_DEEP_TRACE_FILE": str(root / "deep_trace.jsonl"),
+            }
+        )
+        return lore_bot.LoreEngine(cfg), cfg
+
+    def test_parse_deep_command_variants(self) -> None:
+        self.assertEqual(lore_bot.parse_deep_command("普通の質問"), (False, "普通の質問", False))
+        self.assertEqual(lore_bot.parse_deep_command("!deep KVキャッシュとは"), (True, "KVキャッシュとは", False))
+        self.assertEqual(lore_bot.parse_deep_command("/DEEP   詳しく調べて"), (True, "詳しく調べて", False))
+        self.assertEqual(lore_bot.parse_deep_command("!調査 Prefix Cache"), (True, "Prefix Cache", False))
+        self.assertEqual(lore_bot.parse_deep_command("!deep --debug KVキャッシュ"), (True, "KVキャッシュ", True))
+        self.assertEqual(lore_bot.parse_deep_command("!deep"), (True, "", False))
+        self.assertEqual(lore_bot.parse_deep_command("!deep --debug"), (True, "", True))
+        self.assertEqual(lore_bot.parse_deep_command("!deepest something"), (False, "!deepest something", False))
+
+    def test_load_config_deep_env_vars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kb = pathlib.Path(tmpdir) / "kb"
+            trace = pathlib.Path(tmpdir) / "trace.jsonl"
+            cfg = lore_bot.load_config(
+                {
+                    "LORE_DEEP_KB_ROOT": str(kb),
+                    "LORE_DEEP_LLAMA_URL": "http://127.0.0.1:9999/",
+                    "LORE_DEEP_LLAMA_SLOT": "0",
+                    "LORE_DEEP_MAX_STEPS": "6",
+                    "LORE_DEEP_ENABLE_THINKING": "1",
+                    "LORE_DEEP_DEBUG": "true",
+                    "LORE_DEEP_POST_PER_STEP": "yes",
+                    "LORE_DEEP_TRACE_FILE": str(trace),
+                }
+            )
+            self.assertEqual(cfg["deep_kb_root"], kb)
+            self.assertEqual(cfg["deep_llama_url"], "http://127.0.0.1:9999")
+            self.assertEqual(cfg["deep_llama_slot"], 0)
+            self.assertEqual(cfg["deep_max_steps"], 6)
+            self.assertTrue(cfg["deep_enable_thinking"])
+            self.assertTrue(cfg["deep_debug"])
+            self.assertTrue(cfg["deep_post_per_step"])
+            self.assertEqual(cfg["deep_trace_file"], trace)
+
+    def test_deep_display_session_edit_overflow_and_per_step(self) -> None:
+        mods = lore_bot._load_react_agent_package()
+        StepEvent = mods["react_agent.events"].StepEvent
+
+        ev_start = StepEvent(kind="run_start", step=0, data={"max_steps": 3, "kb_concept_count": 10})
+        ev_ta = StepEvent(
+            kind="thought_action",
+            step=1,
+            data={"max_steps": 3, "thought": "まず検索する", "action": "search_kb", "action_input": {"query": "kv"}},
+        )
+        ev_obs = StepEvent(kind="observation", step=1, data={"summary": "1件ヒット (kv-cache)"})
+        ev_final = StepEvent(
+            kind="final_answer",
+            step=1,
+            data={"answer": "A" * 100, "citations": ["kv-cache"], "stop_reason": "completed", "total_steps": 1, "total_ms": 500.0},
+        )
+
+        # Edit-in-place mode (normal fit)
+        session = lore_bot.DeepDisplaySession(post_per_step=False, debug=False, limit=1900)
+        ops1 = session.consume_event(ev_start)
+        ops2 = session.consume_event(ev_ta)
+        ops3 = session.consume_event(ev_obs)
+        ops4 = session.consume_event(ev_final)
+        self.assertEqual(ops1[0]["op"], "edit_or_send")
+        self.assertEqual(ops2[0]["op"], "edit_or_send")
+        self.assertIn("まず検索する", ops2[0]["text"])
+        self.assertEqual(ops3[0]["op"], "edit_or_send")
+        self.assertEqual(ops4[0]["op"], "edit_or_send")
+        self.assertIn("📝 回答:", ops4[0]["text"])
+
+        # Edit-in-place mode (overflow sends final_answer separately)
+        small = lore_bot.DeepDisplaySession(post_per_step=False, debug=False, limit=120)
+        self.assertEqual(small.consume_event(ev_start)[0]["op"], "edit_or_send")
+        overflow_ops = small.consume_event(ev_final)
+        self.assertEqual(overflow_ops[0]["op"], "send")
+
+        # Post-per-step mode always uses "send"
+        per_step = lore_bot.DeepDisplaySession(post_per_step=True, debug=True, limit=1900)
+        self.assertEqual(per_step.consume_event(ev_start)[0]["op"], "send")
+        ta_dbg = per_step.consume_event(ev_ta)
+        self.assertEqual(ta_dbg[0]["op"], "send")
+        self.assertIn("[debug]", ta_dbg[0]["text"])
+
+    def test_lore_engine_deep_query_end_to_end_and_normal_bypass(self) -> None:
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine, cfg = self._create_synthetic_kb_and_engine(tmpdir, with_deep_kb=True)
+
+            # Normal message bypasses deep mode completely
+            normal_res = engine.handle_query("資料にない質問です", "Alice", 1, 10, True)
+            self.assertEqual(normal_res["mode"], "out_of_knowledge")
+
+            # Empty !deep returns usage message
+            empty_res = engine.handle_query("!deep", "Alice", 1, 10, True)
+            self.assertEqual(empty_res["mode"], "deep_usage")
+
+            mods = lore_bot._load_react_agent_package()
+            llm_mod = mods["react_agent.llm"]
+
+            canned = [
+                json.dumps(
+                    {"thought": "KVキャッシュを検索", "action": "search_kb", "action_input": {"query": "KVキャッシュ"}},
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "thought": "十分集まった",
+                        "action": "final",
+                        "action_input": {},
+                        "final_answer": "KVキャッシュでprefillを削減できます (kv-cache)。",
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+
+            class _FakeClient:
+                def __init__(self, *args: object, **kwargs: object) -> None:
+                    self.kwargs = kwargs
+
+                def complete(self, messages: list[dict[str, object]], **kwargs: object) -> object:
+                    return llm_mod.LLMResponse(content=canned.pop(0), elapsed_ms=10.0, prompt_n=50, predicted_n=20)
+
+            progress_ops: list[dict[str, str]] = []
+            with mock.patch.object(llm_mod, "LlamaHttpClient", _FakeClient):
+                res = engine.handle_query(
+                    "!deep --debug KVキャッシュについて",
+                    "Alice",
+                    1,
+                    10,
+                    True,
+                    on_progress=progress_ops.append,
+                )
+
+            self.assertEqual(res["mode"], "deep_answer")
+            self.assertTrue(res["progress_delivered"])
+            self.assertIn("kv-cache", res["citations"])
+            self.assertGreaterEqual(len(progress_ops), 4)
+            self.assertTrue(all(op["op"] == "edit_or_send" for op in progress_ops))
+            self.assertIn("[debug]", progress_ops[-1]["text"])
+            self.assertIn("KVキャッシュでprefillを削減できます", progress_ops[-1]["text"])
+            self.assertTrue(cfg["deep_trace_file"].is_file())
+
+    def test_lore_engine_deep_not_configured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine, _cfg = self._create_synthetic_kb_and_engine(tmpdir, with_deep_kb=False)
+            res = engine.handle_query("!deep 何か調べて", "Alice", 1, 10, True)
+            self.assertEqual(res["mode"], "deep_not_configured")
+            self.assertFalse(res["progress_delivered"])
 
 
 if __name__ == "__main__":

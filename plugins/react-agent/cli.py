@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Standalone CLI for running the opt-in multi-step ReACT agent with live step display."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+import sys
+import types
+from pathlib import Path
+
+
+def _bootstrap_package() -> None:
+    """Allow direct execution (`python3 plugins/react-agent/cli.py`) without sys.path mutation."""
+    if __package__:
+        return
+    pkg_dir = Path(__file__).resolve().parent
+    pkg_name = "react_agent"
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(pkg_dir)]  # type: ignore[attr-defined]
+        sys.modules[pkg_name] = pkg
+    for mod_name, filename in (
+        (f"{pkg_name}._kb_loader", "_kb_loader.py"),
+        (f"{pkg_name}.events", "events.py"),
+        (f"{pkg_name}.tools", "tools.py"),
+        (f"{pkg_name}.llm", "llm.py"),
+        (f"{pkg_name}.agent", "agent.py"),
+    ):
+        if mod_name in sys.modules:
+            continue
+        spec = importlib.util.spec_from_file_location(mod_name, str(pkg_dir / filename))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load {mod_name} from {pkg_dir / filename}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+
+
+def _import_components() -> tuple[type, type, type, type, type, type, type]:
+    if __package__:
+        from .agent import AgentConfig, ReactAgent
+        from .events import ConsoleEventRenderer, JsonlTraceWriter
+        from .llm import LlamaHttpClient
+        from .tools import OkfKbToolkit, ToolRegistry
+    else:
+        _bootstrap_package()
+        agent_mod = sys.modules["react_agent.agent"]
+        events_mod = sys.modules["react_agent.events"]
+        llm_mod = sys.modules["react_agent.llm"]
+        tools_mod = sys.modules["react_agent.tools"]
+        AgentConfig = agent_mod.AgentConfig
+        ReactAgent = agent_mod.ReactAgent
+        ConsoleEventRenderer = events_mod.ConsoleEventRenderer
+        JsonlTraceWriter = events_mod.JsonlTraceWriter
+        LlamaHttpClient = llm_mod.LlamaHttpClient
+        OkfKbToolkit = tools_mod.OkfKbToolkit
+        ToolRegistry = tools_mod.ToolRegistry
+    return AgentConfig, ReactAgent, ConsoleEventRenderer, JsonlTraceWriter, LlamaHttpClient, OkfKbToolkit, ToolRegistry
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run opt-in multi-step ReACT agent over an OKF-KB with step-by-step display.",
+    )
+    parser.add_argument("question_pos", nargs="?", help="Question to investigate")
+    parser.add_argument("--question", "-q", help="Question to investigate (alternative to positional)")
+    parser.add_argument("--kb-root", default=os.environ.get("REACT_KB_ROOT", ""), help="Path to OKF-KB root directory")
+    parser.add_argument("--max-steps", type=int, default=4, help="Maximum ReACT reasoning steps (default: 4)")
+    parser.add_argument(
+        "--llama-url",
+        default=os.environ.get("REACT_LLAMA_URL", "http://127.0.0.1:8086"),
+        help="llama-server base URL (default: REACT_LLAMA_URL or http://127.0.0.1:8086)",
+    )
+    parser.add_argument(
+        "--slot",
+        type=int,
+        default=int(os.environ.get("REACT_LLAMA_SLOT", "1")),
+        help="llama-server slot index (default: 1 to protect chat_slot=0)",
+    )
+    parser.add_argument("--thinking", action="store_true", help="Enable model thinking mode (enable_thinking=true)")
+    parser.add_argument("--debug", action="store_true", help="Print per-step timing, tokens, raw JSON, and observations")
+    parser.add_argument("--trace-out", default="", help="Optional path to append JSONL StepEvent trace")
+    parser.add_argument("--persona-file", default="", help="Optional persona prompt text file")
+    parser.add_argument("--include-fto", action="store_true", help="Include FTO/patent concepts (excluded by default)")
+    parser.add_argument("--timeout", type=float, default=180.0, help="Total timeout seconds (default: 180)")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    question = (args.question or args.question_pos or "").strip()
+    if not question:
+        parser.error("question is required (positional or --question)")
+    if not args.kb_root:
+        parser.error("--kb-root (or REACT_KB_ROOT) is required")
+
+    AgentConfig, ReactAgent, ConsoleEventRenderer, JsonlTraceWriter, LlamaHttpClient, OkfKbToolkit, ToolRegistry = _import_components()
+
+    persona_text = ""
+    if args.persona_file:
+        persona_text = Path(args.persona_file).expanduser().read_text(encoding="utf-8").strip()
+
+    toolkit = OkfKbToolkit(args.kb_root, exclude_fto=not args.include_fto)
+    registry = ToolRegistry()
+    toolkit.register_tools(registry)
+
+    llm = LlamaHttpClient(
+        base_url=args.llama_url,
+        slot=args.slot,
+        enable_thinking=args.thinking,
+        timeout_sec=min(120.0, args.timeout),
+    )
+    agent = ReactAgent(
+        llm,
+        registry,
+        AgentConfig(
+            max_steps=args.max_steps,
+            total_timeout_sec=args.timeout,
+            persona_text=persona_text,
+        ),
+        kb_concept_count=toolkit.concept_count,
+    )
+    renderer = ConsoleEventRenderer(debug=args.debug)
+
+    if args.trace_out:
+        with JsonlTraceWriter(args.trace_out) as writer:
+
+            def _emit(event: object) -> None:
+                renderer(event)
+                writer(event)
+
+            agent.run(question, on_event=_emit)
+    else:
+        agent.run(question, on_event=renderer)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

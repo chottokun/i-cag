@@ -1,0 +1,521 @@
+"""Offline unit tests for plugins/react-agent (stdlib only, no network or real model)."""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import pathlib
+import sys
+import tempfile
+import types
+import unittest
+from typing import Any
+from unittest import mock
+
+PLUGIN_DIR = pathlib.Path(__file__).resolve().parent
+
+
+def _load_package() -> types.ModuleType:
+    """Load plugins/react-agent as package ``react_agent`` without mutating sys.path."""
+    pkg_name = "react_agent"
+    if pkg_name in sys.modules:
+        return sys.modules[pkg_name]
+
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [str(PLUGIN_DIR)]  # type: ignore[attr-defined]
+    sys.modules[pkg_name] = pkg
+
+    for mod_name, filename in (
+        (f"{pkg_name}._kb_loader", "_kb_loader.py"),
+        (f"{pkg_name}.events", "events.py"),
+        (f"{pkg_name}.tools", "tools.py"),
+        (f"{pkg_name}.llm", "llm.py"),
+        (f"{pkg_name}.agent", "agent.py"),
+        (f"{pkg_name}.cli", "cli.py"),
+    ):
+        spec = importlib.util.spec_from_file_location(mod_name, str(PLUGIN_DIR / filename))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Failed to load {mod_name}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+    return pkg
+
+
+_PKG = _load_package()
+events = sys.modules["react_agent.events"]
+tools = sys.modules["react_agent.tools"]
+llm = sys.modules["react_agent.llm"]
+agent = sys.modules["react_agent.agent"]
+cli = sys.modules["react_agent.cli"]
+
+
+class ScriptedLLM:
+    """Deterministic mock LLMClient returning pre-scripted responses and recording calls."""
+
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int,
+        temperature: float,
+        response_format: dict[str, Any] | None = None,
+    ) -> Any:
+        self.calls.append(
+            {
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "response_format": response_format,
+            }
+        )
+        content = (
+            self._responses.pop(0) if self._responses else '{"thought":"done","action":"final","action_input":{},"final_answer":"fallback"}'
+        )
+        return llm.LLMResponse(
+            content=content,
+            elapsed_ms=12.5,
+            prompt_n=120,
+            predicted_n=40,
+            raw={"mock": True},
+        )
+
+
+def _create_synthetic_kb(root: pathlib.Path) -> pathlib.Path:
+    concepts_dir = root / "concepts"
+    concepts_dir.mkdir(parents=True, exist_ok=True)
+
+    files = {
+        "kv-cache.md": """---
+title: KVキャッシュ
+description: Transformer推論でAttentionのKey/Valueを再利用して高速化する機構
+tags: [inference, cache]
+---
+
+## 主張
+KVキャッシュをスロット単位で保存・復元すると長いプレフィックスの再計算を避けられます。
+
+## 詳細
+会話履歴が増えるほどprefill削減効果が大きくなります。また[swa-full](swa-full.md)設定と組み合わせます。
+
+## 関連概念
+- [prefix-cache](prefix-cache.md)
+- [patent-xyz](patent-xyz.md)
+""",
+        "prefix-cache.md": """---
+title: Prefix Cache
+description: 共通のシステムプロンプトや知識ブロックのKVを事前計算して使い回す手法
+tags: [inference, cag]
+---
+
+## 主張
+Prefix Cacheにより、固定指示文と知識抜粋を数msで復元できます。
+
+## 関連概念
+- [dreaming](dreaming.md)
+- [foo-fto-check](foo-fto-check.md)
+""",
+        "swa-full.md": """---
+title: SWA Full Mode
+description: Sliding Window Attention利用モデルで全層のKV状態を保持するllama.cppオプション
+tags: [llama-cpp, inference]
+---
+
+## 主張
+`--swa-full` を指定しないと一部スナップショット復元で不整合が起きることがあります。
+""",
+        "dreaming.md": """---
+title: Hybrid Dreaming
+description: アイドル時や夜間バッチでappend_bufferを整理しhot_memoryへ統合する仕組み
+tags: [memory, dreaming]
+---
+
+## 主張
+会話中は追記バッファに溜め、アイドル時に統合することで応答遅延を抑えます。
+""",
+        "patent-xyz.md": """---
+title: Patent XYZ
+description: FTO excluded patent entry
+type: patent
+tags: [patent]
+---
+
+## 主張
+This secret patent entry must never be returned when exclude_fto=True.
+""",
+        "foo-fto-check.md": """---
+title: Foo FTO Check
+description: Freedom-to-operate analysis entry
+tags: [fto]
+---
+
+## 主張
+This FTO note must never be returned when exclude_fto=True.
+""",
+    }
+    for name, body in files.items():
+        (concepts_dir / name).write_text(body, encoding="utf-8")
+
+    (root / "synonyms.json").write_text(
+        json.dumps({"groups": [["kv-cache", "KV Cache", "キーバリューキャッシュ"]]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return root
+
+
+class TestReactAgentCore(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.kb_root = _create_synthetic_kb(pathlib.Path(self._tmp.name))
+        self.toolkit = tools.OkfKbToolkit(self.kb_root, exclude_fto=True)
+        self.registry = tools.ToolRegistry()
+        self.toolkit.register_tools(self.registry)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_multi_step_happy_path_and_event_order(self) -> None:
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps(
+                    {
+                        "thought": "まずKVキャッシュに関する概念を検索する",
+                        "action": "search_kb",
+                        "action_input": {"query": "KVキャッシュ", "top_k": 3},
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "thought": "kv-cache の本文と関連リンクを確認する",
+                        "action": "get_concept",
+                        "action_input": {"concept_id": "kv-cache", "mode": "full"},
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "thought": "関連概念を1hop展開して周辺情報を確認する",
+                        "action": "expand_links",
+                        "action_input": {"concept_id": "kv-cache", "hops": 1},
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "thought": "必要な根拠が揃ったので回答を作成する",
+                        "action": "final",
+                        "action_input": {},
+                        "final_answer": "KVキャッシュは再利用機構です (kv-cache)。Prefix Cache (prefix-cache) や SWA Full Mode (swa-full) と連携します。",
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        emitted: list[Any] = []
+        react = agent.ReactAgent(
+            mock_llm,
+            self.registry,
+            agent.AgentConfig(max_steps=5),
+            kb_concept_count=self.toolkit.concept_count,
+        )
+        result = react.run("KVキャッシュと関連機能を教えて", on_event=emitted.append)
+
+        kinds = [e.kind for e in emitted]
+        self.assertEqual(
+            kinds,
+            [
+                "run_start",
+                "step_start",
+                "thought_action",
+                "observation",
+                "step_start",
+                "thought_action",
+                "observation",
+                "step_start",
+                "thought_action",
+                "observation",
+                "step_start",
+                "thought_action",
+                "final_answer",
+            ],
+        )
+        self.assertEqual(result.stop_reason, "completed")
+        self.assertEqual(result.total_steps, 4)
+        self.assertIn("kv-cache", result.visited_concepts)
+        self.assertIn("prefix-cache", result.visited_concepts)
+        self.assertIn("swa-full", result.visited_concepts)
+        self.assertIn("kv-cache", result.citations)
+        self.assertIn("prefix-cache", result.citations)
+        self.assertIn("swa-full", result.citations)
+        self.assertNotIn("patent-xyz", result.visited_concepts)
+        self.assertNotIn("foo-fto-check", result.visited_concepts)
+
+    def test_single_step_completion(self) -> None:
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps(
+                    {
+                        "thought": "すぐに回答可能",
+                        "action": "final",
+                        "action_input": {},
+                        "final_answer": "簡潔な回答です。",
+                    },
+                    ensure_ascii=False,
+                )
+            ]
+        )
+        react = agent.ReactAgent(mock_llm, self.registry, agent.AgentConfig(max_steps=4))
+        result = react.run("テスト質問")
+        self.assertEqual(result.stop_reason, "completed")
+        self.assertEqual(result.total_steps, 1)
+        self.assertEqual(result.answer, "簡潔な回答です。")
+
+    def test_duplicate_action_guard_prevents_reexecution(self) -> None:
+        call_count = 0
+
+        def _counting_handler(args: dict[str, Any]) -> Any:
+            nonlocal call_count
+            call_count += 1
+            return self.toolkit.search_kb(str(args.get("query", "")), 2)
+
+        reg = tools.ToolRegistry()
+        reg.register(
+            tools.ToolSpec(
+                name="search_kb",
+                description="test search",
+                parameters_schema={"type": "object"},
+                handler=_counting_handler,
+            )
+        )
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps({"thought": "1st", "action": "search_kb", "action_input": {"query": "dreaming"}}),
+                json.dumps({"thought": "dup", "action": "search_kb", "action_input": {"query": "dreaming"}}),
+                json.dumps({"thought": "finish", "action": "final", "action_input": {}, "final_answer": "Hybrid Dreaming (dreaming)"}),
+            ]
+        )
+        react = agent.ReactAgent(mock_llm, reg, agent.AgentConfig(max_steps=4))
+        result = react.run("Dreamingとは？")
+        self.assertEqual(call_count, 1)
+        guards = [e for e in result.events if e.kind == "guard"]
+        self.assertEqual(len(guards), 1)
+        self.assertEqual(guards[0].data["reason"], "duplicate_action")
+        self.assertEqual(result.stop_reason, "completed")
+
+    def test_unknown_tool_guard_recovers(self) -> None:
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps({"thought": "wrong tool", "action": "web_search", "action_input": {"q": "kv"}}),
+                json.dumps({"thought": "done", "action": "final", "action_input": {}, "final_answer": "復旧しました。"}),
+            ]
+        )
+        react = agent.ReactAgent(mock_llm, self.registry, agent.AgentConfig(max_steps=3))
+        result = react.run("質問")
+        guards = [e for e in result.events if e.kind == "guard"]
+        self.assertEqual(len(guards), 1)
+        self.assertEqual(guards[0].data["reason"], "unknown_tool")
+        self.assertEqual(result.stop_reason, "completed")
+
+    def test_parse_resilience_fenced_extracted_and_retry(self) -> None:
+        parsed_fenced, mode_fenced = agent.parse_react_step(
+            '```json\n{"thought": "ok", "action": "search_kb", "action_input": {"query": "kv"}}\n```'
+        )
+        self.assertIsNotNone(parsed_fenced)
+        self.assertEqual(mode_fenced, "json_direct")
+
+        parsed_prose, mode_prose = agent.parse_react_step(
+            '承知しました。\n{"thought": "ok", "action": "final", "action_input": {}, "final_answer": "hi"}\n以上です。'
+        )
+        self.assertIsNotNone(parsed_prose)
+        self.assertEqual(mode_prose, "json_extracted")
+
+        mock_llm = ScriptedLLM(
+            [
+                "not json at all!!!",
+                json.dumps({"thought": "fixed", "action": "final", "action_input": {}, "final_answer": "リトライで成功"}),
+            ]
+        )
+        react = agent.ReactAgent(mock_llm, self.registry, agent.AgentConfig(max_steps=3, max_parse_retries=1))
+        result = react.run("パーステスト")
+        guards = [e for e in result.events if e.kind == "guard" and e.data["reason"] == "parse_retry"]
+        self.assertEqual(len(guards), 1)
+        ta = next(e for e in result.events if e.kind == "thought_action")
+        self.assertEqual(ta.data["parse_mode"], "retry")
+        self.assertEqual(result.answer, "リトライで成功")
+
+    def test_max_steps_triggers_synthesis_fallback(self) -> None:
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps({"thought": "step1", "action": "search_kb", "action_input": {"query": "KVキャッシュ"}}),
+                json.dumps({"thought": "step2", "action": "get_concept", "action_input": {"concept_id": "kv-cache"}}),
+                "強制統合でまとめた回答です (kv-cache)。",
+            ]
+        )
+        react = agent.ReactAgent(mock_llm, self.registry, agent.AgentConfig(max_steps=2))
+        result = react.run("詳しく教えて")
+        self.assertEqual(result.stop_reason, "max_steps_reached")
+        self.assertEqual(result.total_steps, 2)
+        self.assertEqual(result.answer, "強制統合でまとめた回答です (kv-cache)。")
+        self.assertEqual(len(mock_llm.calls), 3)
+        self.assertIsNone(mock_llm.calls[-1]["response_format"])
+
+    def test_observation_truncation_and_budget_trimming(self) -> None:
+        big_text = "あ" * 1000
+        reg = tools.ToolRegistry()
+        reg.register(
+            tools.ToolSpec(
+                name="big_tool",
+                description="returns large output",
+                parameters_schema={"type": "object"},
+                handler=lambda _args: tools.ToolResult(content=big_text, summary="大きい出力", meta={}),
+            )
+        )
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps({"thought": "1", "action": "big_tool", "action_input": {"n": 1}}),
+                json.dumps({"thought": "2", "action": "big_tool", "action_input": {"n": 2}}),
+                json.dumps({"thought": "3", "action": "final", "action_input": {}, "final_answer": "完了"}),
+            ]
+        )
+        cfg = agent.AgentConfig(max_steps=4, max_observation_chars=200, max_scratchpad_chars=300)
+        react = agent.ReactAgent(mock_llm, reg, cfg)
+        result = react.run("予算テスト")
+
+        obs_events = [e for e in result.events if e.kind == "observation"]
+        self.assertTrue(all(e.data["truncated"] for e in obs_events))
+        self.assertTrue(any(e.kind == "guard" and e.data["reason"] == "budget_trimmed" for e in result.events))
+
+    def test_fto_and_patent_strictly_excluded(self) -> None:
+        self.assertEqual(self.toolkit.concept_count, 4)
+        self.assertNotIn("patent-xyz", self.toolkit.concepts)
+        self.assertNotIn("foo-fto-check", self.toolkit.concepts)
+
+        s_res = self.toolkit.search_kb("patent XYZ FTO freedom")
+        self.assertNotIn("patent-xyz", s_res.meta["concept_ids"])
+        self.assertNotIn("foo-fto-check", s_res.meta["concept_ids"])
+
+        g_res = self.toolkit.get_concept("patent-xyz")
+        self.assertFalse(g_res.meta["found"])
+
+        e_res = self.toolkit.expand_links("kv-cache", hops=2)
+        self.assertNotIn("patent-xyz", e_res.meta["discovered_ids"])
+        self.assertNotIn("foo-fto-check", e_res.meta["discovered_ids"])
+
+        # Confirm compact mode and malformed integer coercion
+        c_res = self.toolkit.get_concept("kv-cache", mode="compact")
+        self.assertTrue(c_res.meta["found"])
+        self.assertEqual(c_res.meta["mode"], "compact")
+        s_bad_k = self.registry.execute("search_kb", {"query": "KV", "top_k": "invalid"})
+        self.assertGreaterEqual(s_bad_k.meta["hit_count"], 1)
+
+    def test_renderers_and_jsonl_trace(self) -> None:
+        user_buf = io.StringIO()
+        dbg_buf = io.StringIO()
+        user_renderer = events.ConsoleEventRenderer(debug=False, stream=user_buf)
+        dbg_renderer = events.ConsoleEventRenderer(debug=True, stream=dbg_buf)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            trace_path = pathlib.Path(tmpdir) / "trace.jsonl"
+            mock_llm = ScriptedLLM(
+                [
+                    json.dumps({"thought": "検索します", "action": "search_kb", "action_input": {"query": "Prefix Cache"}}),
+                    json.dumps(
+                        {"thought": "完了", "action": "final", "action_input": {}, "final_answer": "Prefix Cache (prefix-cache) です。"}
+                    ),
+                ]
+            )
+            react = agent.ReactAgent(mock_llm, self.registry, agent.AgentConfig(max_steps=3), kb_concept_count=self.toolkit.concept_count)
+            with events.JsonlTraceWriter(trace_path) as writer:
+
+                def _emit(ev: Any) -> None:
+                    user_renderer(ev)
+                    dbg_renderer(ev)
+                    writer(ev)
+
+                react.run("Prefix Cacheとは？", on_event=_emit)
+
+            user_out = user_buf.getvalue()
+            dbg_out = dbg_buf.getvalue()
+            self.assertIn("🔎 調査開始", user_out)
+            self.assertIn("[Step 1/3] 思考: 検索します", user_out)
+            self.assertIn("◀ 結果:", user_out)
+            self.assertIn("📝 回答:", user_out)
+            self.assertNotIn("[debug]", user_out)
+            self.assertIn("[debug] elapsed=", dbg_out)
+            self.assertIn("prompt_n=120", dbg_out)
+
+            lines = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(lines[0]["kind"], "run_start")
+            self.assertEqual(lines[-1]["kind"], "final_answer")
+
+    def test_llama_http_client_payload_and_url_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            llm.LlamaHttpClient("file:///etc/passwd")
+
+        captured: dict[str, Any] = {}
+
+        class _FakeResp:
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return json.dumps(
+                    {
+                        "choices": [{"message": {"content": '{"thought":"ok","action":"final","action_input":{},"final_answer":"x"}'}}],
+                        "timings": {"prompt_n": 77, "predicted_n": 22},
+                    }
+                ).encode("utf-8")
+
+        def _fake_urlopen(req: Any, timeout: float = 0) -> _FakeResp:
+            captured["url"] = req.full_url
+            captured["timeout"] = timeout
+            captured["payload"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp()
+
+        client = llm.LlamaHttpClient("http://127.0.0.1:8086", slot=1, enable_thinking=True, timeout_sec=30.0)
+        rf = llm.build_react_step_response_format(["search_kb"])
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            resp = client.complete(
+                [{"role": "user", "content": "hi"}],
+                max_tokens=256,
+                temperature=0.0,
+                response_format=rf,
+            )
+
+        self.assertEqual(captured["url"], "http://127.0.0.1:8086/v1/chat/completions")
+        self.assertEqual(captured["timeout"], 30.0)
+        self.assertEqual(captured["payload"]["id_slot"], 1)
+        self.assertFalse(captured["payload"]["cache_prompt"])
+        self.assertFalse(captured["payload"]["stream"])
+        self.assertEqual(captured["payload"]["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual(captured["payload"]["response_format"], rf)
+        self.assertEqual(resp.prompt_n, 77)
+        self.assertEqual(resp.predicted_n, 22)
+
+    def test_cli_main_with_mock_llm(self) -> None:
+        buf = io.StringIO()
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps({"thought": "ok", "action": "final", "action_input": {}, "final_answer": "CLI回答"}),
+            ]
+        )
+        with (
+            mock.patch.object(llm, "LlamaHttpClient", return_value=mock_llm),
+            mock.patch("sys.stdout", buf),
+        ):
+            rc = cli.main(["--kb-root", str(self.kb_root), "--question", "CLIテスト", "--max-steps", "2"])
+        self.assertEqual(rc, 0)
+        self.assertIn("CLI回答", buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
