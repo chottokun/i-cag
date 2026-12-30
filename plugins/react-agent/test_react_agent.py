@@ -625,6 +625,114 @@ class TestReactAgentCore(unittest.TestCase):
         self.assertEqual(ctor.call_args.kwargs["timeout_sec"], 240.0)
         self.assertIs(ctor.call_args.kwargs["cache_prompt"], False)
 
+    def test_synthesis_prompt_requires_mechanism_and_forbids_definitions_only(self) -> None:
+        self.assertIn("定義を並べるだけの回答は禁止", agent.SYNTHESIS_SYSTEM_INSTRUCTIONS)
+        self.assertIn("仕組み・機構", agent.SYNTHESIS_SYSTEM_INSTRUCTIONS)
+        self.assertIn("関係性", agent.SYNTHESIS_SYSTEM_INSTRUCTIONS)
+        self.assertIn("括弧付き", agent.SYNTHESIS_SYSTEM_INSTRUCTIONS)
+        self.assertIn("定義の羅列のみは禁止", agent.DEFAULT_AGENT_SYSTEM_INSTRUCTIONS)
+
+    def test_get_concept_full_default_and_compact_includes_typed_links(self) -> None:
+        full_res = self.toolkit.get_concept("kv-cache")
+        self.assertTrue(full_res.meta["found"])
+        self.assertEqual(full_res.meta["mode"], "full")
+        self.assertIn("### 関連リンク", full_res.content)
+        self.assertIn("- related: prefix-cache", full_res.content)
+        self.assertIn("- inline: swa-full", full_res.content)
+
+        compact_res = self.toolkit.get_concept("kv-cache", mode="compact")
+        self.assertTrue(compact_res.meta["found"])
+        self.assertEqual(compact_res.meta["mode"], "compact")
+        self.assertIn("### 関連リンク", compact_res.content)
+        self.assertIn("- related: prefix-cache", compact_res.content)
+        self.assertIn("- inline: swa-full", compact_res.content)
+        self.assertNotIn("patent-xyz", compact_res.content)
+
+    def test_follow_links_tool_edge_filtering_and_fto_exclusion(self) -> None:
+        self.assertIn("follow_links", self.registry.tool_names())
+        res = self.registry.execute("follow_links", {"concept_id": "kv-cache", "hops": 2})
+        self.assertTrue(res.meta["found"])
+        self.assertIn("prefix-cache", res.meta["discovered_ids"])
+        self.assertIn("swa-full", res.meta["discovered_ids"])
+        self.assertIn("dreaming", res.meta["discovered_ids"])
+        self.assertNotIn("patent-xyz", res.meta["discovered_ids"])
+        self.assertNotIn("foo-fto-check", res.meta["discovered_ids"])
+        self.assertIn("-[related]->", res.content)
+        self.assertIn("-[inline]->", res.content)
+
+        # Edge type filter
+        inline_only = self.toolkit.follow_links("kv-cache", edge_types=["inline"], hops=1)
+        self.assertEqual(inline_only.meta["discovered_ids"], ["swa-full"])
+        self.assertEqual(inline_only.meta["edge_types"], ["inline"])
+
+        # Reverse edge (related_in)
+        rev_res = self.toolkit.follow_links("prefix-cache", edge_types=["related_in"], hops=1)
+        self.assertEqual(rev_res.meta["discovered_ids"], ["kv-cache"])
+
+        # FTO target directly rejected
+        fto_res = self.toolkit.follow_links("patent-xyz")
+        self.assertFalse(fto_res.meta["found"])
+        self.assertEqual(fto_res.meta["edges"], [])
+
+        # Invalid edge types handled cleanly
+        bad_res = self.toolkit.follow_links("kv-cache", edge_types=["nonexistent"])
+        self.assertTrue(bad_res.meta["found"])
+        self.assertEqual(bad_res.meta["edges"], [])
+
+    def test_min_steps_rejects_early_final_then_completes(self) -> None:
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps({"thought": "early", "action": "final", "action_input": {}, "final_answer": "早すぎる回答"}),
+                json.dumps({"thought": "search", "action": "search_kb", "action_input": {"query": "KVキャッシュ"}}),
+                json.dumps(
+                    {
+                        "thought": "done",
+                        "action": "final",
+                        "action_input": {},
+                        "final_answer": "十分な調査後の回答 (kv-cache)。",
+                    }
+                ),
+            ]
+        )
+        react = agent.ReactAgent(mock_llm, self.registry, agent.AgentConfig(max_steps=4, min_steps=3))
+        result = react.run("KVキャッシュとは？")
+        self.assertEqual(result.stop_reason, "completed")
+        self.assertEqual(result.total_steps, 3)
+        self.assertEqual(result.answer, "十分な調査後の回答 (kv-cache)。")
+        guards = [e for e in result.events if e.kind == "guard" and e.data["reason"] == "completion_rejected"]
+        self.assertEqual(len(guards), 1)
+        self.assertEqual(guards[0].data["required"], "min_steps")
+
+    def test_require_relation_check_enforced_until_edge_or_full_concept(self) -> None:
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps({"thought": "search", "action": "search_kb", "action_input": {"query": "KVキャッシュ"}}),
+                json.dumps({"thought": "try final", "action": "final", "action_input": {}, "final_answer": "定義のみ"}),
+                json.dumps({"thought": "follow", "action": "follow_links", "action_input": {"concept_id": "kv-cache", "hops": 1}}),
+                json.dumps(
+                    {
+                        "thought": "done",
+                        "action": "final",
+                        "action_input": {},
+                        "final_answer": "kv-cache は prefix-cache と連携します (kv-cache, prefix-cache)。",
+                    }
+                ),
+            ]
+        )
+        react = agent.ReactAgent(mock_llm, self.registry, agent.AgentConfig(max_steps=5, require_relation_check=True))
+        result = react.run("KVキャッシュとPrefix Cacheの関係は？")
+        self.assertEqual(result.stop_reason, "completed")
+        self.assertEqual(result.total_steps, 4)
+        guards = [e for e in result.events if e.kind == "guard" and e.data["reason"] == "completion_rejected"]
+        self.assertEqual(len(guards), 1)
+        self.assertEqual(guards[0].data["required"], "relation_check")
+
+    def test_cli_accepts_min_steps_and_require_relation_check_flags(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args(["--kb-root", str(self.kb_root), "-q", "関係は？", "--min-steps", "3", "--require-relation-check"])
+        self.assertEqual(args.min_steps, 3)
+        self.assertTrue(args.require_relation_check)
+
 
 if __name__ == "__main__":
     unittest.main()

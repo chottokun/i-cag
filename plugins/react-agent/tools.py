@@ -136,6 +136,14 @@ class OkfKbToolkit:
         raw = str(concept.get("claim") or "").strip() or str(concept.get("description") or "").strip()
         return self._select.extract_first_sentence(raw, max_chars=120)
 
+    def _format_link_lines(self, links: dict[str, list[str]]) -> list[str]:
+        link_lines: list[str] = []
+        for etype in self._okf.ALL_EDGE_TYPES:
+            dsts = links.get(etype, [])
+            if dsts:
+                link_lines.append(f"- {etype}: {', '.join(dsts)}")
+        return link_lines
+
     def _neighbor_ids(self, cid: str) -> list[str]:
         links = self._links_by_src.get(cid, {})
         ordered: list[str] = []
@@ -236,6 +244,9 @@ class OkfKbToolkit:
                 card_format="compact",
                 neighbor_ids=self._neighbor_ids(cid),
             )
+            link_lines = self._format_link_lines(links)
+            if link_lines:
+                text += "\n\n### 関連リンク\n" + "\n".join(link_lines)
             return ToolResult(
                 content=text,
                 summary=f"取得完了: {concept['title']} ({cid})",
@@ -278,11 +289,7 @@ class OkfKbToolkit:
             body_text = body_text[: self.max_concept_chars].rstrip() + "\n…（以下省略）"
             truncated = True
 
-        link_lines: list[str] = []
-        for etype in self._okf.ALL_EDGE_TYPES:
-            dsts = links.get(etype, [])
-            if dsts:
-                link_lines.append(f"- {etype}: {', '.join(dsts)}")
+        link_lines = self._format_link_lines(links)
         if link_lines:
             body_text += "\n\n### 関連リンク\n" + "\n".join(link_lines)
 
@@ -361,6 +368,109 @@ class OkfKbToolkit:
             },
         )
 
+    def follow_links(
+        self,
+        concept_id: str,
+        edge_types: list[str] | None = None,
+        hops: int = 1,
+    ) -> ToolResult:
+        """Follow explicit KB graph edges from ``concept_id`` (FTO/patent excluded via loaded graph)."""
+        cid = str(concept_id or "").strip()
+        if cid.endswith(".md"):
+            cid = cid[:-3]
+        max_hops = _clamp_int(hops, default=1, minimum=1, maximum=2)
+
+        allowed_all = set(self._okf.ALL_EDGE_TYPES)
+        if isinstance(edge_types, list) and edge_types:
+            active_types = [t for t in (str(x).strip() for x in edge_types) if t in allowed_all]
+        else:
+            active_types = list(self._okf.ALL_EDGE_TYPES)
+        # Preserve deterministic order and deduplicate
+        active_types = list(dict.fromkeys(active_types))
+
+        if not cid or cid not in self.concepts:
+            suggestions = self._suggest_similar_ids(cid)
+            hint = f" 近い候補: {', '.join(suggestions)}" if suggestions else ""
+            return ToolResult(
+                content=f"概念 '{cid}' は見つかりませんでした（または除外対象）。{hint}",
+                summary=f"未発見: {cid or '(empty)'}",
+                meta={"concept_id": cid, "found": False, "discovered_ids": [], "edges": []},
+            )
+
+        if not active_types:
+            return ToolResult(
+                content=f"有効な edge_types が指定されていません。利用可能: {', '.join(self._okf.ALL_EDGE_TYPES)}",
+                summary="無効な edge_types",
+                meta={"concept_id": cid, "found": True, "edge_types": [], "discovered_ids": [], "edges": []},
+            )
+
+        active_set = set(active_types)
+        adj: dict[str, list[tuple[str, str]]] = collections.defaultdict(list)
+        for edge in self.edges:
+            if edge["type"] in active_set and edge["src"] in self.concepts and edge["dst"] in self.concepts:
+                adj[edge["src"]].append((edge["dst"], edge["type"]))
+        for src in adj:
+            adj[src].sort()
+
+        visited_hop: dict[str, int] = {cid: 0}
+        queue: collections.deque[str] = collections.deque([cid])
+        edges_by_hop: dict[int, list[dict[str, str]]] = collections.defaultdict(list)
+        seen_edge: set[tuple[str, str, str]] = set()
+        discovered_ids: list[str] = []
+
+        while queue:
+            cur = queue.popleft()
+            cur_hop = visited_hop[cur]
+            if cur_hop >= max_hops:
+                continue
+            for dst, etype in adj.get(cur, []):
+                ekey = (cur, dst, etype)
+                if ekey not in seen_edge:
+                    seen_edge.add(ekey)
+                    edges_by_hop[cur_hop + 1].append({"src": cur, "dst": dst, "type": etype})
+                if dst not in visited_hop:
+                    visited_hop[dst] = cur_hop + 1
+                    discovered_ids.append(dst)
+                    queue.append(dst)
+
+        followed_edges = [e for dist in sorted(edges_by_hop) for e in edges_by_hop[dist]]
+        if not followed_edges:
+            return ToolResult(
+                content=f"概念 '{cid}' から指定エッジ ({', '.join(active_types)}) で {max_hops} hop 以内に辿れる関連概念はありません。",
+                summary=f"{cid}: 該当エッジ 0件",
+                meta={
+                    "concept_id": cid,
+                    "hops": max_hops,
+                    "edge_types": active_types,
+                    "discovered_ids": [],
+                    "edges": [],
+                    "found": True,
+                },
+            )
+
+        lines = [f"起点 '{cid}' からのエッジ追跡（hops={max_hops}, edge_types={', '.join(active_types)}）:"]
+        for dist in sorted(edges_by_hop):
+            lines.append(f"[hop {dist}]")
+            for edge in edges_by_hop[dist]:
+                dst = edge["dst"]
+                nc = self.concepts[dst]
+                summary_line = self._one_sentence_summary(nc)
+                prefix = f"- {edge['src']} -[{edge['type']}]-> {nc['title']} ({dst})"
+                lines.append(f"{prefix}: {summary_line}" if summary_line else prefix)
+
+        return ToolResult(
+            content="\n".join(lines),
+            summary=f"{len(followed_edges)}エッジ / {len(discovered_ids)}概念 ({_format_id_preview(discovered_ids)})",
+            meta={
+                "concept_id": cid,
+                "hops": max_hops,
+                "edge_types": active_types,
+                "found": True,
+                "discovered_ids": discovered_ids,
+                "edges": followed_edges,
+            },
+        )
+
     def register_tools(self, registry: ToolRegistry) -> None:
         registry.register(
             ToolSpec(
@@ -405,5 +515,32 @@ class OkfKbToolkit:
                     "required": ["concept_id"],
                 },
                 handler=lambda args: self.expand_links(str(args.get("concept_id") or ""), args.get("hops", 1)),
+            )
+        )
+        registry.register(
+            ToolSpec(
+                name="follow_links",
+                description=(
+                    "指定した概念 ID から知識グラフの明示エッジ（related / inline / related_in）を辿り、"
+                    "関係種別付きで関連概念と1文要約を返します（FTO/特許は除外）。"
+                ),
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "concept_id": {"type": "string", "description": "起点となる概念 ID"},
+                        "edge_types": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": ["related", "inline", "related_in"]},
+                            "description": "辿るエッジ種別（省略時は全種別）",
+                        },
+                        "hops": {"type": "integer", "description": "辿るホップ数（1〜2、既定 1）"},
+                    },
+                    "required": ["concept_id"],
+                },
+                handler=lambda args: self.follow_links(
+                    str(args.get("concept_id") or ""),
+                    args.get("edge_types") if isinstance(args.get("edge_types"), list) else None,
+                    args.get("hops", 1),
+                ),
             )
         )

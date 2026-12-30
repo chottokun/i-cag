@@ -22,19 +22,21 @@ DEFAULT_AGENT_SYSTEM_INSTRUCTIONS = """あなたは知識ベース（OKF-KB）�
   "thought": "次にその行動を選ぶ理由（簡潔な日本語1〜2文）",
   "action": "ツール名 または final",
   "action_input": { ... },
-  "final_answer": "action が final のときだけ根拠に基づく回答（関連する concept ID を括弧付きで引用）"
+  "final_answer": "action が final のときだけ根拠に基づく回答（機構・関係を説明し、関連する concept ID を括弧付きで引用。定義の羅列のみは禁止）"
 }
 
 ルール:
 - すでに実行した同じツール・同じ引数の呼び出しは繰り返さないこと。
-- 検索で候補が見つかったら get_concept や expand_links で根拠を確認し、十分揃ったら action="final" で回答すること。
-- 回答は日本語で簡潔かつ正確にまとめ、参照した概念 ID を明記すること。
+- 検索で候補が見つかったら get_concept（mode="full"）や follow_links / expand_links で関連エッジ・機構を確認し、概念同士の関係や因果を把握してから action="final" で回答すること。
+- 回答は日本語で簡潔かつ正確にまとめ、定義を並べるだけでなく仕組み・関係性・相互作用を説明し、参照した概念 ID を括弧付きで明記すること。
 """
 
 SYNTHESIS_SYSTEM_INSTRUCTIONS = """あなたは調査結果をまとめるアシスタントです。
 これまでに収集した観測結果のみを根拠として、ユーザーの質問に対する回答を日本語で簡潔かつ正確にまとめてください。
-観測結果に記載のない内容は推測せず「所蔵資料では確認できませんでした」と明記してください。
-参照した概念 ID があれば括弧付きで引用してください。"""
+必須要件:
+- 各概念の定義を並べるだけの回答は禁止です。必ず「仕組み・機構」「概念同士の関係性・因果・連携」「作用の違いや役割分担」を観測結果に沿って説明してください。
+- 参照した概念 ID はすべて括弧付き（例: `(kv-cache)`）で引用してください。
+- 観測結果に記載のない内容や未確認の因果は推測せず「所蔵資料では確認できませんでした」と明記してください。"""
 
 PARSE_RETRY_PROMPT = (
     "直前の出力は有効な JSON ではありませんでした。"
@@ -48,6 +50,8 @@ class AgentConfig:
     """Tuning and safety limits for ReactAgent."""
 
     max_steps: int = 4
+    min_steps: int = 0
+    require_relation_check: bool = False
     max_observation_chars: int = 1800
     max_scratchpad_chars: int = 6000
     step_max_tokens: int = 512
@@ -373,6 +377,7 @@ class ReactAgent:
         scratchpad: list[dict[str, Any]] = []
         seen_calls: set[tuple[str, str]] = set()
         visited_concepts: list[str] = []
+        relation_checked = False
         steps_executed = 0
         stop_reason = "max_steps_reached"
         final_answer_text: str | None = None
@@ -459,6 +464,55 @@ class ReactAgent:
             yield StepEvent(kind="thought_action", step=step, data=ta_data)
 
             if action == "final":
+                reject_reason = ""
+                reject_detail = ""
+                if self.config.min_steps > 0 and step < self.config.min_steps and step < max_steps:
+                    reject_reason = "min_steps"
+                    reject_detail = (
+                        f"最小ステップ数 min_steps={self.config.min_steps} 未達（現在 Step {step}）のため final を差し戻しました"
+                    )
+                elif self.config.require_relation_check and not relation_checked and step < max_steps:
+                    reject_reason = "relation_check"
+                    reject_detail = (
+                        "関連・機構の確認（follow_links / expand_links / get_concept(mode='full')）が未実施のため final を差し戻しました"
+                    )
+
+                if reject_reason:
+                    yield StepEvent(
+                        kind="guard",
+                        step=step,
+                        data={"reason": "completion_rejected", "required": reject_reason, "detail": reject_detail},
+                    )
+                    obs_msg = (
+                        f"{reject_detail}。"
+                        "get_concept(mode='full') や follow_links / expand_links で概念同士の機構・関係性を確認してから action='final' に進んでください。"
+                    )
+                    assistant_turn_json = json.dumps(
+                        {"thought": thought, "action": action, "action_input": action_input},
+                        ensure_ascii=False,
+                    )
+                    scratchpad.append(
+                        {
+                            "step": step,
+                            "thought": thought,
+                            "action": action,
+                            "action_input": action_input,
+                            "observation": obs_msg,
+                            "summary": f"完了差し戻し ({reject_reason})",
+                        }
+                    )
+                    conversation.append({"role": "assistant", "content": assistant_turn_json})
+                    conversation.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"[Observation Step {step}] {obs_msg}\n"
+                                f"残りステップ数: {max_steps - step}/{max_steps}。次の1ステップを JSON で出力してください。"
+                            ),
+                        }
+                    )
+                    continue
+
                 stop_reason = "completed"
                 if step_final_answer:
                     final_answer_text = step_final_answer
@@ -546,6 +600,8 @@ class ReactAgent:
                 truncated = True
 
             _record_visited(visited_concepts, tool_res.meta)
+            if action in ("follow_links", "expand_links") or (action == "get_concept" and tool_res.meta.get("mode") == "full"):
+                relation_checked = True
 
             yield StepEvent(
                 kind="observation",

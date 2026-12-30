@@ -68,6 +68,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--question", "-q", help="Question to investigate (alternative to positional)")
     parser.add_argument("--kb-root", default=os.environ.get("REACT_KB_ROOT", ""), help="Path to OKF-KB root directory")
     parser.add_argument("--max-steps", type=int, default=4, help="Maximum ReACT reasoning steps (default: 4)")
+    parser.add_argument("--min-steps", type=int, default=0, help="Minimum steps before accepting action='final' (default: 0)")
+    parser.add_argument(
+        "--require-relation-check",
+        action="store_true",
+        help="Require at least one follow_links / expand_links / get_concept(full) call before accepting action='final'",
+    )
     parser.add_argument(
         "--llama-url",
         default=os.environ.get("REACT_LLAMA_URL", "http://127.0.0.1:8086"),
@@ -124,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     cfg_kwargs: dict[str, object] = {
         "max_steps": args.max_steps,
+        "min_steps": args.min_steps,
+        "require_relation_check": args.require_relation_check,
         "total_timeout_sec": args.timeout,
         "persona_text": persona_text,
     }

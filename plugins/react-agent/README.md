@@ -9,7 +9,7 @@ Core `pyproject.toml` runtime dependencies and `src/cag_gateway/` are unchanged.
 | Module | Purpose |
 | --- | --- |
 | [`events.py`](events.py) | `StepEvent` schema, user/debug Japanese formatters, `ConsoleEventRenderer` (immediate `flush=True`), and `JsonlTraceWriter`. |
-| [`tools.py`](tools.py) | `ToolRegistry`, `ToolSpec`, `ToolResult`, and `OkfKbToolkit` (`search_kb`, `get_concept`, `expand_links`) reusing [`plugins/knowledge-shelf`](../knowledge-shelf/). FTO/patent concepts are excluded by default (`exclude_fto=True`). |
+| [`tools.py`](tools.py) | `ToolRegistry`, `ToolSpec`, `ToolResult`, and `OkfKbToolkit` (`search_kb`, `get_concept`, `expand_links`, `follow_links`) reusing [`plugins/knowledge-shelf`](../knowledge-shelf/). FTO/patent concepts are excluded by default (`exclude_fto=True`). |
 | [`llm.py`](llm.py) | `LLMClient` protocol, JSON Schema `response_format` builder, and `LlamaHttpClient` (defaults to `slot=1`, `cache_prompt=True` on `slot != 0` for prefix reuse without touching `chat_slot=0`, and `reasoning_content` / `finish_reason` capture). |
 | [`agent.py`](agent.py) | `ReactAgent` (`run_iter` / `run`), append-only prefix-stable history for KV cache reuse, JSON recovery & 1-shot retry, `reasoning_content` fallback + auto token-budget bump under `--thinking`, duplicate-action/unknown-tool guards, scratchpad compaction, and synthesis fallback. |
 | [`cli.py`](cli.py) | Standalone CLI runner supporting normal live output, `--debug` diagnostics, `--trace-out` JSONL logging, `--request-timeout`, `--timeout`, `--step-max-tokens`, and `--no-cache-prompt`. |
@@ -21,7 +21,7 @@ Core `pyproject.toml` runtime dependencies and `src/cag_gateway/` are unchanged.
 - `step_start`: step counter start
 - `thought_action`: emitted immediately after each LLM inference (`thought`, `action`, `action_input`, `elapsed_ms`, `prompt_n`, `predicted_n`, `parse_mode`, `finish_reason`, `reasoning_content`, `raw_output`)
 - `observation`: emitted immediately after each tool call (`summary`, `content`, `chars`, `truncated`, `elapsed_ms`, `meta`)
-- `guard`: `duplicate_action`, `parse_retry`, `parse_error`, `thinking_truncated`, `unknown_tool`, `budget_trimmed`, `timeout`
+- `guard`: `duplicate_action`, `completion_rejected`, `parse_retry`, `parse_error`, `thinking_truncated`, `unknown_tool`, `budget_trimmed`, `timeout`
 - `final_answer`: final grounded answer, `citations`, `visited_concepts`, `stop_reason`, `total_steps`, `total_ms`
 
 ## CLI Usage
