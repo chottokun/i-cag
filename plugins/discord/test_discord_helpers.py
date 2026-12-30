@@ -525,6 +525,65 @@ class TestLoreDeepMode(unittest.TestCase):
             res_nokb = engine.handle_query("!map Center Hub", "Alice", 1, 10, True)
             self.assertEqual(res_nokb["mode"], "map_not_configured")
 
+    def test_lore_engine_concepts_reply_only_and_footer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            kb = root / "kb-test"
+            concepts = kb / "concepts"
+            concepts.mkdir(parents=True)
+            (concepts / "center.md").write_text(
+                "---\ntitle: Center Hub\ndescription: Hidden desc.\ntags: [strand/core]\n---\n\n"
+                "## 主張\n主張。\n\n## 関連概念\n- [leaf-1](leaf-1.md)\n",
+                encoding="utf-8",
+            )
+            (concepts / "leaf-1.md").write_text(
+                "---\ntitle: Leaf One\ndescription: Hidden leaf.\n---\n\n## 主張\n主張。\n",
+                encoding="utf-8",
+            )
+            engine, _cfg = self._create_synthetic_kb_and_engine(tmpdir, with_deep_kb=True, deep_mode="map")
+            engine.deep_kb_roots = [kb]
+            engine._deep_toolkits = None
+
+            # parse_concepts_command
+            self.assertEqual(lore_bot.parse_concepts_command("!concepts Center Hub"), (True, "Center Hub"))
+            self.assertEqual(lore_bot.parse_concepts_command("!concept Center Hub"), (True, "Center Hub"))
+            self.assertEqual(lore_bot.parse_concepts_command("/concepts Center Hub"), (True, "Center Hub"))
+            self.assertEqual(lore_bot.parse_concepts_command("！概念 Center Hub"), (True, "Center Hub"))
+            self.assertEqual(lore_bot.parse_concepts_command("!concepts"), (True, ""))
+            self.assertEqual(lore_bot.parse_concepts_command("!conceptsmith"), (False, "!conceptsmith"))
+
+            # !concepts + keyword returns concept names only
+            r_con = engine.handle_query("!concepts Center Hub", "Alice", 1, 10, True)
+            self.assertEqual(r_con["mode"], "concepts_list")
+            self.assertIn("**📚 関連概念:", r_con["reply"])
+            self.assertIn("Center Hub", r_con["reply"])
+            self.assertIn("Leaf One", r_con["reply"])
+            self.assertNotIn("Hidden desc.", r_con["reply"])
+            self.assertNotIn("→", r_con["reply"])
+            self.assertIsNone(r_con["attachment"])
+
+            # Reply command-only applies to replied_query (with footer stripped safely)
+            replied = "Center Hub" + lore_bot.COMMAND_HELP_FOOTER
+            r_rep_con = engine.handle_query("!concepts", "Alice", 1, 10, True, replied_query=replied)
+            self.assertEqual(r_rep_con["mode"], "concepts_list")
+            self.assertIn("Center Hub", r_rep_con["reply"])
+
+            r_rep_map = engine.handle_query("!map", "Alice", 1, 10, True, replied_query=replied)
+            self.assertEqual(r_rep_map["mode"], "relation_map")
+
+            r_rep_deep = engine.handle_query("!deep", "Alice", 1, 10, True, replied_query=replied)
+            self.assertEqual(r_rep_deep["mode"], "deep_graph_map")
+
+            # Empty !concepts without replied_query -> usage
+            self.assertEqual(engine.handle_query("!concepts", "Alice", 1, 10, True)["mode"], "concepts_usage")
+
+            # Command help footer stripped cleanly
+            self.assertEqual(lore_bot.strip_command_footer("本文" + lore_bot.COMMAND_HELP_FOOTER), "本文")
+
+            # !concepts without configured KB returns not_configured
+            engine.deep_kb_roots = []
+            self.assertEqual(engine.handle_query("!concepts Center Hub", "Alice", 1, 10, True)["mode"], "concepts_not_configured")
+
 
 if __name__ == "__main__":
     unittest.main()

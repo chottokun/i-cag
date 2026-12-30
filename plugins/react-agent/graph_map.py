@@ -102,6 +102,7 @@ class GraphMapResult:
     strand_counts: tuple[tuple[str, int], ...] = ()
     compact_card: str = ""
     relation_card: str = ""
+    concepts_card: str = ""
     thread_title: str = ""
     thread_chunks: tuple[str, ...] = ()
     attachment_filename: str = ""
@@ -739,6 +740,46 @@ def format_relation_map_card(
     return text[: max(0, max_chars - 1)].rstrip() + "…"
 
 
+def format_concepts_card(
+    *,
+    question: str,
+    center_nodes: list[GraphMapNode],
+    periphery_nodes: list[GraphMapNode],
+    total_nodes_found: int,
+    elapsed_ms: float,
+    max_chars: int = COMPACT_CARD_MAX_CHARS,
+    kb_name: str = "",
+) -> str:
+    """Format a concept-names-only Discord card for ``!concepts`` (no descriptions, no relations)."""
+    title_q = _clip_text(question, 60)
+    shown_nodes = len(center_nodes) + len(periphery_nodes)
+    kb_suffix = f" / kb={kb_name}" if kb_name else ""
+    footer = f"⏱ `concepts_list`{kb_suffix} / nodes={shown_nodes}/{total_nodes_found} / {elapsed_ms:.1f}ms"
+    if not center_nodes and not periphery_nodes:
+        empty_card = f"**📚 関連概念: `{title_q}`**\n該当する概念は見つかりませんでした。\n{footer}"
+        return _clip_text(empty_card, max_chars)
+
+    lines: list[str] = [f"**📚 関連概念: `{title_q}`**", ""]
+    if center_nodes:
+        center_names = " · ".join(_short_title(n.title) for n in center_nodes)
+        lines.append(f"**🎯 中心（{len(center_nodes)} 件）**: {center_names}")
+    if periphery_nodes:
+        periph_names = " · ".join(_short_title(n.title) for n in periphery_nodes)
+        omitted = max(0, total_nodes_found - shown_nodes)
+        if omitted > 0:
+            periph_names += f"（ほか {omitted} 概念）"
+        lines.append(
+            f"**🌐 周辺（{len(periphery_nodes)} / {max(len(periphery_nodes), max(0, total_nodes_found - len(center_nodes)))} 件）**"
+        )
+        lines.append(periph_names)
+    lines.append("")
+    lines.append(footer)
+    text = "\n".join(lines)
+    if len(text) <= max_chars:
+        return text
+    return text[: max(0, max_chars - 1)].rstrip() + "…"
+
+
 def _pack_lines_into_chunks(header: str, lines: list[str], max_chars: int = THREAD_CHUNK_MAX_CHARS) -> list[str]:
     if not lines:
         return []
@@ -1035,6 +1076,14 @@ def _empty_result(
         elapsed_ms=elapsed_ms,
         kb_name=resolved_kb_name if not below_threshold else "",
     )
+    concepts_card = format_concepts_card(
+        question=question or "（空の質問）",
+        center_nodes=[],
+        periphery_nodes=[],
+        total_nodes_found=0,
+        elapsed_ms=elapsed_ms,
+        kb_name=resolved_kb_name if not below_threshold else "",
+    )
     return GraphMapResult(
         question=question,
         seed_ids=[],
@@ -1052,6 +1101,7 @@ def _empty_result(
         ranking_mode="bm25",
         compact_card=compact,
         relation_card=relation_card,
+        concepts_card=concepts_card,
         thread_title="",
         thread_chunks=(),
         attachment_filename="",
@@ -1268,6 +1318,15 @@ def _build_graph_map_from_seeds(
         concepts=toolkit.concepts,
         kb_name=resolved_kb_name,
     )
+    concepts_card = format_concepts_card(
+        question=cleaned,
+        center_nodes=center_nodes,
+        periphery_nodes=periphery_nodes,
+        total_nodes_found=total_nodes_found,
+        elapsed_ms=elapsed_ms,
+        max_chars=compact_max_chars,
+        kb_name=resolved_kb_name,
+    )
     thread_title = _clip_text(f"📚 詳細マップ: {cleaned}", 95)
     thread_chunks = format_detail_chunks(
         concepts=toolkit.concepts,
@@ -1317,6 +1376,7 @@ def _build_graph_map_from_seeds(
         strand_counts=strand_counts,
         compact_card=compact_card,
         relation_card=relation_card,
+        concepts_card=concepts_card,
         thread_title=thread_title,
         thread_chunks=tuple(thread_chunks),
         attachment_filename=attachment_filename,

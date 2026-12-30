@@ -75,9 +75,17 @@ DEEP_NOT_CONFIGURED_REPLY = "詳細調査モード（!deep）は現在設定さ�
 DEEP_EMPTY_QUERY_REPLY = "調査したい内容を指定してください（例: `!deep KVキャッシュの仕組み`）。"
 MAP_NOT_CONFIGURED_REPLY = "関係マップモード（!map）は現在設定されていません。LORE_DEEP_KB_ROOT を設定してください。"
 MAP_EMPTY_QUERY_REPLY = "関係マップを表示したい内容を指定してください（例: `!map KVキャッシュ`）。"
+CONCEPTS_NOT_CONFIGURED_REPLY = "概念一覧モード（!concepts）は現在設定されていません。LORE_DEEP_KB_ROOT を設定してください。"
+CONCEPTS_EMPTY_QUERY_REPLY = "概念一覧を表示したい内容を指定してください（例: `!concepts KVキャッシュ`）。"
+COMMAND_FOOTER_MARKER = "\n\n---\n💡"
+COMMAND_HELP_FOOTER = (
+    "\n\n---\n💡 表示切替（このメッセージへの返信 or キーワード指定）: "
+    "`!deep`（中心＋周辺上位10） / `!map`（関係上位10） / `!concepts`（概念名のみ）"
+)
 
 DEEP_COMMAND_RE = re.compile(r"^(?:[!！/]deep|[!！]調査)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 MAP_COMMAND_RE = re.compile(r"^(?:[!！/]map|[!！]関係)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+CONCEPTS_COMMAND_RE = re.compile(r"^(?:[!！/]concepts?|[!！]概念)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 
 IPC_PREFIX = "__LORE_IPC__"
 
@@ -213,6 +221,27 @@ def parse_map_command(content: str) -> tuple[bool, str]:
     if match is None:
         return False, cleaned
     return True, (match.group(1) or "").strip()
+
+
+def parse_concepts_command(content: str) -> tuple[bool, str]:
+    """Detect concept-list commands (`!concepts`, `/concepts`, `!concept`, `!概念`).
+
+    Returns ``(is_concepts, query)``.
+    """
+    cleaned = (content or "").strip()
+    match = CONCEPTS_COMMAND_RE.match(cleaned)
+    if match is None:
+        return False, cleaned
+    return True, (match.group(1) or "").strip()
+
+
+def strip_command_footer(text: str) -> str:
+    """Strip the appended command-help footer so replies never reuse it as a query."""
+    cleaned = (text or "").strip()
+    idx = cleaned.find(COMMAND_FOOTER_MARKER)
+    if idx != -1:
+        cleaned = cleaned[:idx].strip()
+    return cleaned
 
 
 def _load_react_agent_package() -> dict[str, types.ModuleType]:
@@ -1072,6 +1101,123 @@ class LoreEngine:
         with self._deep_lock:
             return self._run_map_unlocked(query)
 
+    def _run_concepts_unlocked(self, query: str) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        mods = _load_react_agent_package()
+        gm_mod = mods["react_agent.graph_map"]
+
+        toolkits = self._ensure_deep_toolkits()
+        gm_cfg = gm_mod.GraphMapConfig(
+            seed_top_k=self.deep_map_seeds,
+            hops=self.deep_map_hops,
+            max_nodes=self.deep_map_max_nodes,
+            max_edges=self.deep_map_max_edges,
+            min_seed_score=self.deep_map_min_score,
+            min_seed_coverage=self.deep_map_min_coverage,
+        )
+        if len(toolkits) > 1 and hasattr(gm_mod, "build_multi_kb_graph_map"):
+            gm_result = gm_mod.build_multi_kb_graph_map(toolkits, query, gm_cfg)
+        else:
+            only_tk = next(iter(toolkits.values()))
+            gm_result = gm_mod.build_graph_map(only_tk, query, gm_cfg)
+
+        if self.deep_trace_file is not None:
+            self.deep_trace_file.parent.mkdir(parents=True, exist_ok=True)
+            with self.deep_trace_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(gm_result.to_dict(), ensure_ascii=False) + "\n")
+
+        if getattr(gm_result, "below_threshold", False) or not gm_result.seed_ids:
+            logger.info(
+                "Concepts list below threshold: top_score=%.3f top_cov=%.3f latency=%.3fs query=%s",
+                getattr(gm_result, "top_seed_score", 0.0),
+                getattr(gm_result, "top_seed_coverage", 0.0),
+                time.perf_counter() - t0,
+                query[:80],
+            )
+            return {
+                "mode": "concepts_list",
+                "topic": None,
+                "kb": None,
+                "reply": OUT_OF_KNOWLEDGE_REPLY,
+                "reply_chunks": [OUT_OF_KNOWLEDGE_REPLY],
+                "citations": [],
+                "visited_concepts": [],
+                "stop_reason": "below_threshold",
+                "total_steps": 1,
+                "progress_delivered": False,
+                "slot_erased": None,
+                "latency_s": round(time.perf_counter() - t0, 3),
+                "attachment": None,
+                "thread_title": "",
+                "thread_chunks": [],
+            }
+
+        reply = gm_result.concepts_card.strip() or OUT_OF_KNOWLEDGE_REPLY
+        reply_chunks = gm_mod.split_card_messages(reply, max_chars=1900, max_messages=2)
+        logger.info(
+            "Concepts list reply: kb=%s seeds=%s nodes=%s/%s card_chars=%s latency=%.3fs",
+            getattr(gm_result, "kb_name", ""),
+            gm_result.seed_ids,
+            len(gm_result.citations),
+            gm_result.total_nodes_found,
+            len(reply),
+            time.perf_counter() - t0,
+        )
+        return {
+            "mode": "concepts_list",
+            "topic": None,
+            "kb": getattr(gm_result, "kb_name", "") or None,
+            "reply": reply,
+            "reply_chunks": reply_chunks,
+            "citations": gm_result.citations,
+            "visited_concepts": gm_result.citations,
+            "stop_reason": "concepts_list",
+            "total_steps": 1,
+            "progress_delivered": False,
+            "slot_erased": None,
+            "latency_s": round(time.perf_counter() - t0, 3),
+            "attachment": None,
+            "thread_title": "",
+            "thread_chunks": [],
+        }
+
+    def _handle_concepts_query(
+        self,
+        query: str,
+        *,
+        author: str,
+        author_id: int,
+        channel_id: int,
+    ) -> dict[str, Any]:
+        if not query:
+            return {
+                "mode": "concepts_usage",
+                "topic": None,
+                "reply": CONCEPTS_EMPTY_QUERY_REPLY,
+                "citations": [],
+                "progress_delivered": False,
+                "slot_erased": None,
+            }
+        if not self.deep_kb_roots:
+            return {
+                "mode": "concepts_not_configured",
+                "topic": None,
+                "reply": CONCEPTS_NOT_CONFIGURED_REPLY,
+                "citations": [],
+                "progress_delivered": False,
+                "slot_erased": None,
+            }
+
+        logger.info(
+            "Processing concepts list turn from %s (%s) ch=%s: %s",
+            author,
+            author_id,
+            channel_id,
+            query[:80],
+        )
+        with self._deep_lock:
+            return self._run_concepts_unlocked(query)
+
     def _handle_deep_query(
         self,
         query: str,
@@ -1133,6 +1279,7 @@ class LoreEngine:
         author_id: int,
         channel_id: int,
         mentioned: bool,
+        replied_query: str = "",
         *,
         on_progress: Callable[[dict[str, str]], None] | None = None,
     ) -> dict[str, Any]:
@@ -1146,10 +1293,21 @@ class LoreEngine:
                 "slot_erased": None,
             }
 
+        fallback_query = strip_command_footer(replied_query)
+
+        is_concepts, concepts_query = parse_concepts_command(cleaned)
+        if is_concepts:
+            return self._handle_concepts_query(
+                concepts_query or fallback_query,
+                author=author,
+                author_id=author_id,
+                channel_id=channel_id,
+            )
+
         is_map, map_query = parse_map_command(cleaned)
         if is_map:
             return self._handle_map_query(
-                map_query,
+                map_query or fallback_query,
                 author=author,
                 author_id=author_id,
                 channel_id=channel_id,
@@ -1158,7 +1316,7 @@ class LoreEngine:
         is_deep, deep_query, debug_override = parse_deep_command(cleaned)
         if is_deep:
             return self._handle_deep_query(
-                deep_query,
+                deep_query or fallback_query,
                 author=author,
                 author_id=author_id,
                 channel_id=channel_id,
@@ -1254,7 +1412,7 @@ class LoreEngine:
             return {
                 "mode": "shelf_answer",
                 "topic": topic,
-                "reply": answer,
+                "reply": answer + COMMAND_HELP_FOOTER,
                 "citations": cids,
                 "slot_erased": lib.get("slot_erased"),
                 "temp_snap_deleted": lib.get("temp_snap_deleted"),
@@ -1339,6 +1497,38 @@ def emit(obj):
 def strip_bot_mention(content, bot_id):
     cleaned = re.sub(rf"<@!?{bot_id}>", "", content)
     return re.sub(r"\s+", " ", cleaned).strip()
+
+async def resolve_replied_query(message, bot_id):
+    ref = getattr(message, "reference", None)
+    if ref is None:
+        return ""
+    ref_msg = getattr(ref, "resolved", None)
+    if ref_msg is None or not hasattr(ref_msg, "author"):
+        ref_id = getattr(ref, "message_id", None)
+        fetch_fn = getattr(message.channel, "fetch_message", None)
+        if ref_id and fetch_fn is not None:
+            try:
+                ref_msg = await fetch_fn(ref_id)
+            except Exception:
+                ref_msg = None
+    if ref_msg is None or not hasattr(ref_msg, "author"):
+        return ""
+    # If replying to the bot's own reply, step one hop back to recover the original user query.
+    if getattr(ref_msg.author, "id", None) == bot_id:
+        parent_ref = getattr(ref_msg, "reference", None)
+        parent_msg = getattr(parent_ref, "resolved", None) if parent_ref is not None else None
+        if (parent_msg is None or not hasattr(parent_msg, "author")) and parent_ref is not None:
+            p_id = getattr(parent_ref, "message_id", None)
+            fetch_fn = getattr(message.channel, "fetch_message", None)
+            if p_id and fetch_fn is not None:
+                try:
+                    parent_msg = await fetch_fn(p_id)
+                except Exception:
+                    parent_msg = None
+        if parent_msg is not None and hasattr(parent_msg, "content"):
+            ref_msg = parent_msg
+    raw = getattr(ref_msg, "content", "") or ""
+    return strip_bot_mention(raw, bot_id)
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -1427,6 +1617,7 @@ async def on_message(message):
 
     async with message.channel.typing():
         async with turn_lock:
+            replied_query = await resolve_replied_query(message, client.user.id)
             req_seq += 1
             rid = req_seq
             q = asyncio.Queue()
@@ -1440,6 +1631,7 @@ async def on_message(message):
                 "author_id": message.author.id,
                 "mentioned": mentioned,
                 "in_dedicated": in_dedicated,
+                "replied_query": replied_query,
                 "content": content,
             })
             progress_msg = None
@@ -1593,6 +1785,23 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
                     asyncio.run_coroutine_threadsafe(_apply_progress_op(op_dict), loop).result(timeout=30)
 
                 progress_delivered = False
+                replied_query = ""
+                ref = getattr(message, "reference", None)
+                if ref is not None:
+                    ref_msg = getattr(ref, "resolved", None)
+                    if (ref_msg is None or not hasattr(ref_msg, "author")) and getattr(ref, "message_id", None):
+                        with contextlib.suppress(Exception):
+                            ref_msg = await message.channel.fetch_message(ref.message_id)
+                    if ref_msg is not None and hasattr(ref_msg, "author"):
+                        if ref_msg.author.id == client.user.id and getattr(ref_msg, "reference", None) is not None:
+                            pref = ref_msg.reference
+                            pmsg = getattr(pref, "resolved", None)
+                            if (pmsg is None or not hasattr(pmsg, "author")) and getattr(pref, "message_id", None):
+                                with contextlib.suppress(Exception):
+                                    pmsg = await message.channel.fetch_message(pref.message_id)
+                            if pmsg is not None and hasattr(pmsg, "content"):
+                                ref_msg = pmsg
+                        replied_query = strip_bot_mention(getattr(ref_msg, "content", "") or "", client.user.id)
                 try:
                     res = await asyncio.to_thread(
                         engine.handle_query,
@@ -1601,6 +1810,7 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
                         message.author.id,
                         message.channel.id,
                         mentioned,
+                        replied_query,
                         on_progress=_on_progress,
                     )
                     reply = str(res["reply"]).strip()
@@ -1738,6 +1948,7 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
                     author_id=int(ev.get("author_id", 0)),
                     channel_id=int(ev.get("channel_id", 0)),
                     mentioned=bool(ev.get("mentioned", False)),
+                    replied_query=str(ev.get("replied_query") or ""),
                     on_progress=_send_progress,
                 )
                 reply = res["reply"]
