@@ -39,6 +39,8 @@ import sys
 import tempfile
 import threading
 import time
+import types
+from collections.abc import Callable
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -51,6 +53,9 @@ DEFAULT_GATEWAY_SNAPSHOT_DIR = "/snapshots"
 DEFAULT_DOCKER_PYTHON = "python3"
 DEFAULT_MAX_TOKENS = 220
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
+DEFAULT_DEEP_LLAMA_URL = "http://127.0.0.1:8086"
+DEFAULT_DEEP_LLAMA_SLOT = 1
+DEFAULT_DEEP_MAX_STEPS = 4
 
 GREETING_PATTERNS = [
     r"^(こんにちは|こんばんは|おはよう|おはようございます|はじめまして|お疲れ様|おつかれさま|よろしく)",
@@ -59,6 +64,10 @@ GREETING_PATTERNS = [
 OUT_OF_KNOWLEDGE_REPLY = "所蔵資料には記載がございません。確認できませんでした。"
 GREETING_REPLY = "こんにちは。お調べ司書でございます。所蔵資料に関することがございましたら、どうぞお尋ねください。"
 ERROR_FALLBACK_REPLY = "申し訳ございません。お調べ中にエラーが発生いたしました。少し待ってからもう一度お尋ねください。"
+DEEP_NOT_CONFIGURED_REPLY = "詳細調査モード（!deep）は現在設定されていません。LORE_DEEP_KB_ROOT を設定してください。"
+DEEP_EMPTY_QUERY_REPLY = "調査したい内容を指定してください（例: `!deep KVキャッシュの仕組み`）。"
+
+DEEP_COMMAND_RE = re.compile(r"^(?:[!！/]deep|[!！]調査)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 
 IPC_PREFIX = "__LORE_IPC__"
 
@@ -107,6 +116,147 @@ def parse_positive_int(raw: str, default: int, name: str = "value") -> int:
     if value <= 0:
         raise ValueError(f"{name} must be > 0, got {value}")
     return value
+
+
+def parse_non_negative_int(raw: str, default: int, name: str = "value") -> int:
+    """Parse an optional non-negative integer environment variable with a default."""
+    token = (raw or "").strip()
+    if not token:
+        return default
+    try:
+        value = int(token)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer for {name}: {token!r}") from exc
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0, got {value}")
+    return value
+
+
+def parse_bool_env(raw: str | None, default: bool = False) -> bool:
+    """Parse a boolean environment variable ('1'/'true'/'yes'/'on' vs '0'/'false'/'no'/'off')."""
+    if raw is None or not raw.strip():
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def parse_deep_command(content: str) -> tuple[bool, str, bool]:
+    """Detect opt-in deep research commands (`!deep`, `/deep`, `!調査`).
+
+    Supports an optional leading `--debug` flag right after the command.
+    Returns ``(is_deep, query, debug_override)``.
+    """
+    cleaned = (content or "").strip()
+    match = DEEP_COMMAND_RE.match(cleaned)
+    if match is None:
+        return False, cleaned, False
+    rest = (match.group(1) or "").strip()
+    debug_override = False
+    if rest == "--debug":
+        return True, "", True
+    if rest.startswith("--debug "):
+        debug_override = True
+        rest = rest[len("--debug ") :].strip()
+    return True, rest, debug_override
+
+
+def _load_react_agent_package() -> dict[str, types.ModuleType]:
+    """Load sibling ``plugins/react-agent`` modules via importlib without mutating sys.path."""
+    pkg_dir = ROOT.parent / "react-agent"
+    pkg_name = "react_agent"
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(pkg_dir)]  # type: ignore[attr-defined]
+        sys.modules[pkg_name] = pkg
+
+    module_map: dict[str, types.ModuleType] = {}
+    for mod_name, filename in (
+        (f"{pkg_name}._kb_loader", "_kb_loader.py"),
+        (f"{pkg_name}.events", "events.py"),
+        (f"{pkg_name}.tools", "tools.py"),
+        (f"{pkg_name}.llm", "llm.py"),
+        (f"{pkg_name}.agent", "agent.py"),
+    ):
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            module_map[mod_name] = existing
+            continue
+        mod_path = pkg_dir / filename
+        spec = importlib.util.spec_from_file_location(mod_name, str(mod_path))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Failed to load {mod_name} from {mod_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        module_map[mod_name] = mod
+    return module_map
+
+
+class DeepDisplaySession:
+    """Convert ReACT StepEvents into Discord display operations.
+
+    In edit-in-place mode (default), events accumulate into a single progress
+    message (`edit_or_send`) until reaching Discord's length limit, at which
+    point overflow is cleanly sent as follow-up messages.
+    In `post_per_step=True` mode, each event is sent as its own message(s).
+    """
+
+    def __init__(
+        self,
+        *,
+        post_per_step: bool = False,
+        debug: bool = False,
+        limit: int = 1900,
+    ) -> None:
+        self.post_per_step = post_per_step
+        self.debug = debug
+        self.limit = limit
+        self._buffer = ""
+        mods = _load_react_agent_package()
+        events_mod = mods["react_agent.events"]
+        self._format_fn = events_mod.format_event_debug if debug else events_mod.format_event_user
+
+    def consume_event(self, event: Any) -> list[dict[str, str]]:
+        text = str(self._format_fn(event) or "").strip()
+        if not text:
+            return []
+
+        if self.post_per_step:
+            return [{"op": "send", "text": chunk} for chunk in split_discord_message(text, limit=self.limit)]
+
+        if getattr(event, "kind", "") == "final_answer":
+            if not self._buffer:
+                chunks = split_discord_message(text, limit=self.limit)
+                if len(chunks) == 1:
+                    self._buffer = chunks[0]
+                    return [{"op": "edit_or_send", "text": chunks[0]}]
+                return [{"op": "send", "text": chunk} for chunk in chunks]
+            combined = f"{self._buffer}\n\n{text}"
+            if len(combined) <= self.limit:
+                self._buffer = combined
+                return [{"op": "edit_or_send", "text": combined}]
+            return [{"op": "send", "text": chunk} for chunk in split_discord_message(text, limit=self.limit)]
+
+        if not self._buffer:
+            chunks = split_discord_message(text, limit=self.limit)
+            ops = [{"op": "send_new_progress", "text": c} for c in chunks[:-1]]
+            self._buffer = chunks[-1]
+            ops.append({"op": "edit_or_send", "text": self._buffer})
+            return ops
+
+        candidate = f"{self._buffer}\n{text}"
+        if len(candidate) <= self.limit:
+            self._buffer = candidate
+            return [{"op": "edit_or_send", "text": self._buffer}]
+
+        chunks = split_discord_message(text, limit=self.limit)
+        ops = [{"op": "send_new_progress", "text": c} for c in chunks]
+        self._buffer = chunks[-1]
+        return ops
 
 
 def is_greeting(text: str) -> bool:
@@ -182,6 +332,15 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
     pid_raw = source.get("LORE_PID_FILE", DEFAULT_PID_FILE).strip() or DEFAULT_PID_FILE
     lock_raw = source.get("LORE_SLOT_LOCK_FILE", DEFAULT_SLOT_LOCK_FILE).strip() or DEFAULT_SLOT_LOCK_FILE
 
+    deep_kb_raw = source.get("LORE_DEEP_KB_ROOT", "").strip() or source.get("REACT_KB_ROOT", "").strip()
+    deep_kb_root = pathlib.Path(deep_kb_raw).expanduser() if deep_kb_raw else None
+    deep_llama_url = (
+        source.get("LORE_DEEP_LLAMA_URL", "").strip() or source.get("REACT_LLAMA_URL", "").strip() or DEFAULT_DEEP_LLAMA_URL
+    ).rstrip("/")
+    deep_slot_raw = source.get("LORE_DEEP_LLAMA_SLOT", "").strip() or source.get("REACT_LLAMA_SLOT", "").strip()
+    deep_trace_raw = source.get("LORE_DEEP_TRACE_FILE", "").strip()
+    deep_trace_file = pathlib.Path(deep_trace_raw).expanduser() if deep_trace_raw else None
+
     return {
         "token_file": pathlib.Path(token_file_raw).expanduser(),
         "dedicated_channel_id": parse_optional_channel_id(source.get("LORE_CHANNEL_ID", "")),
@@ -203,6 +362,14 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
         ),
         "docker_container": source.get("LORE_DOCKER_CONTAINER", "").strip(),
         "docker_python": source.get("LORE_DOCKER_PYTHON", DEFAULT_DOCKER_PYTHON).strip() or DEFAULT_DOCKER_PYTHON,
+        "deep_kb_root": deep_kb_root,
+        "deep_llama_url": deep_llama_url,
+        "deep_llama_slot": parse_non_negative_int(deep_slot_raw, DEFAULT_DEEP_LLAMA_SLOT, "LORE_DEEP_LLAMA_SLOT"),
+        "deep_max_steps": parse_positive_int(source.get("LORE_DEEP_MAX_STEPS", ""), DEFAULT_DEEP_MAX_STEPS, "LORE_DEEP_MAX_STEPS"),
+        "deep_enable_thinking": parse_bool_env(source.get("LORE_DEEP_ENABLE_THINKING"), default=False),
+        "deep_debug": parse_bool_env(source.get("LORE_DEEP_DEBUG"), default=False),
+        "deep_post_per_step": parse_bool_env(source.get("LORE_DEEP_POST_PER_STEP"), default=False),
+        "deep_trace_file": deep_trace_file,
     }
 
 
@@ -472,13 +639,166 @@ class LoreEngine:
         self.gateway_container: str = cfg["gateway_container"]
         self.gateway_snapshot_dir: str = cfg["gateway_snapshot_dir"]
         self.max_tokens: int = cfg["max_tokens"]
+        self.timeout_seconds: int = int(cfg.get("timeout_seconds", DEFAULT_REQUEST_TIMEOUT_SECONDS))
+        self.deep_kb_root: pathlib.Path | None = cfg.get("deep_kb_root")
+        self.deep_llama_url: str = str(cfg.get("deep_llama_url") or DEFAULT_DEEP_LLAMA_URL).rstrip("/")
+        self.deep_llama_slot: int = int(cfg.get("deep_llama_slot", DEFAULT_DEEP_LLAMA_SLOT))
+        self.deep_max_steps: int = int(cfg.get("deep_max_steps", DEFAULT_DEEP_MAX_STEPS))
+        self.deep_enable_thinking: bool = bool(cfg.get("deep_enable_thinking", False))
+        self.deep_debug: bool = bool(cfg.get("deep_debug", False))
+        self.deep_post_per_step: bool = bool(cfg.get("deep_post_per_step", False))
+        deep_trace_raw = cfg.get("deep_trace_file")
+        self.deep_trace_file: pathlib.Path | None = pathlib.Path(deep_trace_raw).expanduser() if deep_trace_raw else None
+        self._deep_toolkit: Any = None
+        self._deep_registry: Any = None
+        self._deep_lock = threading.Lock()
         self._lock = threading.Lock()
         logger.info(
-            "LoreEngine initialized: %s shelf topics from %s (shelf_dir=%s)",
+            "LoreEngine initialized: %s shelf topics from %s (shelf_dir=%s, deep_kb=%s, deep_slot=%s)",
             len(self.items_by_topic),
             self.manifest_path,
             self.shelf_dir,
+            self.deep_kb_root or "-",
+            self.deep_llama_slot,
         )
+
+    def _ensure_deep_toolkit(self) -> tuple[Any, Any]:
+        if self._deep_toolkit is not None and self._deep_registry is not None:
+            return self._deep_toolkit, self._deep_registry
+        assert self.deep_kb_root is not None
+        mods = _load_react_agent_package()
+        tools_mod = mods["react_agent.tools"]
+        toolkit = tools_mod.OkfKbToolkit(self.deep_kb_root, exclude_fto=True)
+        registry = tools_mod.ToolRegistry()
+        toolkit.register_tools(registry)
+        self._deep_toolkit = toolkit
+        self._deep_registry = registry
+        return toolkit, registry
+
+    def _run_deep_agent_unlocked(
+        self,
+        query: str,
+        *,
+        debug_enabled: bool,
+        on_progress: Callable[[dict[str, str]], None] | None,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        mods = _load_react_agent_package()
+        agent_mod = mods["react_agent.agent"]
+        events_mod = mods["react_agent.events"]
+        llm_mod = mods["react_agent.llm"]
+
+        toolkit, registry = self._ensure_deep_toolkit()
+        llm_client = llm_mod.LlamaHttpClient(
+            base_url=self.deep_llama_url,
+            slot=self.deep_llama_slot,
+            enable_thinking=self.deep_enable_thinking,
+            timeout_sec=float(self.timeout_seconds),
+        )
+        react_agent = agent_mod.ReactAgent(
+            llm_client,
+            registry,
+            agent_mod.AgentConfig(
+                max_steps=self.deep_max_steps,
+                total_timeout_sec=float(self.timeout_seconds),
+                persona_text=self.persona_text,
+            ),
+            kb_concept_count=toolkit.concept_count,
+        )
+        display = DeepDisplaySession(post_per_step=self.deep_post_per_step, debug=debug_enabled)
+        delivered = False
+
+        def _emit(event: Any) -> None:
+            nonlocal delivered
+            if on_progress is not None:
+                for op in display.consume_event(event):
+                    on_progress(op)
+                    delivered = True
+
+        if self.deep_trace_file is not None:
+            with events_mod.JsonlTraceWriter(self.deep_trace_file) as writer:
+
+                def _emit_with_trace(event: Any) -> None:
+                    _emit(event)
+                    writer(event)
+
+                result = react_agent.run(query, on_event=_emit_with_trace)
+        else:
+            result = react_agent.run(query, on_event=_emit)
+
+        logger.info(
+            "Deep reply: steps=%s stop=%s citations=%s latency=%.2fs slot=%s debug=%s",
+            result.total_steps,
+            result.stop_reason,
+            result.citations,
+            time.perf_counter() - t0,
+            self.deep_llama_slot,
+            debug_enabled,
+        )
+        return {
+            "mode": "deep_answer",
+            "topic": None,
+            "reply": result.answer.strip() or OUT_OF_KNOWLEDGE_REPLY,
+            "citations": result.citations,
+            "visited_concepts": result.visited_concepts,
+            "stop_reason": result.stop_reason,
+            "total_steps": result.total_steps,
+            "progress_delivered": delivered,
+            "slot_erased": None,
+            "latency_s": round(time.perf_counter() - t0, 3),
+        }
+
+    def _handle_deep_query(
+        self,
+        query: str,
+        *,
+        author: str,
+        author_id: int,
+        channel_id: int,
+        debug_override: bool,
+        on_progress: Callable[[dict[str, str]], None] | None,
+    ) -> dict[str, Any]:
+        if not query:
+            return {
+                "mode": "deep_usage",
+                "topic": None,
+                "reply": DEEP_EMPTY_QUERY_REPLY,
+                "citations": [],
+                "progress_delivered": False,
+                "slot_erased": None,
+            }
+        if self.deep_kb_root is None:
+            return {
+                "mode": "deep_not_configured",
+                "topic": None,
+                "reply": DEEP_NOT_CONFIGURED_REPLY,
+                "citations": [],
+                "progress_delivered": False,
+                "slot_erased": None,
+            }
+
+        debug_enabled = self.deep_debug or debug_override
+        logger.info(
+            "Processing deep turn from %s (%s) ch=%s slot=%s debug=%s: %s",
+            author,
+            author_id,
+            channel_id,
+            self.deep_llama_slot,
+            debug_enabled,
+            query[:80],
+        )
+
+        with self._deep_lock:
+            if self.deep_llama_slot == 0:
+                with self._lock:
+                    self.slot_lock_file.parent.mkdir(parents=True, exist_ok=True)
+                    with open(self.slot_lock_file, "a+", encoding="utf-8") as lock_fh:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                        try:
+                            return self._run_deep_agent_unlocked(query, debug_enabled=debug_enabled, on_progress=on_progress)
+                        finally:
+                            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            return self._run_deep_agent_unlocked(query, debug_enabled=debug_enabled, on_progress=on_progress)
 
     def handle_query(
         self,
@@ -487,6 +807,8 @@ class LoreEngine:
         author_id: int,
         channel_id: int,
         mentioned: bool,
+        *,
+        on_progress: Callable[[dict[str, str]], None] | None = None,
     ) -> dict[str, Any]:
         cleaned = content.strip()
         if not cleaned:
@@ -497,6 +819,17 @@ class LoreEngine:
                 "citations": [],
                 "slot_erased": None,
             }
+
+        is_deep, deep_query, debug_override = parse_deep_command(cleaned)
+        if is_deep:
+            return self._handle_deep_query(
+                deep_query,
+                author=author,
+                author_id=author_id,
+                channel_id=channel_id,
+                debug_override=debug_override,
+                on_progress=on_progress,
+            )
 
         if self._lock.locked():
             logger.info(
@@ -695,9 +1028,9 @@ def stdin_reader():
         rid = msg.get("id")
         loop = loop_ref["loop"]
         if rid is not None and loop is not None:
-            fut = pending.pop(rid, None)
-            if fut is not None and not fut.done():
-                loop.call_soon_threadsafe(fut.set_result, msg)
+            q = pending.get(rid)
+            if q is not None:
+                loop.call_soon_threadsafe(q.put_nowait, msg)
     log.info("Host stdin closed; exiting worker")
     os._exit(0)
 
@@ -760,9 +1093,8 @@ async def on_message(message):
         async with turn_lock:
             req_seq += 1
             rid = req_seq
-            loop = asyncio.get_running_loop()
-            fut = loop.create_future()
-            pending[rid] = fut
+            q = asyncio.Queue()
+            pending[rid] = q
             emit({
                 "type": "message",
                 "id": rid,
@@ -774,18 +1106,41 @@ async def on_message(message):
                 "in_dedicated": in_dedicated,
                 "content": content,
             })
+            progress_msg = None
+            resp = None
             try:
-                resp = await asyncio.wait_for(fut, timeout=TIMEOUT_SECONDS)
+                while True:
+                    frame = await asyncio.wait_for(q.get(), timeout=TIMEOUT_SECONDS)
+                    ftype = frame.get("type", "final")
+                    if ftype == "progress":
+                        op = frame.get("op")
+                        text = (frame.get("text") or "").strip()
+                        if not text:
+                            continue
+                        if op == "edit_or_send":
+                            if progress_msg is None:
+                                progress_msg = await message.channel.send(text)
+                            else:
+                                await progress_msg.edit(content=text)
+                        elif op == "send_new_progress":
+                            progress_msg = await message.channel.send(text)
+                        else:
+                            await message.channel.send(text)
+                        continue
+                    resp = frame
+                    break
             except asyncio.TimeoutError:
-                pending.pop(rid, None)
                 log.warning("Timed out waiting for host reply on req_id=%s", rid)
                 await message.channel.send("申し訳ございません。お調べがタイムアウトいたしました。")
                 return
+            finally:
+                pending.pop(rid, None)
 
-            reply = (resp.get("reply") or "").strip()
-            if reply:
-                for i in range(0, len(reply), 1900):
-                    await message.channel.send(reply[i:i+1900])
+            if resp is not None and not resp.get("progress_delivered"):
+                reply = (resp.get("reply") or "").strip()
+                if reply:
+                    for i in range(0, len(reply), 1900):
+                        await message.channel.send(reply[i:i+1900])
 
 threading.Thread(target=stdin_reader, daemon=True).start()
 client.run(TOKEN, log_handler=None)
@@ -845,6 +1200,29 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
 
         async with message.channel.typing():
             async with turn_lock:
+                loop = asyncio.get_running_loop()
+                progress_msg: discord.Message | None = None
+
+                async def _apply_progress_op(op_dict: dict[str, str]) -> None:
+                    nonlocal progress_msg
+                    op = op_dict.get("op")
+                    text = (op_dict.get("text") or "").strip()
+                    if not text:
+                        return
+                    if op == "edit_or_send":
+                        if progress_msg is None:
+                            progress_msg = await message.channel.send(text)
+                        else:
+                            await progress_msg.edit(content=text)
+                    elif op == "send_new_progress":
+                        progress_msg = await message.channel.send(text)
+                    else:
+                        await message.channel.send(text)
+
+                def _on_progress(op_dict: dict[str, str]) -> None:
+                    asyncio.run_coroutine_threadsafe(_apply_progress_op(op_dict), loop).result(timeout=30)
+
+                progress_delivered = False
                 try:
                     res = await asyncio.to_thread(
                         engine.handle_query,
@@ -853,21 +1231,25 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
                         message.author.id,
                         message.channel.id,
                         mentioned,
+                        on_progress=_on_progress,
                     )
                     reply = str(res["reply"]).strip()
+                    progress_delivered = bool(res.get("progress_delivered", False))
                     logger.info(
-                        "Delivered mode=%s topic=%s erased=%s reply=%s",
+                        "Delivered mode=%s topic=%s erased=%s progress_delivered=%s reply=%s",
                         res.get("mode"),
                         res.get("topic") or "-",
                         res.get("slot_erased"),
+                        progress_delivered,
                         reply[:60],
                     )
                 except Exception as exc:
                     logger.error("Error handling message: %s", exc, exc_info=True)
                     reply = ERROR_FALLBACK_REPLY
 
-                for chunk in split_discord_message(reply):
-                    await message.channel.send(chunk)
+                if not progress_delivered:
+                    for chunk in split_discord_message(reply):
+                        await message.channel.send(chunk)
 
     client.run(token, log_handler=None)
     return 0
@@ -967,6 +1349,11 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
             return
         if etype == "message":
             rid = ev["id"]
+
+            def _send_progress(op_dict: dict[str, str], _rid: Any = rid) -> None:
+                _send_to_worker({"id": _rid, "type": "progress", "op": op_dict["op"], "text": op_dict["text"]})
+
+            progress_delivered = False
             try:
                 res = engine.handle_query(
                     content=ev.get("content", ""),
@@ -974,20 +1361,23 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
                     author_id=int(ev.get("author_id", 0)),
                     channel_id=int(ev.get("channel_id", 0)),
                     mentioned=bool(ev.get("mentioned", False)),
+                    on_progress=_send_progress,
                 )
                 reply = res["reply"]
+                progress_delivered = bool(res.get("progress_delivered", False))
                 logger.info(
-                    "Delivered req_id=%s mode=%s topic=%s erased=%s reply=%s",
+                    "Delivered req_id=%s mode=%s topic=%s erased=%s progress_delivered=%s reply=%s",
                     rid,
                     res.get("mode"),
                     res.get("topic") or "-",
                     res.get("slot_erased"),
+                    progress_delivered,
                     reply[:60],
                 )
             except Exception as exc:
                 logger.error("Error handling req_id=%s: %s", rid, exc, exc_info=True)
                 reply = ERROR_FALLBACK_REPLY
-            _send_to_worker({"id": rid, "reply": reply})
+            _send_to_worker({"id": rid, "type": "final", "reply": reply, "progress_delivered": progress_delivered})
 
     try:
         for line in proc.stdout:

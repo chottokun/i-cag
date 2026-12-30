@@ -94,6 +94,22 @@ All IDs, paths, and endpoints are configured via environment variables. Placehol
 | `LORE_PID_FILE` | No | `./lore_bot.pid` | Path to the single-instance pidfile. |
 | `LORE_DOCKER_CONTAINER` | No | unset | Optional container name used to run a lightweight Discord IPC worker when `discord.py` is absent on the host. |
 | `LORE_DOCKER_PYTHON` | No | `python3` | Python executable path inside `LORE_DOCKER_CONTAINER`. |
+| `LORE_DEEP_KB_ROOT` | No | unset | Optional OKF-KB root directory enabling opt-in `!deep` / `/deep` / `!調査` multi-step ReACT mode via `plugins/react-agent` (falls back to `REACT_KB_ROOT`). |
+| `LORE_DEEP_LLAMA_URL` | No | `http://127.0.0.1:8086` | `llama-server` base URL for `!deep` mode (falls back to `REACT_LLAMA_URL`). |
+| `LORE_DEEP_LLAMA_SLOT` | No | `1` | Inference slot for `!deep` mode (`1` keeps `chat_slot=0` untouched; `0` acquires the shared `flock`). |
+| `LORE_DEEP_MAX_STEPS` | No | `4` | Maximum ReACT reasoning steps per `!deep` query. |
+| `LORE_DEEP_ENABLE_THINKING` | No | `0` | Enable model thinking mode (`enable_thinking=true`) during `!deep` runs. |
+| `LORE_DEEP_DEBUG` | No | `0` | Always show debug diagnostics (`ms`, tokens, raw JSON, observations) during `!deep` runs (`!deep --debug <質問>` overrides per turn). |
+| `LORE_DEEP_POST_PER_STEP` | No | `0` | `0` updates one progress message in place via `edit`; `1` posts each step as a separate message. |
+| `LORE_DEEP_TRACE_FILE` | No | unset | Optional JSONL file path to append `StepEvent` traces for `!deep` runs. |
+
+#### Opt-in Multi-Step Research (`!deep`)
+
+When `LORE_DEEP_KB_ROOT` is configured, prefixing a message to Lore with `!deep`, `/deep`, or `!調査` runs the multi-step ReACT agent (`plugins/react-agent`) and streams each reasoning step live to Discord:
+
+- `!deep KVキャッシュとPrefix Cacheの関係は？` — live edit-in-place progress (default)
+- `!deep --debug KVキャッシュの仕組み` — includes per-step latency, token counts, raw JSON preview, and observations
+- Normal messages without the prefix keep the unchanged fast single-shelf snapshot path.
 
 ## Running
 
