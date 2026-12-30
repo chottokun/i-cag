@@ -61,6 +61,8 @@ DEFAULT_DEEP_MAP_SEEDS = 3
 DEFAULT_DEEP_MAP_HOPS = 2
 DEFAULT_DEEP_MAP_MAX_NODES = 40
 DEFAULT_DEEP_MAP_MAX_EDGES = 60
+DEFAULT_DEEP_MAP_MIN_SCORE = 6.0
+DEFAULT_DEEP_MAP_MIN_COVERAGE = 0.30
 
 GREETING_PATTERNS = [
     r"^(こんにちは|こんばんは|おはよう|おはようございます|はじめまして|お疲れ様|おつかれさま|よろしく)",
@@ -135,6 +137,35 @@ def parse_non_negative_int(raw: str, default: int, name: str = "value") -> int:
     if value < 0:
         raise ValueError(f"{name} must be >= 0, got {value}")
     return value
+
+
+def parse_non_negative_float(raw: str, default: float, name: str = "value") -> float:
+    """Parse an optional non-negative float environment variable with a default."""
+    token = (raw or "").strip()
+    if not token:
+        return default
+    try:
+        value = float(token)
+    except ValueError as exc:
+        raise ValueError(f"Invalid float for {name}: {token!r}") from exc
+    if value < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {value}")
+    return value
+
+
+def parse_kb_roots_env(raw: str) -> list[pathlib.Path]:
+    """Parse one or more KB roots from a ``:``/``,``-delimited environment variable."""
+    roots: list[pathlib.Path] = []
+    seen: set[pathlib.Path] = set()
+    for part in (raw or "").replace(",", os.pathsep).split(os.pathsep):
+        token = part.strip()
+        if not token:
+            continue
+        path = pathlib.Path(token).expanduser()
+        if path not in seen:
+            seen.add(path)
+            roots.append(path)
+    return roots
 
 
 def parse_bool_env(raw: str | None, default: bool = False) -> bool:
@@ -338,8 +369,10 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
     pid_raw = source.get("LORE_PID_FILE", DEFAULT_PID_FILE).strip() or DEFAULT_PID_FILE
     lock_raw = source.get("LORE_SLOT_LOCK_FILE", DEFAULT_SLOT_LOCK_FILE).strip() or DEFAULT_SLOT_LOCK_FILE
 
+    deep_kb_roots_raw = source.get("LORE_DEEP_KB_ROOTS", "").strip()
     deep_kb_raw = source.get("LORE_DEEP_KB_ROOT", "").strip() or source.get("REACT_KB_ROOT", "").strip()
-    deep_kb_root = pathlib.Path(deep_kb_raw).expanduser() if deep_kb_raw else None
+    deep_kb_roots = parse_kb_roots_env(deep_kb_roots_raw or deep_kb_raw)
+    deep_kb_root = deep_kb_roots[0] if deep_kb_roots else None
     deep_llama_url = (
         source.get("LORE_DEEP_LLAMA_URL", "").strip() or source.get("REACT_LLAMA_URL", "").strip() or DEFAULT_DEEP_LLAMA_URL
     ).rstrip("/")
@@ -369,6 +402,7 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
         "docker_container": source.get("LORE_DOCKER_CONTAINER", "").strip(),
         "docker_python": source.get("LORE_DOCKER_PYTHON", DEFAULT_DOCKER_PYTHON).strip() or DEFAULT_DOCKER_PYTHON,
         "deep_kb_root": deep_kb_root,
+        "deep_kb_roots": deep_kb_roots,
         "deep_llama_url": deep_llama_url,
         "deep_llama_slot": parse_non_negative_int(deep_slot_raw, DEFAULT_DEEP_LLAMA_SLOT, "LORE_DEEP_LLAMA_SLOT"),
         "deep_max_steps": parse_positive_int(source.get("LORE_DEEP_MAX_STEPS", ""), DEFAULT_DEEP_MAX_STEPS, "LORE_DEEP_MAX_STEPS"),
@@ -387,6 +421,16 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
         ),
         "deep_map_max_edges": parse_positive_int(
             source.get("LORE_DEEP_MAP_MAX_EDGES", ""), DEFAULT_DEEP_MAP_MAX_EDGES, "LORE_DEEP_MAP_MAX_EDGES"
+        ),
+        "deep_map_min_score": parse_non_negative_float(
+            source.get("LORE_DEEP_MAP_MIN_SCORE", ""),
+            DEFAULT_DEEP_MAP_MIN_SCORE if len(deep_kb_roots) > 1 else 0.0,
+            "LORE_DEEP_MAP_MIN_SCORE",
+        ),
+        "deep_map_min_coverage": parse_non_negative_float(
+            source.get("LORE_DEEP_MAP_MIN_COVERAGE", ""),
+            DEFAULT_DEEP_MAP_MIN_COVERAGE if len(deep_kb_roots) > 1 else 0.0,
+            "LORE_DEEP_MAP_MIN_COVERAGE",
         ),
         "deep_map_auto_thread": parse_bool_env(source.get("LORE_DEEP_MAP_AUTO_THREAD"), default=True),
         "deep_trace_file": deep_trace_file,
@@ -661,6 +705,15 @@ class LoreEngine:
         self.max_tokens: int = cfg["max_tokens"]
         self.timeout_seconds: int = int(cfg.get("timeout_seconds", DEFAULT_REQUEST_TIMEOUT_SECONDS))
         self.deep_kb_root: pathlib.Path | None = cfg.get("deep_kb_root")
+        raw_roots = cfg.get("deep_kb_roots")
+        if raw_roots:
+            self.deep_kb_roots: list[pathlib.Path] = [pathlib.Path(p).expanduser() for p in raw_roots]
+        elif self.deep_kb_root is not None:
+            self.deep_kb_roots = [self.deep_kb_root]
+        else:
+            self.deep_kb_roots = []
+        if self.deep_kb_root is None and self.deep_kb_roots:
+            self.deep_kb_root = self.deep_kb_roots[0]
         self.deep_llama_url: str = str(cfg.get("deep_llama_url") or DEFAULT_DEEP_LLAMA_URL).rstrip("/")
         self.deep_llama_slot: int = int(cfg.get("deep_llama_slot", DEFAULT_DEEP_LLAMA_SLOT))
         self.deep_max_steps: int = int(cfg.get("deep_max_steps", DEFAULT_DEEP_MAX_STEPS))
@@ -673,19 +726,24 @@ class LoreEngine:
         self.deep_map_hops: int = int(cfg.get("deep_map_hops", DEFAULT_DEEP_MAP_HOPS))
         self.deep_map_max_nodes: int = int(cfg.get("deep_map_max_nodes", DEFAULT_DEEP_MAP_MAX_NODES))
         self.deep_map_max_edges: int = int(cfg.get("deep_map_max_edges", DEFAULT_DEEP_MAP_MAX_EDGES))
+        default_min_score = DEFAULT_DEEP_MAP_MIN_SCORE if len(self.deep_kb_roots) > 1 else 0.0
+        default_min_cov = DEFAULT_DEEP_MAP_MIN_COVERAGE if len(self.deep_kb_roots) > 1 else 0.0
+        self.deep_map_min_score: float = float(cfg.get("deep_map_min_score", default_min_score))
+        self.deep_map_min_coverage: float = float(cfg.get("deep_map_min_coverage", default_min_cov))
         self.deep_map_auto_thread: bool = bool(cfg.get("deep_map_auto_thread", True))
         deep_trace_raw = cfg.get("deep_trace_file")
         self.deep_trace_file: pathlib.Path | None = pathlib.Path(deep_trace_raw).expanduser() if deep_trace_raw else None
         self._deep_toolkit: Any = None
+        self._deep_toolkits: dict[str, Any] | None = None
         self._deep_registry: Any = None
         self._deep_lock = threading.Lock()
         self._lock = threading.Lock()
         logger.info(
-            "LoreEngine initialized: %s shelf topics from %s (shelf_dir=%s, deep_kb=%s, deep_slot=%s)",
+            "LoreEngine initialized: %s shelf topics from %s (shelf_dir=%s, deep_kbs=%s, deep_slot=%s)",
             len(self.items_by_topic),
             self.manifest_path,
             self.shelf_dir,
-            self.deep_kb_root or "-",
+            [p.name for p in self.deep_kb_roots] or "-",
             self.deep_llama_slot,
         )
 
@@ -702,6 +760,18 @@ class LoreEngine:
         self._deep_registry = registry
         return toolkit, registry
 
+    def _ensure_deep_toolkits(self) -> dict[str, Any]:
+        if self._deep_toolkits is not None:
+            return self._deep_toolkits
+        mods = _load_react_agent_package()
+        tools_mod = mods["react_agent.tools"]
+        toolkits: dict[str, Any] = {}
+        for root in self.deep_kb_roots:
+            resolved = root.expanduser().resolve()
+            toolkits[resolved.name] = tools_mod.OkfKbToolkit(resolved, exclude_fto=True)
+        self._deep_toolkits = toolkits
+        return toolkits
+
     def _run_deep_map_unlocked(
         self,
         query: str,
@@ -712,19 +782,51 @@ class LoreEngine:
         mods = _load_react_agent_package()
         gm_mod = mods["react_agent.graph_map"]
 
-        toolkit, _registry = self._ensure_deep_toolkit()
+        toolkits = self._ensure_deep_toolkits()
         gm_cfg = gm_mod.GraphMapConfig(
             seed_top_k=self.deep_map_seeds,
             hops=self.deep_map_hops,
             max_nodes=self.deep_map_max_nodes,
             max_edges=self.deep_map_max_edges,
+            min_seed_score=self.deep_map_min_score,
+            min_seed_coverage=self.deep_map_min_coverage,
         )
-        gm_result = gm_mod.build_graph_map(toolkit, query, gm_cfg)
+        if len(toolkits) > 1 and hasattr(gm_mod, "build_multi_kb_graph_map"):
+            gm_result = gm_mod.build_multi_kb_graph_map(toolkits, query, gm_cfg)
+        else:
+            only_tk = next(iter(toolkits.values()))
+            gm_result = gm_mod.build_graph_map(only_tk, query, gm_cfg)
 
         if self.deep_trace_file is not None:
             self.deep_trace_file.parent.mkdir(parents=True, exist_ok=True)
             with self.deep_trace_file.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(gm_result.to_dict(), ensure_ascii=False) + "\n")
+
+        if getattr(gm_result, "below_threshold", False) or not gm_result.seed_ids:
+            logger.info(
+                "Deep graph_map below threshold: top_score=%.3f top_cov=%.3f latency=%.3fs query=%s",
+                getattr(gm_result, "top_seed_score", 0.0),
+                getattr(gm_result, "top_seed_coverage", 0.0),
+                time.perf_counter() - t0,
+                query[:80],
+            )
+            return {
+                "mode": "deep_graph_map",
+                "topic": None,
+                "kb": None,
+                "reply": OUT_OF_KNOWLEDGE_REPLY,
+                "reply_chunks": [OUT_OF_KNOWLEDGE_REPLY],
+                "citations": [],
+                "visited_concepts": [],
+                "stop_reason": "below_threshold",
+                "total_steps": 1,
+                "progress_delivered": False,
+                "slot_erased": None,
+                "latency_s": round(time.perf_counter() - t0, 3),
+                "attachment": None,
+                "thread_title": "",
+                "thread_chunks": [],
+            }
 
         reply = gm_result.compact_card.strip() or gm_result.markdown.strip() or OUT_OF_KNOWLEDGE_REPLY
         reply_chunks = gm_mod.split_card_messages(reply, max_chars=1900, max_messages=2)
@@ -734,7 +836,8 @@ class LoreEngine:
             else None
         )
         logger.info(
-            "Deep graph_map reply: seeds=%s nodes=%s/%s unique_edges=%s/%s card_chars=%s reply_chunks=%s thread_chunks=%s latency=%.3fs debug=%s",
+            "Deep graph_map reply: kb=%s seeds=%s nodes=%s/%s unique_edges=%s/%s card_chars=%s reply_chunks=%s thread_chunks=%s latency=%.3fs debug=%s",
+            getattr(gm_result, "kb_name", ""),
             gm_result.seed_ids,
             len(gm_result.citations),
             gm_result.total_nodes_found,
@@ -749,6 +852,7 @@ class LoreEngine:
         return {
             "mode": "deep_graph_map",
             "topic": None,
+            "kb": getattr(gm_result, "kb_name", "") or None,
             "reply": reply,
             "reply_chunks": reply_chunks,
             "citations": gm_result.citations,
@@ -855,7 +959,7 @@ class LoreEngine:
                 "progress_delivered": False,
                 "slot_erased": None,
             }
-        if self.deep_kb_root is None:
+        if not self.deep_kb_roots:
             return {
                 "mode": "deep_not_configured",
                 "topic": None,

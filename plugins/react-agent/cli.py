@@ -61,9 +61,16 @@ def _import_components() -> tuple[type, type, type, type, type, type, type]:
     return AgentConfig, ReactAgent, ConsoleEventRenderer, JsonlTraceWriter, LlamaHttpClient, OkfKbToolkit, ToolRegistry
 
 
-def _import_graph_map() -> tuple[type, type, object]:
+def _import_graph_map() -> tuple[type, type, object, object, object, float, float]:
     if __package__:
-        from .graph_map import GraphMapConfig, build_graph_map
+        from .graph_map import (
+            DEFAULT_MIN_SEED_COVERAGE,
+            DEFAULT_MIN_SEED_SCORE,
+            GraphMapConfig,
+            build_graph_map,
+            build_multi_kb_graph_map,
+            parse_kb_roots,
+        )
         from .tools import OkfKbToolkit
     else:
         _bootstrap_package()
@@ -71,8 +78,20 @@ def _import_graph_map() -> tuple[type, type, object]:
         tools_mod = sys.modules["react_agent.tools"]
         GraphMapConfig = gm_mod.GraphMapConfig
         build_graph_map = gm_mod.build_graph_map
+        build_multi_kb_graph_map = gm_mod.build_multi_kb_graph_map
+        parse_kb_roots = gm_mod.parse_kb_roots
+        DEFAULT_MIN_SEED_SCORE = gm_mod.DEFAULT_MIN_SEED_SCORE
+        DEFAULT_MIN_SEED_COVERAGE = gm_mod.DEFAULT_MIN_SEED_COVERAGE
         OkfKbToolkit = tools_mod.OkfKbToolkit
-    return OkfKbToolkit, GraphMapConfig, build_graph_map
+    return (
+        OkfKbToolkit,
+        GraphMapConfig,
+        build_graph_map,
+        build_multi_kb_graph_map,
+        parse_kb_roots,
+        DEFAULT_MIN_SEED_SCORE,
+        DEFAULT_MIN_SEED_COVERAGE,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -115,6 +134,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--map-max-nodes", type=int, default=40, help="Maximum total nodes in --map output (default: 40)")
     parser.add_argument("--map-max-edges", type=int, default=60, help="Maximum edges in --map output (default: 60)")
     parser.add_argument(
+        "--map-min-score",
+        type=float,
+        default=None,
+        help="Minimum top BM25 score for --map low-similarity gate (default: 6.0 for multi-KB, 0.0 for single-KB)",
+    )
+    parser.add_argument(
+        "--map-min-coverage",
+        type=float,
+        default=None,
+        help="Minimum query-token coverage (0-1) for --map low-similarity gate (default: 0.30 for multi-KB, 0.0 for single-KB)",
+    )
+    parser.add_argument(
         "--request-timeout",
         type=float,
         default=float(os.environ.get("REACT_REQUEST_TIMEOUT_SEC", "300")),
@@ -138,18 +169,37 @@ def main(argv: list[str] | None = None) -> int:
     if args.map:
         import json
 
-        OkfKbToolkit, GraphMapConfig, build_graph_map = _import_graph_map()
-        toolkit = OkfKbToolkit(args.kb_root, exclude_fto=not args.include_fto)
+        (
+            OkfKbToolkit,
+            GraphMapConfig,
+            build_graph_map,
+            build_multi_kb_graph_map,
+            parse_kb_roots,
+            default_min_score,
+            default_min_coverage,
+        ) = _import_graph_map()
+        kb_roots = parse_kb_roots(args.kb_root)
+        is_multi = len(kb_roots) > 1
+        min_score = args.map_min_score if args.map_min_score is not None else (default_min_score if is_multi else 0.0)
+        min_cov = args.map_min_coverage if args.map_min_coverage is not None else (default_min_coverage if is_multi else 0.0)
         gm_cfg = GraphMapConfig(
             seed_top_k=args.map_seeds,
             hops=args.map_hops,
             max_nodes=args.map_max_nodes,
             max_edges=args.map_max_edges,
+            min_seed_score=min_score,
+            min_seed_coverage=min_cov,
         )
-        result = build_graph_map(toolkit, question, gm_cfg)
+        if is_multi:
+            toolkits = [OkfKbToolkit(root, exclude_fto=not args.include_fto) for root in kb_roots]
+            result = build_multi_kb_graph_map(toolkits, question, gm_cfg)
+        else:
+            toolkit = OkfKbToolkit(kb_roots[0], exclude_fto=not args.include_fto)
+            result = build_graph_map(toolkit, question, gm_cfg)
         print(result.markdown)
+        kb_label = f"kb={result.kb_name} / " if result.kb_name else ""
         print(
-            f"\n⏱ 完了 (deterministic graph_map / "
+            f"\n⏱ 完了 (deterministic graph_map / {kb_label}"
             f"nodes={len(result.citations)}/{result.total_nodes_found} / "
             f"edges={len(result.edges)}/{result.total_edges_found} / "
             f"{result.elapsed_ms:.2f}ms)"

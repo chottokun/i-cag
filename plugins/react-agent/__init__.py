@@ -10,6 +10,8 @@ from .events import (
 )
 from .graph_map import (
     COMPACT_CARD_MAX_CHARS,
+    DEFAULT_MIN_SEED_COVERAGE,
+    DEFAULT_MIN_SEED_SCORE,
     GraphMapConfig,
     GraphMapEdge,
     GraphMapNode,
@@ -17,11 +19,13 @@ from .graph_map import (
     MergedEdge,
     build_graph_map,
     build_mermaid_diagram,
+    build_multi_kb_graph_map,
     deduplicate_and_prioritize_edges,
     format_compact_card,
     format_detail_chunks,
     format_full_markdown_with_mermaid,
     format_graph_map_markdown,
+    parse_kb_roots,
     split_card_messages,
 )
 from .llm import LlamaHttpClient, LLMClient, LLMResponse, build_react_step_response_format
@@ -29,6 +33,8 @@ from .tools import OkfKbToolkit, ToolRegistry, ToolResult, ToolSpec
 
 __all__ = [
     "COMPACT_CARD_MAX_CHARS",
+    "DEFAULT_MIN_SEED_COVERAGE",
+    "DEFAULT_MIN_SEED_SCORE",
     "AgentConfig",
     "AgentRunResult",
     "ConsoleEventRenderer",
@@ -49,6 +55,7 @@ __all__ = [
     "ToolSpec",
     "build_graph_map",
     "build_mermaid_diagram",
+    "build_multi_kb_graph_map",
     "build_react_step_response_format",
     "deduplicate_and_prioritize_edges",
     "format_compact_card",
@@ -57,6 +64,7 @@ __all__ = [
     "format_event_user",
     "format_full_markdown_with_mermaid",
     "format_graph_map_markdown",
+    "parse_kb_roots",
     "parse_react_step",
     "split_card_messages",
 ]
