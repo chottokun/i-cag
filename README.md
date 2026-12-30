@@ -99,7 +99,8 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 |---|---|---|---|
 | `CAG_LLAMA_URL` | `llama_url` | `http://127.0.0.1:8086` | `llama-server` の URL |
 | `CAG_MODEL_ID` | `model_id` | `gemma-4-e4b-cag-bot` | `/v1/models` 等で返すモデル ID |
-| `CAG_API_KEY` | `api_key` | `null` | 設定時は `Authorization: Bearer <key>` を必須化 |
+| `CAG_API_KEY` | `api_key` | `null` | `Authorization: Bearer <key>` 用の API キー（未設定かつ `CAG_ALLOW_NO_AUTH` が無効な場合は起動拒否 / fail-closed） |
+| `CAG_ALLOW_NO_AUTH` | `allow_no_auth` | `false` | `CAG_API_KEY` 未設定時の無認証アクセスを明示的に許可するローカル開発用オプトイン（`1`/`true`） |
 | `CAG_SYSTEM_PROMPT_FILE` | `system_prompt_file` | `null` | 起動時に1回読み込むデフォルト人格ファイル（`system` 未送信時に使用） |
 | `CAG_STATE_TEMPLATE` | `state_template` | `null` | ターン毎に最新ユーザー発言末尾へ注入する状態テンプレート（`{{date}}` / `{{time}}` / `{{weekday}}`、未設定時は注入なし） |
 | `CAG_STATE_TEMPLATE_FILE` | `state_template_file` | `null` | 状態テンプレートファイルのパス（`CAG_STATE_TEMPLATE` が非空の場合はそちらを優先） |
@@ -126,7 +127,7 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 
 ## エンドポイント一覧
 
-`CAG_API_KEY` が設定されている場合、`/health` 以外のすべてのエンドポイントに `Authorization: Bearer <api_key>` が必要です。
+デフォルトでは fail-closed で動作し、`CAG_API_KEY` が未設定（または空・空白のみ）かつ `CAG_ALLOW_NO_AUTH=1`（`allow_no_auth: true`）が明示されていない場合は起動を拒否します。`CAG_API_KEY` が設定されている場合、`/health` 以外のすべてのエンドポイントに `Authorization: Bearer <api_key>` が必要です。
 
 ### OpenAI 互換 API
 

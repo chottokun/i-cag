@@ -257,6 +257,7 @@ def make_config(tmp_path: Path, **overrides: Any) -> GatewayConfig:
         "max_buffer_items": 3,
         "idle_dream_sec": 0.15,
         "overflow_policy": "defer_to_idle_or_batch",
+        "allow_no_auth": True,
     }
     defaults.update(overrides)
     cfg = GatewayConfig(**defaults)

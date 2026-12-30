@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import logging
+
+import pytest
 from fastapi.testclient import TestClient
 
 import cag_gateway.main as main_mod
@@ -21,12 +24,36 @@ def test_health_does_not_require_auth(tmp_path) -> None:
 
 
 def test_auth_rejects_bad_scheme_and_wrong_token(tmp_path) -> None:
-    app, _ = _app(tmp_path, api_key="k")
+    app, _ = _app(tmp_path, api_key="k", allow_no_auth=False)
     with TestClient(app) as c:
         assert c.get("/admin/dream_log", headers={"Authorization": "Basic k"}).status_code == 401
         assert c.get("/admin/dream_log", headers={"Authorization": "Bearer nope"}).status_code == 401
         assert c.post("/admin/dream/alice", headers={"Authorization": "Bearer nope"}).status_code == 401
         assert c.get("/admin/dream_log", headers={"Authorization": "Bearer k"}).status_code == 200
+
+
+@pytest.mark.parametrize("api_key", [None, "", "   "])
+def test_create_app_fails_closed_without_api_key(tmp_path, api_key: str | None) -> None:
+    cfg = make_config(tmp_path, idle_dream_sec=0.0, api_key=api_key, allow_no_auth=False)
+    with pytest.raises(RuntimeError, match="CAG_API_KEY"):
+        create_app(config=cfg, llama_client=FakeLlamaSlotClient(cfg.snapshot_dir))
+
+
+def test_create_app_allows_no_auth_when_opted_in(tmp_path, caplog) -> None:
+    cfg = make_config(tmp_path, idle_dream_sec=0.0, api_key=None, allow_no_auth=True)
+    with caplog.at_level(logging.WARNING, logger="cag_gateway.main"):
+        app = create_app(config=cfg, llama_client=FakeLlamaSlotClient(cfg.snapshot_dir))
+    assert any("CAG_ALLOW_NO_AUTH" in rec.message for rec in caplog.records)
+    with TestClient(app) as c:
+        assert c.get("/v1/models").status_code == 200
+
+
+def test_verify_api_key_returns_503_if_key_cleared_at_runtime(tmp_path) -> None:
+    app, cfg = _app(tmp_path, api_key="k", allow_no_auth=False)
+    cfg.api_key = None
+    with TestClient(app) as c:
+        r = c.get("/v1/models")
+        assert r.status_code == 503
 
 
 def test_manual_dream_endpoint_and_top_p_stop_passthrough(tmp_path) -> None:

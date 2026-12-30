@@ -73,8 +73,10 @@ services:
       CAG_MAX_BUFFER_ITEMS: "10"
       CAG_IDLE_DREAM_SEC: "900"
       CAG_OVERFLOW_POLICY: "defer_to_idle_or_batch"
-      # 認証を有効にする場合は任意のキーを設定:
+      # 既定で fail-closed: CAG_API_KEY が必須です
+      # (ローカル開発で無認証にする場合のみ CAG_ALLOW_NO_AUTH: "1" を明示指定してください)
       # CAG_API_KEY: "your-secret-key"
+      # CAG_ALLOW_NO_AUTH: "1"
 
 volumes:
   cag_data:
