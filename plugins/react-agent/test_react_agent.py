@@ -734,7 +734,9 @@ class TestReactAgentCore(unittest.TestCase):
         self.assertEqual(parsed_tc["action"], "search_kb")
 
         # Unclosed code fence + truncated JSON object
-        parsed_trunc, mode_trunc = agent.parse_react_step('```json\n{"thought": "調べる", "action": "follow_links", "action_input": {"concept_id": "kv-cache"')
+        parsed_trunc, mode_trunc = agent.parse_react_step(
+            '```json\n{"thought": "調べる", "action": "follow_links", "action_input": {"concept_id": "kv-cache"'
+        )
         self.assertIsNotNone(parsed_trunc)
         assert parsed_trunc is not None
         self.assertEqual(mode_trunc, "json_repaired")
@@ -742,7 +744,9 @@ class TestReactAgentCore(unittest.TestCase):
         self.assertEqual(parsed_trunc["action_input"]["concept_id"], "kv-cache")
 
         # Truncated mid-string in final_answer
-        parsed_mid, mode_mid = agent.parse_react_step('{"thought": "まとめる", "action": "final", "action_input": {}, "final_answer": "途中まで')
+        parsed_mid, mode_mid = agent.parse_react_step(
+            '{"thought": "まとめる", "action": "final", "action_input": {}, "final_answer": "途中まで'
+        )
         self.assertIsNotNone(parsed_mid)
         assert parsed_mid is not None
         self.assertEqual(mode_mid, "json_repaired")

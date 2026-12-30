@@ -170,7 +170,9 @@ class OkfKbToolkit:
             shown += len(picked)
         omitted = max(0, total - shown)
         if omitted > 0:
-            link_lines.append(f"…（関連リンク計 {total} 件中 {omitted} 件を省略。絞り込みには follow_links の edge_types / limit を使用してください）")
+            link_lines.append(
+                f"…（関連リンク計 {total} 件中 {omitted} 件を省略。絞り込みには follow_links の edge_types / limit を使用してください）"
+            )
         return link_lines, shown, omitted
 
     def _neighbor_ids(self, cid: str) -> list[str]:
