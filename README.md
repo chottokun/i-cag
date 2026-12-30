@@ -54,11 +54,13 @@ flowchart LR
 
 ### 2. コンテナの起動
 
+デフォルトでは fail-closed のため、`docker-compose.yml` の `cag-gateway.environment` に `CAG_API_KEY` を設定してから起動します（ローカル開発で無認証にする場合のみ `CAG_ALLOW_NO_AUTH: "1"` を明示指定してください）。
+
 ```bash
 docker compose up -d --build
 ```
 
-ヘルスチェック:
+ヘルスチェック（認証不要）:
 
 ```bash
 curl http://127.0.0.1:8090/health
@@ -66,13 +68,14 @@ curl http://127.0.0.1:8090/health
 
 ### 3. OpenAI 互換 API として呼び出す
 
-Open WebUI 等から接続する場合は、Base URL に `http://<host>:8090/v1` を指定します。  
+Open WebUI 等から接続する場合は、Base URL に `http://<host>:8090/v1`、API Key に設定した `CAG_API_KEY` を指定します。  
 ユーザー識別には `X-User-Id` ヘッダー（優先）またはリクエストボディの `user` フィールドを使用します（未指定時は `default_user`）。  
 複数人が参加するチャンネル共有記憶を使う場合は `X-Channel-Id`（および任意で URL エンコード可能な `X-Speaker-Name`）ヘッダーを付与します。
 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <your-api-key>" \
   -H "X-User-Id: alice" \
   -d '{
     "model": "gemma-4-e4b-cag-bot",
@@ -169,9 +172,11 @@ uv run ruff format .
 uv run mypy src
 
 # 4. ローカル起動（別途 llama-server が起動している状態で）
-CAG_LLAMA_URL=http://127.0.0.1:8086 uv run cag-gateway
+CAG_LLAMA_URL=http://127.0.0.1:8086 CAG_API_KEY=dev-secret uv run cag-gateway
+# ローカル開発で無認証にする場合のみ:
+# CAG_LLAMA_URL=http://127.0.0.1:8086 CAG_ALLOW_NO_AUTH=1 uv run cag-gateway
 # uvicorn を直接起動する場合（factory モード）:
-# CAG_LLAMA_URL=http://127.0.0.1:8086 uv run uvicorn cag_gateway.main:create_app --factory --host 0.0.0.0 --port 8090
+# CAG_LLAMA_URL=http://127.0.0.1:8086 CAG_API_KEY=dev-secret uv run uvicorn cag_gateway.main:create_app --factory --host 0.0.0.0 --port 8090
 ```
 
 依存の追加・更新は `uv add <pkg>` / `uv add --dev <pkg>` / `uv lock --upgrade` で行います。

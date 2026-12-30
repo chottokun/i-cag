@@ -115,3 +115,15 @@ def test_allow_no_auth_default_and_env_override(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("CAG_ALLOW_NO_AUTH", "0")
     cfg3 = GatewayConfig.load()
     assert cfg3.allow_no_auth is False
+
+
+def test_allow_no_auth_yaml_load(tmp_path, monkeypatch) -> None:
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        f"data_dir: {tmp_path / 'd'}\nsnapshot_dir: {tmp_path / 's'}\nallow_no_auth: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CAG_CONFIG_PATH", str(cfg_file))
+    monkeypatch.delenv("CAG_ALLOW_NO_AUTH", raising=False)
+    cfg = GatewayConfig.load()
+    assert cfg.allow_no_auth is True

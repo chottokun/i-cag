@@ -56,6 +56,13 @@ def test_verify_api_key_returns_503_if_key_cleared_at_runtime(tmp_path) -> None:
         assert r.status_code == 503
 
 
+def test_auth_strips_whitespace_from_configured_api_key(tmp_path) -> None:
+    app, _ = _app(tmp_path, api_key="  secret-key  ", allow_no_auth=False)
+    with TestClient(app) as c:
+        assert c.get("/v1/models").status_code == 401
+        assert c.get("/v1/models", headers={"Authorization": "Bearer secret-key"}).status_code == 200
+
+
 def test_manual_dream_endpoint_and_top_p_stop_passthrough(tmp_path) -> None:
     app, _ = _app(tmp_path)
     fake = app.state.llama
