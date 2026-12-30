@@ -25,6 +25,7 @@ def _bootstrap_package() -> None:
         (f"{pkg_name}._kb_loader", "_kb_loader.py"),
         (f"{pkg_name}.events", "events.py"),
         (f"{pkg_name}.tools", "tools.py"),
+        (f"{pkg_name}.graph_map", "graph_map.py"),
         (f"{pkg_name}.llm", "llm.py"),
         (f"{pkg_name}.agent", "agent.py"),
     ):
@@ -60,6 +61,20 @@ def _import_components() -> tuple[type, type, type, type, type, type, type]:
     return AgentConfig, ReactAgent, ConsoleEventRenderer, JsonlTraceWriter, LlamaHttpClient, OkfKbToolkit, ToolRegistry
 
 
+def _import_graph_map() -> tuple[type, type, object]:
+    if __package__:
+        from .graph_map import GraphMapConfig, build_graph_map
+        from .tools import OkfKbToolkit
+    else:
+        _bootstrap_package()
+        gm_mod = sys.modules["react_agent.graph_map"]
+        tools_mod = sys.modules["react_agent.tools"]
+        GraphMapConfig = gm_mod.GraphMapConfig
+        build_graph_map = gm_mod.build_graph_map
+        OkfKbToolkit = tools_mod.OkfKbToolkit
+    return OkfKbToolkit, GraphMapConfig, build_graph_map
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run opt-in multi-step ReACT agent over an OKF-KB with step-by-step display.",
@@ -68,6 +83,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--question", "-q", help="Question to investigate (alternative to positional)")
     parser.add_argument("--kb-root", default=os.environ.get("REACT_KB_ROOT", ""), help="Path to OKF-KB root directory")
     parser.add_argument("--max-steps", type=int, default=4, help="Maximum ReACT reasoning steps (default: 4)")
+    parser.add_argument("--min-steps", type=int, default=0, help="Minimum steps before accepting action='final' (default: 0)")
+    parser.add_argument(
+        "--require-relation-check",
+        action="store_true",
+        help="Require at least one follow_links / expand_links / get_concept(full) call before accepting action='final'",
+    )
     parser.add_argument(
         "--llama-url",
         default=os.environ.get("REACT_LLAMA_URL", "http://127.0.0.1:8086"),
@@ -84,6 +105,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--trace-out", default="", help="Optional path to append JSONL StepEvent trace")
     parser.add_argument("--persona-file", default="", help="Optional persona prompt text file")
     parser.add_argument("--include-fto", action="store_true", help="Include FTO/patent concepts (excluded by default)")
+    parser.add_argument(
+        "--map",
+        action="store_true",
+        help="Run deterministic graph map mode (BM25 seed + 1-2 hop expansion, no LLM required)",
+    )
+    parser.add_argument("--map-seeds", type=int, default=3, help="Number of seed concepts for --map (default: 3)")
+    parser.add_argument("--map-hops", type=int, default=2, help="Expansion hops (1-2) for --map (default: 2)")
+    parser.add_argument("--map-max-nodes", type=int, default=40, help="Maximum total nodes in --map output (default: 40)")
+    parser.add_argument("--map-max-edges", type=int, default=60, help="Maximum edges in --map output (default: 60)")
     parser.add_argument(
         "--request-timeout",
         type=float,
@@ -105,6 +135,32 @@ def main(argv: list[str] | None = None) -> int:
     if not args.kb_root:
         parser.error("--kb-root (or REACT_KB_ROOT) is required")
 
+    if args.map:
+        import json
+
+        OkfKbToolkit, GraphMapConfig, build_graph_map = _import_graph_map()
+        toolkit = OkfKbToolkit(args.kb_root, exclude_fto=not args.include_fto)
+        gm_cfg = GraphMapConfig(
+            seed_top_k=args.map_seeds,
+            hops=args.map_hops,
+            max_nodes=args.map_max_nodes,
+            max_edges=args.map_max_edges,
+        )
+        result = build_graph_map(toolkit, question, gm_cfg)
+        print(result.markdown)
+        print(
+            f"\n⏱ 完了 (deterministic graph_map / "
+            f"nodes={len(result.citations)}/{result.total_nodes_found} / "
+            f"edges={len(result.edges)}/{result.total_edges_found} / "
+            f"{result.elapsed_ms:.2f}ms)"
+        )
+        if args.trace_out:
+            trace_path = Path(args.trace_out).expanduser()
+            trace_path.parent.mkdir(parents=True, exist_ok=True)
+            with trace_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(result.to_dict(), ensure_ascii=False) + "\n")
+        return 0
+
     AgentConfig, ReactAgent, ConsoleEventRenderer, JsonlTraceWriter, LlamaHttpClient, OkfKbToolkit, ToolRegistry = _import_components()
 
     persona_text = ""
@@ -124,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     cfg_kwargs: dict[str, object] = {
         "max_steps": args.max_steps,
+        "min_steps": args.min_steps,
+        "require_relation_check": args.require_relation_check,
         "total_timeout_sec": args.timeout,
         "persona_text": persona_text,
     }

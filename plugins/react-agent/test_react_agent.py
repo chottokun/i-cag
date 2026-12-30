@@ -30,6 +30,7 @@ def _load_package() -> types.ModuleType:
         (f"{pkg_name}._kb_loader", "_kb_loader.py"),
         (f"{pkg_name}.events", "events.py"),
         (f"{pkg_name}.tools", "tools.py"),
+        (f"{pkg_name}.graph_map", "graph_map.py"),
         (f"{pkg_name}.llm", "llm.py"),
         (f"{pkg_name}.agent", "agent.py"),
         (f"{pkg_name}.cli", "cli.py"),
@@ -46,6 +47,7 @@ def _load_package() -> types.ModuleType:
 _PKG = _load_package()
 events = sys.modules["react_agent.events"]
 tools = sys.modules["react_agent.tools"]
+graph_map = sys.modules["react_agent.graph_map"]
 llm = sys.modules["react_agent.llm"]
 agent = sys.modules["react_agent.agent"]
 cli = sys.modules["react_agent.cli"]
@@ -241,6 +243,7 @@ class TestReactAgentCore(unittest.TestCase):
                 "thought_action",
                 "observation",
                 "step_start",
+                "guard",
                 "thought_action",
                 "final_answer",
             ],
@@ -624,6 +627,346 @@ class TestReactAgentCore(unittest.TestCase):
         self.assertIn("CLI回答", buf.getvalue())
         self.assertEqual(ctor.call_args.kwargs["timeout_sec"], 240.0)
         self.assertIs(ctor.call_args.kwargs["cache_prompt"], False)
+
+    def test_synthesis_prompt_uses_survey_map_format(self) -> None:
+        for prompt in (agent.DEFAULT_AGENT_SYSTEM_INSTRUCTIONS, agent.SYNTHESIS_SYSTEM_INSTRUCTIONS):
+            self.assertIn("## 中心概念", prompt)
+            self.assertIn("## 周辺・関連概念", prompt)
+            self.assertIn("## 関係・構造マップ", prompt)
+            self.assertIn("## 参照概念", prompt)
+        self.assertIn('get_concept(mode="compact")', agent.DEFAULT_AGENT_SYSTEM_INSTRUCTIONS)
+
+    def test_get_concept_compact_default_with_title_links_and_full_explicit(self) -> None:
+        default_res = self.toolkit.get_concept("kv-cache")
+        self.assertTrue(default_res.meta["found"])
+        self.assertEqual(default_res.meta["mode"], "compact")
+        self.assertIn("### 関連リンク", default_res.content)
+        self.assertIn("- related: Prefix Cache (prefix-cache)", default_res.content)
+        self.assertIn("- inline: SWA Full Mode (swa-full)", default_res.content)
+        self.assertNotIn("## 詳細", default_res.content)
+        self.assertNotIn("patent-xyz", default_res.content)
+
+        full_res = self.toolkit.get_concept("kv-cache", mode="full")
+        self.assertTrue(full_res.meta["found"])
+        self.assertEqual(full_res.meta["mode"], "full")
+        self.assertIn("## 詳細", full_res.content)
+        self.assertIn("### 関連リンク", full_res.content)
+        self.assertIn("- related: Prefix Cache (prefix-cache)", full_res.content)
+        self.assertIn("- inline: SWA Full Mode (swa-full)", full_res.content)
+        self.assertNotIn("patent-xyz", full_res.content)
+
+    def test_get_concept_and_follow_links_cap_relation_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kb_dir = pathlib.Path(tmpdir) / "concepts"
+            kb_dir.mkdir(parents=True, exist_ok=True)
+            links_md = "\n".join(f"- [node-{i:02d}](node-{i:02d}.md)" for i in range(18))
+            (kb_dir / "hub.md").write_text(
+                f"---\ntitle: Hub Concept\ndescription: Central hub\n---\n\n## 主張\nCenter node.\n\n## 関連概念\n{links_md}\n",
+                encoding="utf-8",
+            )
+            for i in range(18):
+                (kb_dir / f"node-{i:02d}.md").write_text(
+                    f"---\ntitle: Node {i:02d}\ndescription: Related node {i:02d}\n---\n\n## 主張\nSummary {i:02d}.\n",
+                    encoding="utf-8",
+                )
+            tk = tools.OkfKbToolkit(tmpdir, exclude_fto=True, max_links=5)
+            c_res = tk.get_concept("hub")
+            self.assertEqual(c_res.meta["mode"], "compact")
+            self.assertEqual(c_res.meta["links_total"], 18)
+            self.assertEqual(c_res.meta["links_shown"], 5)
+            self.assertEqual(c_res.meta["links_omitted"], 13)
+            self.assertIn("Node 00 (node-00)", c_res.content)
+            self.assertIn("省略", c_res.content)
+
+            f_res = tk.follow_links("hub", hops=1, limit=4)
+            self.assertEqual(f_res.meta["total_edges"], 18)
+            self.assertEqual(f_res.meta["omitted_edges"], 14)
+            self.assertEqual(len(f_res.meta["edges"]), 4)
+            self.assertIn("省略", f_res.content)
+
+    def test_step_output_cap_guidance_on_truncated_observation(self) -> None:
+        reg = tools.ToolRegistry()
+        reg.register(
+            tools.ToolSpec(
+                name="big_tool",
+                description="returns large output",
+                parameters_schema={"type": "object"},
+                handler=lambda _args: tools.ToolResult(content="x" * 500, summary="大きい出力", meta={}),
+            )
+        )
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps({"thought": "1", "action": "big_tool", "action_input": {}}),
+                json.dumps({"thought": "2", "action": "final", "action_input": {}, "final_answer": "ok"}),
+            ]
+        )
+        react = agent.ReactAgent(mock_llm, reg, agent.AgentConfig(max_steps=3, max_observation_chars=120))
+        res = react.run("cap test")
+        obs = next(e for e in res.events if e.kind == "observation")
+        self.assertTrue(obs.data["truncated"])
+        self.assertIn("上限超過のため省略", obs.data["content"])
+        self.assertIn("edge_types", obs.data["content"])
+
+    def test_context_compression_of_old_steps_keeps_recent(self) -> None:
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps({"thought": "s1", "action": "search_kb", "action_input": {"query": "KVキャッシュ"}}),
+                json.dumps({"thought": "s2", "action": "get_concept", "action_input": {"concept_id": "kv-cache"}}),
+                json.dumps({"thought": "s3", "action": "follow_links", "action_input": {"concept_id": "kv-cache"}}),
+                json.dumps({"thought": "s4", "action": "final", "action_input": {}, "final_answer": "完了"}),
+            ]
+        )
+        cfg = agent.AgentConfig(max_steps=5, keep_recent_observations=2, compress_old_steps=True, max_scratchpad_chars=6000)
+        react = agent.ReactAgent(mock_llm, self.registry, cfg)
+        res = react.run("compression test")
+        self.assertEqual(res.stop_reason, "completed")
+        # Step 4 has 3 prior observations -> step 1 should be compressed into a summary
+        guards = [e for e in res.events if e.kind == "guard" and e.data["reason"] == "budget_trimmed"]
+        self.assertGreaterEqual(len(guards), 1)
+        step4_user_msg = mock_llm.calls[3]["messages"][1]["content"]
+        self.assertIn("過去ステップのため要約", step4_user_msg)
+        self.assertIn("[Step 3]", step4_user_msg)
+
+    def test_parse_react_step_repair_and_truncation_recovery(self) -> None:
+        # Trailing comma + raw newline in string
+        parsed_tc, mode_tc = agent.parse_react_step('{"thought": "line1\nline2", "action": "search_kb", "action_input": {"query": "kv",},}')
+        self.assertIsNotNone(parsed_tc)
+        assert parsed_tc is not None
+        self.assertEqual(mode_tc, "json_repaired")
+        self.assertEqual(parsed_tc["action"], "search_kb")
+
+        # Unclosed code fence + truncated JSON object
+        parsed_trunc, mode_trunc = agent.parse_react_step(
+            '```json\n{"thought": "調べる", "action": "follow_links", "action_input": {"concept_id": "kv-cache"'
+        )
+        self.assertIsNotNone(parsed_trunc)
+        assert parsed_trunc is not None
+        self.assertEqual(mode_trunc, "json_repaired")
+        self.assertEqual(parsed_trunc["action"], "follow_links")
+        self.assertEqual(parsed_trunc["action_input"]["concept_id"], "kv-cache")
+
+        # Truncated mid-string in final_answer
+        parsed_mid, mode_mid = agent.parse_react_step(
+            '{"thought": "まとめる", "action": "final", "action_input": {}, "final_answer": "途中まで'
+        )
+        self.assertIsNotNone(parsed_mid)
+        assert parsed_mid is not None
+        self.assertEqual(mode_mid, "json_repaired")
+        self.assertEqual(parsed_mid["action"], "final")
+
+    def test_truncated_final_falls_back_to_synthesis(self) -> None:
+        class _TruncatedFinalLLM:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, Any]] = []
+
+            def complete(self, messages: list[dict[str, Any]], *, max_tokens: int, temperature: float, response_format: Any = None) -> Any:
+                self.calls.append({"messages": messages, "response_format": response_format})
+                if len(self.calls) == 1:
+                    return llm.LLMResponse(
+                        content='{"thought": "done", "action": "final", "action_input": {}, "final_answer": "途中',
+                        elapsed_ms=10.0,
+                        finish_reason="length",
+                    )
+                return llm.LLMResponse(
+                    content="## 中心概念\n- KVキャッシュ (kv-cache)",
+                    elapsed_ms=10.0,
+                    finish_reason="stop",
+                )
+
+        t_llm = _TruncatedFinalLLM()
+        react = agent.ReactAgent(t_llm, self.registry, agent.AgentConfig(max_steps=3))
+        res = react.run("truncate final test")
+        self.assertEqual(res.stop_reason, "truncated_final")
+        self.assertIn("## 中心概念", res.answer)
+        guards = [e for e in res.events if e.kind == "guard" and e.data["reason"] == "final_truncated"]
+        self.assertEqual(len(guards), 1)
+
+    def test_follow_links_tool_edge_filtering_and_fto_exclusion(self) -> None:
+        self.assertIn("follow_links", self.registry.tool_names())
+        res = self.registry.execute("follow_links", {"concept_id": "kv-cache", "hops": 2})
+        self.assertTrue(res.meta["found"])
+        self.assertIn("prefix-cache", res.meta["discovered_ids"])
+        self.assertIn("swa-full", res.meta["discovered_ids"])
+        self.assertIn("dreaming", res.meta["discovered_ids"])
+        self.assertNotIn("patent-xyz", res.meta["discovered_ids"])
+        self.assertNotIn("foo-fto-check", res.meta["discovered_ids"])
+        self.assertIn("-[related]->", res.content)
+        self.assertIn("-[inline]->", res.content)
+
+        # Edge type filter
+        inline_only = self.toolkit.follow_links("kv-cache", edge_types=["inline"], hops=1)
+        self.assertEqual(inline_only.meta["discovered_ids"], ["swa-full"])
+        self.assertEqual(inline_only.meta["edge_types"], ["inline"])
+
+        # Reverse edge (related_in)
+        rev_res = self.toolkit.follow_links("prefix-cache", edge_types=["related_in"], hops=1)
+        self.assertEqual(rev_res.meta["discovered_ids"], ["kv-cache"])
+
+        # FTO target directly rejected
+        fto_res = self.toolkit.follow_links("patent-xyz")
+        self.assertFalse(fto_res.meta["found"])
+        self.assertEqual(fto_res.meta["edges"], [])
+
+        # Invalid edge types handled cleanly
+        bad_res = self.toolkit.follow_links("kv-cache", edge_types=["nonexistent"])
+        self.assertTrue(bad_res.meta["found"])
+        self.assertEqual(bad_res.meta["edges"], [])
+
+    def test_min_steps_rejects_early_final_then_completes(self) -> None:
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps({"thought": "early", "action": "final", "action_input": {}, "final_answer": "早すぎる回答"}),
+                json.dumps({"thought": "search", "action": "search_kb", "action_input": {"query": "KVキャッシュ"}}),
+                json.dumps(
+                    {
+                        "thought": "done",
+                        "action": "final",
+                        "action_input": {},
+                        "final_answer": "十分な調査後の回答 (kv-cache)。",
+                    }
+                ),
+            ]
+        )
+        react = agent.ReactAgent(mock_llm, self.registry, agent.AgentConfig(max_steps=4, min_steps=3))
+        result = react.run("KVキャッシュとは？")
+        self.assertEqual(result.stop_reason, "completed")
+        self.assertEqual(result.total_steps, 3)
+        self.assertEqual(result.answer, "十分な調査後の回答 (kv-cache)。")
+        guards = [e for e in result.events if e.kind == "guard" and e.data["reason"] == "completion_rejected"]
+        self.assertEqual(len(guards), 1)
+        self.assertEqual(guards[0].data["required"], "min_steps")
+
+    def test_require_relation_check_enforced_until_edge_or_full_concept(self) -> None:
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps({"thought": "search", "action": "search_kb", "action_input": {"query": "KVキャッシュ"}}),
+                json.dumps({"thought": "try final", "action": "final", "action_input": {}, "final_answer": "定義のみ"}),
+                json.dumps({"thought": "follow", "action": "follow_links", "action_input": {"concept_id": "kv-cache", "hops": 1}}),
+                json.dumps(
+                    {
+                        "thought": "done",
+                        "action": "final",
+                        "action_input": {},
+                        "final_answer": "kv-cache は prefix-cache と連携します (kv-cache, prefix-cache)。",
+                    }
+                ),
+            ]
+        )
+        react = agent.ReactAgent(mock_llm, self.registry, agent.AgentConfig(max_steps=5, require_relation_check=True))
+        result = react.run("KVキャッシュとPrefix Cacheの関係は？")
+        self.assertEqual(result.stop_reason, "completed")
+        self.assertEqual(result.total_steps, 4)
+        guards = [e for e in result.events if e.kind == "guard" and e.data["reason"] == "completion_rejected"]
+        self.assertEqual(len(guards), 1)
+        self.assertEqual(guards[0].data["required"], "relation_check")
+
+    def test_cli_accepts_min_steps_and_require_relation_check_flags(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args(["--kb-root", str(self.kb_root), "-q", "関係は？", "--min-steps", "3", "--require-relation-check"])
+        self.assertEqual(args.min_steps, 3)
+        self.assertTrue(args.require_relation_check)
+
+
+class TestGraphMap(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.kb_root = _create_synthetic_kb(pathlib.Path(self._tmp.name))
+        self.toolkit = tools.OkfKbToolkit(self.kb_root, exclude_fto=True)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_build_graph_map_1hop_and_2hop_and_fto_excluded(self) -> None:
+        cfg_1 = graph_map.GraphMapConfig(seed_top_k=1, hops=1, max_nodes=20, max_edges=30)
+        res_1 = graph_map.build_graph_map(self.toolkit, "KVキャッシュ", cfg_1)
+        self.assertEqual(res_1.seed_ids, ["kv-cache"])
+        self.assertEqual([n.concept_id for n in res_1.center_nodes], ["kv-cache"])
+        periph_1 = {n.concept_id for n in res_1.periphery_nodes}
+        self.assertIn("prefix-cache", periph_1)
+        self.assertNotIn("patent-xyz", periph_1)
+        self.assertNotIn("patent-xyz", res_1.citations)
+        self.assertIn("## 中心概念", res_1.markdown)
+        self.assertIn("## 周辺・関連概念", res_1.markdown)
+        self.assertIn("## 関係・構造マップ", res_1.markdown)
+        self.assertIn("## 参照概念", res_1.markdown)
+
+        cfg_2 = graph_map.GraphMapConfig(seed_top_k=1, hops=2, max_nodes=20, max_edges=30)
+        res_2 = graph_map.build_graph_map(self.toolkit, "KVキャッシュ", cfg_2)
+        periph_2 = {n.concept_id for n in res_2.periphery_nodes}
+        self.assertIn("dreaming", periph_2)
+        self.assertNotIn("patent-xyz", periph_2)
+        self.assertNotIn("patent-xyz", res_2.citations)
+        self.assertGreaterEqual(len(res_2.edges), len(res_1.edges))
+
+    def test_build_graph_map_is_deterministic(self) -> None:
+        cfg = graph_map.GraphMapConfig(seed_top_k=2, hops=2, max_nodes=20, max_edges=30)
+        a = graph_map.build_graph_map(self.toolkit, "KVキャッシュ Prefix Cache", cfg)
+        b = graph_map.build_graph_map(self.toolkit, "KVキャッシュ Prefix Cache", cfg)
+        self.assertEqual(a.seed_ids, b.seed_ids)
+        self.assertEqual(a.citations, b.citations)
+        self.assertEqual(a.edges, b.edges)
+        self.assertEqual(a.markdown, b.markdown)
+
+    def test_build_graph_map_caps_nodes_and_edges(self) -> None:
+        cfg = graph_map.GraphMapConfig(seed_top_k=1, hops=2, max_nodes=2, max_edges=1)
+        res = graph_map.build_graph_map(self.toolkit, "KVキャッシュ", cfg)
+        self.assertLessEqual(len(res.citations), 2)
+        self.assertLessEqual(len(res.edges), 1)
+        self.assertTrue(res.truncated_nodes)
+        self.assertTrue(res.truncated_edges)
+        self.assertIn("省略", res.markdown)
+
+    def test_build_graph_map_empty_and_no_match(self) -> None:
+        empty = graph_map.build_graph_map(self.toolkit, "   ")
+        self.assertEqual(empty.seed_ids, [])
+        self.assertEqual(empty.citations, [])
+        self.assertIn("## 中心概念", empty.markdown)
+
+        nomatch = graph_map.build_graph_map(self.toolkit, "zzzzunknownterm999")
+        self.assertEqual(nomatch.seed_ids, [])
+        self.assertEqual(nomatch.citations, [])
+
+    def test_build_graph_map_to_dict_serializable(self) -> None:
+        res = graph_map.build_graph_map(self.toolkit, "KVキャッシュ")
+        payload = res.to_dict()
+        encoded = json.dumps(payload, ensure_ascii=False)
+        decoded = json.loads(encoded)
+        self.assertEqual(decoded["seed_ids"], res.seed_ids)
+        self.assertEqual(decoded["citations"], res.citations)
+        self.assertIsNone(decoded["narration"])
+
+    def test_cli_map_mode_no_llm_and_trace_out(self) -> None:
+        trace_path = pathlib.Path(self._tmp.name) / "map_trace.jsonl"
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = cli.main(
+                [
+                    "--kb-root",
+                    str(self.kb_root),
+                    "--question",
+                    "KVキャッシュとPrefix Cacheの関係",
+                    "--map",
+                    "--map-seeds",
+                    "2",
+                    "--map-hops",
+                    "2",
+                    "--trace-out",
+                    str(trace_path),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("## 中心概念", out)
+        self.assertIn("## 周辺・関連概念", out)
+        self.assertIn("## 関係・構造マップ", out)
+        self.assertIn("## 参照概念", out)
+        self.assertIn("deterministic graph_map", out)
+        self.assertNotIn("patent-xyz", out)
+
+        lines = trace_path.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        record = json.loads(lines[0])
+        self.assertGreaterEqual(len(record["citations"]), 1)
 
 
 if __name__ == "__main__":
