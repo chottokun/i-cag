@@ -1229,6 +1229,38 @@ class TestGraphMap(unittest.TestCase):
             self.assertIn("lwhea-alloy", text)
             self.assertIn("kb=kb-hea", text)
 
+    def test_concepts_card_names_only_no_descriptions_no_relations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            concepts = root / "concepts"
+            concepts.mkdir(parents=True)
+            (concepts / "hub.md").write_text(
+                "---\ntitle: Center Hub（副題）\n"
+                "description: This description must not appear in concepts card.\n"
+                "tags: [strand/core]\n---\n\n## 主張\n主張。\n\n## 関連概念\n- [leaf-a](leaf-a.md)\n- [leaf-b](leaf-b.md)\n",
+                encoding="utf-8",
+            )
+            (concepts / "leaf-a.md").write_text(
+                "---\ntitle: Leaf Alpha\ndescription: Alpha secret desc.\n---\n\n## 主張\nA。\n",
+                encoding="utf-8",
+            )
+            (concepts / "leaf-b.md").write_text(
+                "---\ntitle: Leaf Beta\ndescription: Beta secret desc.\n---\n\n## 主張\nB。\n",
+                encoding="utf-8",
+            )
+            tk = tools.OkfKbToolkit(root, exclude_fto=True)
+            res = graph_map.build_graph_map(tk, "Center Hub", graph_map.GraphMapConfig(seed_top_k=1, hops=1))
+            card = res.concepts_card
+            self.assertIn("**📚 関連概念:", card)
+            self.assertIn("Center Hub", card)
+            self.assertIn("Leaf Alpha", card)
+            self.assertIn("Leaf Beta", card)
+            self.assertNotIn("This description must not appear", card)
+            self.assertNotIn("Alpha secret desc", card)
+            self.assertNotIn("→", card)
+            self.assertNotIn("↔", card)
+            self.assertNotIn("**🔗 関係", card)
+
 
 if __name__ == "__main__":
     unittest.main()
