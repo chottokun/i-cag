@@ -150,6 +150,15 @@ class TestSaraHelpers(unittest.TestCase):
             if prev is not None:
                 os.environ["ICAG_API_KEY"] = prev
 
+    def test_cap_lore_record_trims_to_800_chars(self) -> None:
+        short = "hello world"
+        self.assertEqual(sara_bot.cap_lore_record(short), short)
+        long_text = "A" * 1200
+        capped = sara_bot.cap_lore_record(long_text)
+        self.assertEqual(len(capped), 800)
+        self.assertTrue(capped.endswith("…"))
+        self.assertEqual(sara_bot.cap_lore_record("   "), "")
+
 
 class TestLoreHelpers(unittest.TestCase):
     def test_strip_bot_mention(self) -> None:
@@ -208,7 +217,7 @@ class TestLoreHelpers(unittest.TestCase):
 
 
 class TestLoreDeepMode(unittest.TestCase):
-    def _create_synthetic_kb_and_engine(self, tmpdir: str, *, with_deep_kb: bool = True):
+    def _create_synthetic_kb_and_engine(self, tmpdir: str, *, with_deep_kb: bool = True, deep_mode: str = "react"):
         import json
 
         root = pathlib.Path(tmpdir)
@@ -248,6 +257,7 @@ class TestLoreDeepMode(unittest.TestCase):
                 "LORE_PERSONA_FILE": str(persona),
                 "LORE_SLOT_LOCK_FILE": str(root / "slot0.lock"),
                 "LORE_DEEP_KB_ROOT": str(kb_root) if kb_root else "",
+                "LORE_DEEP_MODE": deep_mode,
                 "LORE_DEEP_LLAMA_SLOT": "1",
                 "LORE_DEEP_MAX_STEPS": "3",
                 "LORE_DEEP_TRACE_FILE": str(root / "deep_trace.jsonl"),
@@ -400,6 +410,23 @@ class TestLoreDeepMode(unittest.TestCase):
             res = engine.handle_query("!deep 何か調べて", "Alice", 1, 10, True)
             self.assertEqual(res["mode"], "deep_not_configured")
             self.assertFalse(res["progress_delivered"])
+
+    def test_lore_engine_deep_map_compact_card_attachment_and_thread(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine, cfg = self._create_synthetic_kb_and_engine(tmpdir, with_deep_kb=True, deep_mode="map")
+            res = engine.handle_query("!deep KVキャッシュ", "Alice", 1, 10, True)
+            self.assertEqual(res["mode"], "deep_graph_map")
+            self.assertFalse(res["progress_delivered"])
+            self.assertLessEqual(len(res["reply"]), 1400)
+            self.assertIn("kv-cache", res["reply"])
+            self.assertIsNotNone(res["attachment"])
+            self.assertTrue(res["attachment"]["filename"].endswith(".md"))
+            self.assertIn("```mermaid", res["attachment"]["content"])
+            self.assertTrue(res["thread_title"].startswith("📚"))
+            self.assertGreaterEqual(len(res["thread_chunks"]), 1)
+            for chunk in res["thread_chunks"]:
+                self.assertLessEqual(len(chunk), 1900)
+            self.assertTrue(cfg["deep_trace_file"].is_file())
 
 
 if __name__ == "__main__":

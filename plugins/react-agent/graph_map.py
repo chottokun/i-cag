@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import collections
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
 
 from .tools import OkfKbToolkit, _clamp_int
+
+COMPACT_CARD_MAX_CHARS = 1400
+THREAD_CHUNK_MAX_CHARS = 1900
+_LEADING_NOTE_RE = re.compile(r"^[（(]要旨[^）)]*[）)]\s*")
+_TRAILING_PAREN_RE = re.compile(r"\s*[（(][^（()）]*[）)]\s*$")
+_NON_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
 
 @dataclass(frozen=True)
@@ -20,6 +27,8 @@ class GraphMapConfig:
     max_edges: int = 60
     edge_types: tuple[str, ...] | None = None
     summary_max_chars: int = 120
+    compact_max_chars: int = COMPACT_CARD_MAX_CHARS
+    compact_max_bridges: int = 6
 
 
 @dataclass(frozen=True)
@@ -31,6 +40,7 @@ class GraphMapNode:
     summary: str
     hop: int
     score: float | None = None
+    strand: str | None = None
 
 
 @dataclass(frozen=True)
@@ -41,6 +51,18 @@ class GraphMapEdge:
     dst: str
     edge_type: str
     hop: int
+
+
+@dataclass(frozen=True)
+class MergedEdge:
+    """A deduplicated relation edge combining reciprocal/inverse edge types."""
+
+    src: str
+    dst: str
+    symbol: str
+    edge_types: tuple[str, ...]
+    hop: int
+    category: str
 
 
 @dataclass(frozen=True)
@@ -62,6 +84,15 @@ class GraphMapResult:
     kb_concept_count: int
     ranking_mode: str = "bm25"
     narration: str | None = None
+    merged_edges: tuple[MergedEdge, ...] = ()
+    unique_edges_found: int = 0
+    bridge_ids: tuple[str, ...] = ()
+    strand_counts: tuple[tuple[str, int], ...] = ()
+    compact_card: str = ""
+    thread_title: str = ""
+    thread_chunks: tuple[str, ...] = ()
+    attachment_filename: str = ""
+    attachment_markdown: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the graph map result to a JSON-compatible dictionary."""
@@ -72,6 +103,7 @@ class GraphMapResult:
             "kb_concept_count": self.kb_concept_count,
             "total_nodes_found": self.total_nodes_found,
             "total_edges_found": self.total_edges_found,
+            "unique_edges_found": self.unique_edges_found,
             "truncated_nodes": self.truncated_nodes,
             "truncated_edges": self.truncated_edges,
             "elapsed_ms": round(self.elapsed_ms, 3),
@@ -82,6 +114,7 @@ class GraphMapResult:
                     "summary": n.summary,
                     "hop": n.hop,
                     "score": round(n.score, 6) if n.score is not None else None,
+                    "strand": n.strand,
                 }
                 for n in self.center_nodes
             ],
@@ -92,6 +125,7 @@ class GraphMapResult:
                     "summary": n.summary,
                     "hop": n.hop,
                     "score": None,
+                    "strand": n.strand,
                 }
                 for n in self.periphery_nodes
             ],
@@ -104,14 +138,262 @@ class GraphMapResult:
                 }
                 for e in self.edges
             ],
+            "merged_edges": [
+                {
+                    "src": e.src,
+                    "dst": e.dst,
+                    "symbol": e.symbol,
+                    "edge_types": list(e.edge_types),
+                    "hop": e.hop,
+                    "category": e.category,
+                }
+                for e in self.merged_edges
+            ],
+            "bridge_ids": list(self.bridge_ids),
+            "strand_counts": dict(self.strand_counts),
+            "attachment_filename": self.attachment_filename,
             "citations": self.citations,
             "narration": self.narration,
         }
 
 
+def _short_title(title: str) -> str:
+    """Drop a trailing parenthetical subtitle when a non-empty prefix remains."""
+    cleaned = str(title or "").strip()
+    short = _TRAILING_PAREN_RE.sub("", cleaned).strip()
+    return short if short else cleaned
+
+
+def _concept_strand(concept: dict[str, Any]) -> str | None:
+    """Return the first ``strand/*`` tag name (without prefix) for a concept."""
+    tags = concept.get("tags")
+    if not isinstance(tags, (list, tuple)):
+        return None
+    for tag in tags:
+        text = str(tag or "").strip()
+        if text.startswith("strand/") and len(text) > len("strand/"):
+            return text[len("strand/") :]
+    return None
+
+
 def _short_summary(toolkit: OkfKbToolkit, concept: dict[str, Any], max_chars: int) -> str:
-    raw = str(concept.get("claim") or "").strip() or str(concept.get("description") or "").strip()
-    return str(toolkit._select.extract_first_sentence(raw, max_chars=max_chars))
+    """Extract a concise single-sentence summary, preferring ``description`` over ``claim``."""
+    desc = str(concept.get("description") or "").strip()
+    if desc:
+        return str(toolkit._select.extract_first_sentence(desc, max_chars=max_chars))
+    claim = str(concept.get("claim") or "").strip()
+    if claim:
+        claim = _LEADING_NOTE_RE.sub("", claim).strip()
+        return str(toolkit._select.extract_first_sentence(claim, max_chars=max_chars))
+    return ""
+
+
+def _clip_text(text: str, max_chars: int) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 1:
+        return cleaned[:max_chars]
+    return cleaned[: max_chars - 1].rstrip(" 、。・,.;:") + "…"
+
+
+def _safe_filename_slug(seed_ids: list[str], fallback: str = "map") -> str:
+    base = seed_ids[0] if seed_ids else fallback
+    slug = _NON_SLUG_RE.sub("-", str(base)).strip("-").lower()
+    return f"graph-map_{slug[:48] or fallback}.md"
+
+
+def _mermaid_label(text: str, max_chars: int = 44) -> str:
+    clipped = _clip_text(text, max_chars)
+    return clipped.replace('"', "'").replace("[", "(").replace("]", ")")
+
+
+def _build_seed_neighbor_map(
+    raw_edges: list[tuple[str, str, str, int]],
+    seed_set: set[str],
+) -> dict[str, set[str]]:
+    """Map each non-seed concept ID to the set of seed IDs directly connected to it."""
+    touch: dict[str, set[str]] = collections.defaultdict(set)
+    for src, dst, _etype, _ehop in raw_edges:
+        if src in seed_set and dst not in seed_set:
+            touch[dst].add(src)
+        elif dst in seed_set and src not in seed_set:
+            touch[src].add(dst)
+    return touch
+
+
+def deduplicate_and_prioritize_edges(
+    raw_edges: list[tuple[str, str, str, int]],
+    seed_ids: list[str],
+    degree_in_bfs: dict[str, int],
+    max_edges: int,
+) -> tuple[list[MergedEdge], int, dict[str, set[str]]]:
+    """Deduplicate bidirectional/inverse edges and select with bridge priority + seed round-robin.
+
+    Returns ``(selected_merged_edges, unique_pairs_total, node_seed_neighbors)``.
+    """
+    seed_set = set(seed_ids)
+    seed_order = {cid: idx for idx, cid in enumerate(seed_ids)}
+    node_seed_neighbors = _build_seed_neighbor_map(raw_edges, seed_set)
+
+    # Group logical directed edges by unordered node pair.
+    pairs: dict[tuple[str, str], dict[str, Any]] = {}
+    for src, dst, etype, ehop in raw_edges:
+        if src == dst:
+            continue
+        if etype == "related_in":
+            lsrc, ldst, ltype = dst, src, "related"
+        elif etype == "inline":
+            lsrc, ldst, ltype = src, dst, "inline"
+        else:
+            lsrc, ldst, ltype = src, dst, "related"
+
+        u, v = (lsrc, ldst) if lsrc < ldst else (ldst, lsrc)
+        entry = pairs.get((u, v))
+        if entry is None:
+            entry = {
+                "fwd": set(),  # u -> v logical types
+                "bwd": set(),  # v -> u logical types
+                "raw_types": set(),
+                "hop": ehop,
+            }
+            pairs[(u, v)] = entry
+        if lsrc == u:
+            entry["fwd"].add(ltype)
+        else:
+            entry["bwd"].add(ltype)
+        entry["raw_types"].add(etype)
+        if ehop < entry["hop"]:
+            entry["hop"] = ehop
+
+    tier_seed: list[MergedEdge] = []
+    tier_bridge: list[MergedEdge] = []
+    unique_by_seed: dict[str, list[MergedEdge]] = {sid: [] for sid in seed_ids}
+    tier_other: list[MergedEdge] = []
+
+    for (u, v), entry in pairs.items():
+        fwd_types: set[str] = entry["fwd"]
+        bwd_types: set[str] = entry["bwd"]
+        ehop = int(entry["hop"])
+        raw_types = tuple(sorted(entry["raw_types"]))
+        is_bi = bool(fwd_types and bwd_types)
+
+        if is_bi:
+            symbol = "↔"
+            if u in seed_set and v in seed_set:
+                src, dst = (u, v) if seed_order[u] <= seed_order[v] else (v, u)
+            elif u in seed_set:
+                src, dst = u, v
+            elif v in seed_set:
+                src, dst = v, u
+            else:
+                src, dst = u, v
+        else:
+            single_types = fwd_types if fwd_types else bwd_types
+            src, dst = (u, v) if fwd_types else (v, u)
+            symbol = "→[inline]" if single_types == {"inline"} else "→"
+
+        if u in seed_set and v in seed_set:
+            tier_seed.append(MergedEdge(src=src, dst=dst, symbol=symbol, edge_types=raw_types, hop=ehop, category="seed_to_seed"))
+        elif u in seed_set or v in seed_set:
+            seed_ep = u if u in seed_set else v
+            other_ep = v if u in seed_set else u
+            touch_count = len(node_seed_neighbors.get(other_ep, ()))
+            if touch_count >= 2:
+                tier_bridge.append(MergedEdge(src=src, dst=dst, symbol=symbol, edge_types=raw_types, hop=ehop, category="bridge"))
+            else:
+                unique_by_seed[seed_ep].append(
+                    MergedEdge(src=src, dst=dst, symbol=symbol, edge_types=raw_types, hop=ehop, category="seed_unique")
+                )
+        else:
+            tier_other.append(MergedEdge(src=src, dst=dst, symbol=symbol, edge_types=raw_types, hop=ehop, category="other"))
+
+    def _pair_seed_rank(edge: MergedEdge) -> tuple[int, int, int, str, str]:
+        o1 = seed_order.get(edge.src, 999)
+        o2 = seed_order.get(edge.dst, 999)
+        lo, hi = (o1, o2) if o1 <= o2 else (o2, o1)
+        return (lo, hi, edge.hop, edge.src, edge.dst)
+
+    tier_seed.sort(key=_pair_seed_rank)
+
+    def _bridge_rank(edge: MergedEdge) -> tuple[int, int, str, int, str, str]:
+        other_ep = edge.dst if edge.src in seed_set else edge.src
+        seed_ep = edge.src if edge.src in seed_set else edge.dst
+        return (-len(node_seed_neighbors.get(other_ep, ())), edge.hop, other_ep, seed_order.get(seed_ep, 999), edge.src, edge.dst)
+
+    tier_bridge.sort(key=_bridge_rank)
+
+    # Round-robin unique edges across seeds so no single seed monopolizes the budget.
+    for sid in seed_ids:
+        unique_by_seed[sid].sort(
+            key=lambda e: (
+                e.hop,
+                -degree_in_bfs.get(e.dst if e.src == sid else e.src, 0),
+                e.dst if e.src == sid else e.src,
+                e.src,
+            )
+        )
+    tier_unique_rr: list[MergedEdge] = []
+    if seed_ids:
+        max_bucket = max((len(unique_by_seed[sid]) for sid in seed_ids), default=0)
+        for idx in range(max_bucket):
+            for sid in seed_ids:
+                bucket = unique_by_seed[sid]
+                if idx < len(bucket):
+                    tier_unique_rr.append(bucket[idx])
+
+    tier_other.sort(key=lambda e: (e.hop, e.src, e.dst))
+
+    ordered = tier_seed + tier_bridge + tier_unique_rr + tier_other
+    unique_total = len(ordered)
+    return ordered[:max_edges], unique_total, node_seed_neighbors
+
+
+def _classify_periphery(
+    periphery_nodes: list[GraphMapNode],
+    seed_ids: list[str],
+    node_seed_neighbors: dict[str, set[str]],
+) -> tuple[list[tuple[int, list[GraphMapNode]]], dict[str, list[GraphMapNode]], list[GraphMapNode]]:
+    """Group periphery nodes into bridge tiers (by seed count), per-seed unique, and hop>=2/other."""
+    bridge_groups: dict[int, list[GraphMapNode]] = collections.defaultdict(list)
+    unique_by_seed: dict[str, list[GraphMapNode]] = {sid: [] for sid in seed_ids}
+    other_nodes: list[GraphMapNode] = []
+
+    for node in periphery_nodes:
+        touch = node_seed_neighbors.get(node.concept_id, set())
+        if len(touch) >= 2:
+            bridge_groups[len(touch)].append(node)
+        elif len(touch) == 1:
+            only_seed = next(iter(touch))
+            unique_by_seed.setdefault(only_seed, []).append(node)
+        else:
+            other_nodes.append(node)
+
+    sorted_bridges = [(count, bridge_groups[count]) for count in sorted(bridge_groups.keys(), reverse=True)]
+    return sorted_bridges, unique_by_seed, other_nodes
+
+
+def _compute_strand_counts(nodes: list[GraphMapNode]) -> tuple[tuple[str, int], ...]:
+    counter: collections.Counter[str] = collections.Counter()
+    for node in nodes:
+        key = node.strand or "untagged"
+        counter[key] += 1
+    return tuple(sorted(counter.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def _format_edge_line(edge: MergedEdge, concepts: dict[str, dict[str, Any]], *, short: bool = True) -> str:
+    src_raw = str(concepts.get(edge.src, {}).get("title") or edge.src)
+    dst_raw = str(concepts.get(edge.dst, {}).get("title") or edge.dst)
+    src_title = _short_title(src_raw) if short else src_raw
+    dst_title = _short_title(dst_raw) if short else dst_raw
+    return f"- **{src_title}** (`{edge.src}`) {edge.symbol} **{dst_title}** (`{edge.dst}`)"
+
+
+def _format_direct_relations_inline(merged_edges: list[MergedEdge]) -> str:
+    direct = [e for e in merged_edges if e.category == "seed_to_seed"]
+    if not direct:
+        return "（中心概念間の直接関係なし）"
+    return " ／ ".join(f"`{e.src}` {e.symbol} `{e.dst}`" for e in direct)
 
 
 def format_graph_map_markdown(
@@ -126,6 +408,7 @@ def format_graph_map_markdown(
     truncated_nodes: bool,
     truncated_edges: bool,
     narration: str | None = None,
+    merged_edges: list[MergedEdge] | None = None,
 ) -> str:
     """Format graph-map nodes, relations, and citations as structured Markdown."""
     sections: list[str] = []
@@ -160,10 +443,16 @@ def format_graph_map_markdown(
     sections.append("\n".join(periphery_lines))
 
     relation_lines = ["## 関係・構造マップ"]
-    if edges:
+    if merged_edges:
+        for edge in merged_edges:
+            relation_lines.append(_format_edge_line(edge, concepts, short=True))
+        if truncated_edges:
+            omitted = max(0, total_edges_found - len(merged_edges))
+            relation_lines.append(f"- …（全 {total_edges_found} エッジ中 {omitted} エッジを省略）")
+    elif edges:
         for edge in edges:
-            src_title = str(concepts.get(edge.src, {}).get("title") or edge.src)
-            dst_title = str(concepts.get(edge.dst, {}).get("title") or edge.dst)
+            src_title = _short_title(str(concepts.get(edge.src, {}).get("title") or edge.src))
+            dst_title = _short_title(str(concepts.get(edge.dst, {}).get("title") or edge.dst))
             relation_lines.append(f"- **{src_title} ({edge.src})** -[{edge.edge_type}]-> **{dst_title} ({edge.dst})**")
         if truncated_edges:
             omitted = max(0, total_edges_found - len(edges))
@@ -180,6 +469,406 @@ def format_graph_map_markdown(
     sections.append("\n".join(citation_lines))
 
     return "\n\n".join(sections)
+
+
+def _format_strand_summary_line(
+    strand_counts: tuple[tuple[str, int], ...],
+    all_nodes: list[GraphMapNode],
+    *,
+    max_examples: int = 3,
+) -> str:
+    if not strand_counts:
+        return "（なし）"
+    primary, primary_count = strand_counts[0]
+    parts = [f"`{primary}` ({primary_count})"]
+    if len(strand_counts) > 1:
+        cross_parts: list[str] = []
+        by_strand: dict[str, list[str]] = collections.defaultdict(list)
+        for node in all_nodes:
+            key = node.strand or "untagged"
+            if key != primary:
+                by_strand[key].append(node.concept_id)
+        for name, count in strand_counts[1:]:
+            ids = by_strand.get(name, [])[:max_examples]
+            sample = ", ".join(f"`{cid}`" for cid in ids)
+            if count > len(ids):
+                sample += f" ほか{count - len(ids)}"
+            cross_parts.append(f"`{name}` ({sample})" if sample else f"`{name}` ({count})")
+        parts.append("異分野: " + " / ".join(cross_parts))
+    return " · ".join(parts)
+
+
+def format_compact_card(
+    *,
+    question: str,
+    seed_ids: list[str],
+    center_nodes: list[GraphMapNode],
+    periphery_nodes: list[GraphMapNode],
+    merged_edges: list[MergedEdge],
+    total_nodes_found: int,
+    total_edges_found: int,
+    unique_edges_found: int,
+    elapsed_ms: float,
+    node_seed_neighbors: dict[str, set[str]],
+    strand_counts: tuple[tuple[str, int], ...],
+    attachment_filename: str,
+    max_chars: int = COMPACT_CARD_MAX_CHARS,
+    max_bridges: int = 6,
+) -> str:
+    """Format the main-channel Discord compact card, guaranteed ``<= max_chars``."""
+    title_q = _clip_text(question, 60)
+    shown_nodes = len(center_nodes) + len(periphery_nodes)
+    bridge_groups, _unique_by_seed, _other = _classify_periphery(periphery_nodes, seed_ids, node_seed_neighbors)
+    all_bridges = [n for _cnt, grp in bridge_groups for n in grp]
+    top_bridge_count = bridge_groups[0][0] if bridge_groups else 0
+    bridge_total = len(all_bridges)
+
+    footer = f"⏱ `graph_map` / nodes={shown_nodes}/{total_nodes_found} / edges={unique_edges_found} unique ({total_edges_found} found) / {elapsed_ms:.1f}ms"
+    if not center_nodes:
+        empty_card = f"**🗺️ 知識マップ: `{title_q}`**\n該当する中心概念は見つかりませんでした。\n{footer}"
+        return _clip_text(empty_card, max_chars)
+
+    direct_edges = [e for e in merged_edges if e.category == "seed_to_seed"]
+    direct_line = _format_direct_relations_inline(merged_edges)
+    all_nodes = center_nodes + periphery_nodes
+    strand_line = _format_strand_summary_line(strand_counts, all_nodes, max_examples=2)
+
+    if len(seed_ids) >= 2:
+        summary_line = (
+            f"**要点**: 中心 {len(seed_ids)} 概念の直接関係 {len(direct_edges)} 件"
+            f"・共通橋渡し **{bridge_total} 概念**" + (f"（最多 {top_bridge_count} 中心直結）" if bridge_total else "") + "。"
+        )
+    else:
+        summary_line = f"**要点**: `{seed_ids[0]}` を中心に周辺 **{len(periphery_nodes)} 概念**・関係 {unique_edges_found} ペアを抽出。"
+
+    def _render(center_desc_chars: int, bridge_limit: int, bridge_desc_chars: int) -> str:
+        lines: list[str] = [f"**🗺️ 知識マップ: `{title_q}`**", summary_line, ""]
+        lines.append(f"**🎯 中心概念（{len(center_nodes)} 件）**")
+        for node in center_nodes:
+            short = _short_title(node.title)
+            if center_desc_chars > 0 and node.summary:
+                lines.append(f"- **{short}** (`{node.concept_id}`): {_clip_text(node.summary, center_desc_chars)}")
+            else:
+                lines.append(f"- **{short}** (`{node.concept_id}`)")
+
+        if len(seed_ids) >= 2:
+            lines.append("")
+            lines.append("**🔗 直接関係**")
+            lines.append(direct_line)
+
+        shown_bridges = all_bridges[:bridge_limit]
+        if shown_bridges:
+            lines.append("")
+            label_extra = f"・最多 {top_bridge_count} 中心直結" if top_bridge_count >= 2 else ""
+            lines.append(f"**🌉 共通橋渡し（上位 {len(shown_bridges)} / {bridge_total} 件{label_extra}）**")
+            for node in shown_bridges:
+                short = _short_title(node.title)
+                if bridge_desc_chars > 0 and node.summary:
+                    lines.append(f"- **{short}** (`{node.concept_id}`): {_clip_text(node.summary, bridge_desc_chars)}")
+                else:
+                    lines.append(f"- **{short}** (`{node.concept_id}`)")
+
+        lines.append("")
+        lines.append(f"**🏷️ 分野（{shown_nodes} / {total_nodes_found} 概念）**")
+        lines.append(strand_line)
+
+        remaining_concepts = max(0, shown_nodes - len(center_nodes) - len(shown_bridges))
+        lines.append("")
+        hint_parts = []
+        if attachment_filename:
+            hint_parts.append(f"📎 全文・Mermaid: `{attachment_filename}`")
+        if remaining_concepts > 0 or unique_edges_found > len(direct_edges):
+            hint_parts.append(f"🧵 残り {remaining_concepts} 概念・全関係はスレッドへ")
+        if hint_parts:
+            lines.append(" ｜ ".join(hint_parts))
+        lines.append(footer)
+        return "\n".join(lines)
+
+    # Try progressively tighter budgets so the card always stays <= max_chars cleanly.
+    attempts = [
+        (60, max_bridges, 32),
+        (48, max_bridges, 22),
+        (42, max_bridges, 0),
+        (32, min(max_bridges, 4), 0),
+        (24, min(max_bridges, 3), 0),
+        (0, min(max_bridges, 3), 0),
+        (0, 0, 0),
+    ]
+    for c_desc, b_lim, b_desc in attempts:
+        rendered = _render(c_desc, b_lim, b_desc)
+        if len(rendered) <= max_chars:
+            return rendered
+
+    return _clip_text(_render(0, 0, 0), max_chars)
+
+
+def _pack_lines_into_chunks(header: str, lines: list[str], max_chars: int = THREAD_CHUNK_MAX_CHARS) -> list[str]:
+    if not lines:
+        return []
+    chunks: list[str] = []
+    cur = header
+    for line in lines:
+        safe_line = line if len(line) <= max_chars - 20 else _clip_text(line, max_chars - 20)
+        candidate = f"{cur}\n{safe_line}"
+        if len(candidate) <= max_chars:
+            cur = candidate
+        else:
+            if cur != header:
+                chunks.append(cur)
+            cur = f"{header}（続き）\n{safe_line}"
+    if cur != header:
+        chunks.append(cur)
+    return chunks
+
+
+def format_detail_chunks(
+    *,
+    concepts: dict[str, dict[str, Any]],
+    seed_ids: list[str],
+    periphery_nodes: list[GraphMapNode],
+    merged_edges: list[MergedEdge],
+    citations: list[str],
+    node_seed_neighbors: dict[str, set[str]],
+    unique_edges_found: int,
+    max_chunk_chars: int = THREAD_CHUNK_MAX_CHARS,
+    skip_top_bridges: int = 6,
+) -> list[str]:
+    """Format detailed periphery clusters and deduplicated edges for Discord thread posts."""
+    bridge_groups, unique_by_seed, other_nodes = _classify_periphery(periphery_nodes, seed_ids, node_seed_neighbors)
+
+    # Flatten bridges so we can skip the ones already featured in the compact card.
+    remaining_bridge_lines: list[str] = []
+    seen_bridge = 0
+    for count, grp in bridge_groups:
+        rem: list[str] = []
+        for node in grp:
+            seen_bridge += 1
+            if seen_bridge <= skip_top_bridges:
+                continue
+            rem.append(f"`{node.concept_id}`")
+        if rem:
+            label = f"全 {len(seed_ids)} 中心共通" if count == len(seed_ids) else f"{count} 中心共通"
+            remaining_bridge_lines.append(f"- **{label}（{len(rem)} 件）**: " + ", ".join(rem))
+
+    node_lines: list[str] = list(remaining_bridge_lines)
+    for sid in seed_ids:
+        u_nodes = unique_by_seed.get(sid, [])
+        if u_nodes:
+            ids_text = ", ".join(f"`{n.concept_id}`" for n in u_nodes)
+            node_lines.append(f"- **`{sid}` 固有（{len(u_nodes)} 件）**: {ids_text}")
+    if other_nodes:
+        ids_text = ", ".join(f"`{n.concept_id}`" for n in other_nodes)
+        node_lines.append(f"- **hop 2 / その他（{len(other_nodes)} 件）**: {ids_text}")
+
+    body_limit = max(200, max_chunk_chars - 16)
+    chunks: list[str] = []
+    chunks.extend(_pack_lines_into_chunks("**周辺概念（橋渡し残り＋シード別固有）**", node_lines, body_limit))
+
+    edge_lines = [_format_edge_line(e, concepts, short=True) for e in merged_edges]
+    if unique_edges_found > len(merged_edges):
+        edge_lines.append(f"- …（ユニーク全 {unique_edges_found} ペア中 {unique_edges_found - len(merged_edges)} ペアを省略）")
+    chunks.extend(
+        _pack_lines_into_chunks(
+            f"**重複統合済み関係マップ（上位 {len(merged_edges)} / {unique_edges_found} ペア）**", edge_lines, body_limit
+        )
+    )
+
+    if citations:
+        cit_text = ", ".join(f"`{cid}`" for cid in citations)
+        chunks.extend(_pack_lines_into_chunks(f"**参照概念一覧（{len(citations)} 件）**", [cit_text], body_limit))
+
+    total = len(chunks)
+    if total <= 1:
+        return chunks
+    return [f"**{idx}/{total}**\n{chunk}" for idx, chunk in enumerate(chunks, start=1)]
+
+
+def build_mermaid_diagram(
+    *,
+    center_nodes: list[GraphMapNode],
+    periphery_nodes: list[GraphMapNode],
+    merged_edges: list[MergedEdge],
+    node_seed_neighbors: dict[str, set[str]],
+    max_bridges: int = 8,
+) -> str:
+    """Render a deterministic Mermaid ``graph LR`` diagram of seeds and top bridge nodes."""
+    if not center_nodes:
+        return ""
+    seed_ids = [n.concept_id for n in center_nodes]
+    bridge_groups, _unique, _other = _classify_periphery(periphery_nodes, seed_ids, node_seed_neighbors)
+    top_bridges = [n for _cnt, grp in bridge_groups for n in grp][:max_bridges]
+
+    id_map: dict[str, str] = {}
+    lines = ["```mermaid", "graph LR"]
+
+    for idx, node in enumerate(center_nodes):
+        mid = f"S{idx}"
+        id_map[node.concept_id] = mid
+        label = _mermaid_label(_short_title(node.title), 36)
+        lines.append(f'  {mid}["{label}<br/>({node.concept_id})"]')
+
+    if top_bridges:
+        lines.append('  subgraph Bridge["共通の橋渡し概念"]')
+        for idx, node in enumerate(top_bridges):
+            mid = f"B{idx}"
+            id_map[node.concept_id] = mid
+            label = _mermaid_label(_short_title(node.title), 32)
+            lines.append(f'    {mid}["{label}"]')
+        lines.append("  end")
+
+    for edge in merged_edges:
+        if edge.src not in id_map or edge.dst not in id_map:
+            continue
+        s = id_map[edge.src]
+        d = id_map[edge.dst]
+        if edge.symbol == "↔":
+            lines.append(f"  {s} <--> {d}")
+        elif edge.symbol == "→[inline]":
+            lines.append(f"  {s} -->|inline| {d}")
+        else:
+            lines.append(f"  {s} --> {d}")
+
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def format_full_markdown_with_mermaid(
+    *,
+    question: str,
+    concepts: dict[str, dict[str, Any]],
+    seed_ids: list[str],
+    center_nodes: list[GraphMapNode],
+    periphery_nodes: list[GraphMapNode],
+    merged_edges: list[MergedEdge],
+    citations: list[str],
+    total_nodes_found: int,
+    total_edges_found: int,
+    unique_edges_found: int,
+    node_seed_neighbors: dict[str, set[str]],
+    strand_counts: tuple[tuple[str, int], ...],
+    elapsed_ms: float,
+) -> str:
+    """Format the complete Markdown attachment report including a Mermaid diagram."""
+    sections: list[str] = [
+        f"# 知識マップ: {question}",
+        f"- 中心概念: {', '.join(f'`{s}`' for s in seed_ids) or '（なし）'}",
+        f"- 規模: nodes={len(citations)}/{total_nodes_found}, edges={unique_edges_found} unique ({total_edges_found} raw), elapsed={elapsed_ms:.1f}ms",
+    ]
+
+    mermaid = build_mermaid_diagram(
+        center_nodes=center_nodes,
+        periphery_nodes=periphery_nodes,
+        merged_edges=merged_edges,
+        node_seed_neighbors=node_seed_neighbors,
+    )
+    if mermaid:
+        sections.append("## 関係図（Mermaid）\n\n" + mermaid)
+
+    center_lines = ["## 中心概念"]
+    for node in center_nodes:
+        if node.summary:
+            center_lines.append(f"- **{node.title}** (`{node.concept_id}`): {node.summary}")
+        else:
+            center_lines.append(f"- **{node.title}** (`{node.concept_id}`)")
+    if not center_nodes:
+        center_lines.append("- 該当する中心概念は見つかりませんでした。")
+    sections.append("\n".join(center_lines))
+
+    bridge_groups, unique_by_seed, other_nodes = _classify_periphery(periphery_nodes, seed_ids, node_seed_neighbors)
+    cluster_lines = ["## 構造クラスタ（橋渡し・シード別固有）"]
+    for count, grp in bridge_groups:
+        label = f"全 {len(seed_ids)} 中心共通の橋渡し" if count == len(seed_ids) else f"{count} 中心共通の橋渡し"
+        cluster_lines.append(f"\n### {label}（{len(grp)} 件）")
+        for node in grp:
+            detail = f": {node.summary}" if node.summary else ""
+            cluster_lines.append(f"- **{node.title}** (`{node.concept_id}`){detail}")
+    for sid in seed_ids:
+        grp = unique_by_seed.get(sid, [])
+        if grp:
+            cluster_lines.append(f"\n### `{sid}` 固有（{len(grp)} 件）")
+            for node in grp:
+                detail = f": {node.summary}" if node.summary else ""
+                cluster_lines.append(f"- **{node.title}** (`{node.concept_id}`){detail}")
+    if other_nodes:
+        cluster_lines.append(f"\n### hop 2 / その他（{len(other_nodes)} 件）")
+        for node in other_nodes:
+            detail = f": {node.summary}" if node.summary else ""
+            cluster_lines.append(f"- [hop {node.hop}] **{node.title}** (`{node.concept_id}`){detail}")
+    if not periphery_nodes:
+        cluster_lines.append("- 周辺・関連概念はありません。")
+    sections.append("\n".join(cluster_lines))
+
+    strand_lines = ["## 分野別内訳（strand/*）"]
+    for name, count in strand_counts:
+        strand_lines.append(f"- `{name}`: {count} 件")
+    if not strand_counts:
+        strand_lines.append("- （なし）")
+    sections.append("\n".join(strand_lines))
+
+    rel_lines = ["## 関係・構造マップ（重複統合済み）"]
+    if merged_edges:
+        for edge in merged_edges:
+            rel_lines.append(_format_edge_line(edge, concepts, short=False))
+        if unique_edges_found > len(merged_edges):
+            rel_lines.append(f"- …（ユニーク全 {unique_edges_found} ペア中 {unique_edges_found - len(merged_edges)} ペアを省略）")
+    else:
+        rel_lines.append("- 該当する関係エッジはありません。")
+    sections.append("\n".join(rel_lines))
+
+    cit_lines = ["## 参照概念", ", ".join(citations) if citations else "（なし）"]
+    sections.append("\n".join(cit_lines))
+
+    return "\n\n".join(sections)
+
+
+def _empty_result(toolkit: OkfKbToolkit, question: str, t0: float) -> GraphMapResult:
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    markdown = format_graph_map_markdown(
+        concepts=toolkit.concepts,
+        center_nodes=[],
+        periphery_nodes=[],
+        edges=[],
+        citations=[],
+        total_nodes_found=0,
+        total_edges_found=0,
+        truncated_nodes=False,
+        truncated_edges=False,
+    )
+    compact = format_compact_card(
+        question=question or "（空の質問）",
+        seed_ids=[],
+        center_nodes=[],
+        periphery_nodes=[],
+        merged_edges=[],
+        total_nodes_found=0,
+        total_edges_found=0,
+        unique_edges_found=0,
+        elapsed_ms=elapsed_ms,
+        node_seed_neighbors={},
+        strand_counts=(),
+        attachment_filename="",
+    )
+    return GraphMapResult(
+        question=question,
+        seed_ids=[],
+        center_nodes=[],
+        periphery_nodes=[],
+        edges=[],
+        citations=[],
+        markdown=markdown,
+        total_nodes_found=0,
+        total_edges_found=0,
+        truncated_nodes=False,
+        truncated_edges=False,
+        elapsed_ms=elapsed_ms,
+        kb_concept_count=toolkit.concept_count,
+        ranking_mode="bm25",
+        compact_card=compact,
+        thread_title="",
+        thread_chunks=(),
+        attachment_filename="",
+        attachment_markdown="",
+    )
 
 
 def build_graph_map(
@@ -199,36 +888,12 @@ def build_graph_map(
     max_nodes = _clamp_int(cfg.max_nodes, default=40, minimum=1, maximum=200)
     max_edges = _clamp_int(cfg.max_edges, default=60, minimum=1, maximum=300)
     summary_chars = _clamp_int(cfg.summary_max_chars, default=120, minimum=20, maximum=400)
+    compact_max_chars = _clamp_int(cfg.compact_max_chars, default=COMPACT_CARD_MAX_CHARS, minimum=200, maximum=1900)
+    compact_max_bridges = _clamp_int(cfg.compact_max_bridges, default=6, minimum=0, maximum=12)
 
     cleaned = str(question or "").strip()
     if not cleaned:
-        markdown = format_graph_map_markdown(
-            concepts=toolkit.concepts,
-            center_nodes=[],
-            periphery_nodes=[],
-            edges=[],
-            citations=[],
-            total_nodes_found=0,
-            total_edges_found=0,
-            truncated_nodes=False,
-            truncated_edges=False,
-        )
-        return GraphMapResult(
-            question=cleaned,
-            seed_ids=[],
-            center_nodes=[],
-            periphery_nodes=[],
-            edges=[],
-            citations=[],
-            markdown=markdown,
-            total_nodes_found=0,
-            total_edges_found=0,
-            truncated_nodes=False,
-            truncated_edges=False,
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            kb_concept_count=toolkit.concept_count,
-            ranking_mode="bm25",
-        )
+        return _empty_result(toolkit, cleaned, t0)
 
     bm25_ranked, _q_tokens = toolkit._search.rank_bm25(toolkit.bm25_index, cleaned)
     seed_rows = bm25_ranked[:seed_top_k]
@@ -236,33 +901,7 @@ def build_graph_map(
     seed_scores = {cid: float(score) for cid, score, _matched in seed_rows if cid in toolkit.concepts}
 
     if not seed_ids:
-        markdown = format_graph_map_markdown(
-            concepts=toolkit.concepts,
-            center_nodes=[],
-            periphery_nodes=[],
-            edges=[],
-            citations=[],
-            total_nodes_found=0,
-            total_edges_found=0,
-            truncated_nodes=False,
-            truncated_edges=False,
-        )
-        return GraphMapResult(
-            question=cleaned,
-            seed_ids=[],
-            center_nodes=[],
-            periphery_nodes=[],
-            edges=[],
-            citations=[],
-            markdown=markdown,
-            total_nodes_found=0,
-            total_edges_found=0,
-            truncated_nodes=False,
-            truncated_edges=False,
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            kb_concept_count=toolkit.concept_count,
-            ranking_mode="bm25",
-        )
+        return _empty_result(toolkit, cleaned, t0)
 
     allowed_all = set(toolkit._okf.ALL_EDGE_TYPES)
     if cfg.edge_types:
@@ -304,7 +943,7 @@ def build_graph_map(
                 visited_hop[dst] = edge_hop
                 queue.append(dst)
 
-    # Rank periphery deterministically: closer hop first, then more connections from seeds, then lexicographical ID.
+    # Rank periphery deterministically: closer hop first, then more connections from seeds, then degree, then ID.
     periphery_candidates = [cid for cid in visited_hop if cid not in seed_set]
     degree_in_bfs: dict[str, int] = collections.defaultdict(int)
     for src, dst, _etype in discovered_edges:
@@ -333,6 +972,7 @@ def build_graph_map(
             summary=_short_summary(toolkit, toolkit.concepts[cid], summary_chars),
             hop=0,
             score=seed_scores.get(cid),
+            strand=_concept_strand(toolkit.concepts[cid]),
         )
         for cid in center_ids
     ]
@@ -342,30 +982,42 @@ def build_graph_map(
             title=str(toolkit.concepts[cid]["title"]),
             summary=_short_summary(toolkit, toolkit.concepts[cid], summary_chars),
             hop=visited_hop[cid],
+            strand=_concept_strand(toolkit.concepts[cid]),
         )
         for cid in selected_periphery_ids
     ]
 
-    # Select edges within the kept subgraph; prioritize seed-to-seed edges, then hop, then deterministic tuple order.
+    # Deduplicate edges and prioritize: seed-to-seed -> bridges -> round-robin seed-unique -> other.
     total_edges_found = len(discovered_edges)
     kept_edge_items = [
         (src, dst, etype, ehop)
         for (src, dst, etype), ehop in discovered_edges.items()
         if src in selected_node_set and dst in selected_node_set
     ]
-    kept_edge_items.sort(
-        key=lambda item: (
-            0 if (item[0] in seed_set and item[1] in seed_set) else 1,
-            item[3],
-            item[0],
-            item[2],
-            item[1],
-        )
+    merged_edges, unique_edges_found, node_seed_neighbors = deduplicate_and_prioritize_edges(
+        kept_edge_items,
+        center_ids,
+        degree_in_bfs,
+        max_edges=max_edges,
     )
-    selected_edges = [GraphMapEdge(src=src, dst=dst, edge_type=etype, hop=ehop) for src, dst, etype, ehop in kept_edge_items[:max_edges]]
+    selected_edges = [
+        GraphMapEdge(
+            src=e.src,
+            dst=e.dst,
+            edge_type=e.edge_types[0] if e.edge_types else "related",
+            hop=e.hop,
+        )
+        for e in merged_edges
+    ]
     truncated_edges = total_edges_found > len(selected_edges)
 
     citations = list(center_ids) + list(selected_periphery_ids)
+    bridge_groups, _unique_by_seed, _other = _classify_periphery(periphery_nodes, center_ids, node_seed_neighbors)
+    bridge_ids = tuple(n.concept_id for _cnt, grp in bridge_groups for n in grp)
+    strand_counts = _compute_strand_counts(center_nodes + periphery_nodes)
+    attachment_filename = _safe_filename_slug(center_ids)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
     markdown = format_graph_map_markdown(
         concepts=toolkit.concepts,
         center_nodes=center_nodes,
@@ -376,6 +1028,50 @@ def build_graph_map(
         total_edges_found=total_edges_found,
         truncated_nodes=truncated_nodes,
         truncated_edges=truncated_edges,
+        merged_edges=merged_edges,
+    )
+    compact_card = format_compact_card(
+        question=cleaned,
+        seed_ids=center_ids,
+        center_nodes=center_nodes,
+        periphery_nodes=periphery_nodes,
+        merged_edges=merged_edges,
+        total_nodes_found=total_nodes_found,
+        total_edges_found=total_edges_found,
+        unique_edges_found=unique_edges_found,
+        elapsed_ms=elapsed_ms,
+        node_seed_neighbors=node_seed_neighbors,
+        strand_counts=strand_counts,
+        attachment_filename=attachment_filename,
+        max_chars=compact_max_chars,
+        max_bridges=compact_max_bridges,
+    )
+    thread_title = _clip_text(f"📚 詳細マップ: {cleaned}", 95)
+    thread_chunks = format_detail_chunks(
+        concepts=toolkit.concepts,
+        seed_ids=center_ids,
+        periphery_nodes=periphery_nodes,
+        merged_edges=merged_edges,
+        citations=citations,
+        node_seed_neighbors=node_seed_neighbors,
+        unique_edges_found=unique_edges_found,
+        max_chunk_chars=THREAD_CHUNK_MAX_CHARS,
+        skip_top_bridges=compact_max_bridges,
+    )
+    attachment_markdown = format_full_markdown_with_mermaid(
+        question=cleaned,
+        concepts=toolkit.concepts,
+        seed_ids=center_ids,
+        center_nodes=center_nodes,
+        periphery_nodes=periphery_nodes,
+        merged_edges=merged_edges,
+        citations=citations,
+        total_nodes_found=total_nodes_found,
+        total_edges_found=total_edges_found,
+        unique_edges_found=unique_edges_found,
+        node_seed_neighbors=node_seed_neighbors,
+        strand_counts=strand_counts,
+        elapsed_ms=elapsed_ms,
     )
 
     return GraphMapResult(
@@ -390,7 +1086,16 @@ def build_graph_map(
         total_edges_found=total_edges_found,
         truncated_nodes=truncated_nodes,
         truncated_edges=truncated_edges,
-        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        elapsed_ms=elapsed_ms,
         kb_concept_count=toolkit.concept_count,
         ranking_mode="bm25",
+        merged_edges=tuple(merged_edges),
+        unique_edges_found=unique_edges_found,
+        bridge_ids=bridge_ids,
+        strand_counts=strand_counts,
+        compact_card=compact_card,
+        thread_title=thread_title,
+        thread_chunks=tuple(thread_chunks),
+        attachment_filename=attachment_filename,
+        attachment_markdown=attachment_markdown,
     )

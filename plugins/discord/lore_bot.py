@@ -56,6 +56,11 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
 DEFAULT_DEEP_LLAMA_URL = "http://127.0.0.1:8086"
 DEFAULT_DEEP_LLAMA_SLOT = 1
 DEFAULT_DEEP_MAX_STEPS = 4
+DEFAULT_DEEP_MODE = "map"
+DEFAULT_DEEP_MAP_SEEDS = 3
+DEFAULT_DEEP_MAP_HOPS = 2
+DEFAULT_DEEP_MAP_MAX_NODES = 40
+DEFAULT_DEEP_MAP_MAX_EDGES = 60
 
 GREETING_PATTERNS = [
     r"^(こんにちは|こんばんは|おはよう|おはようございます|はじめまして|お疲れ様|おつかれさま|よろしく)",
@@ -178,6 +183,7 @@ def _load_react_agent_package() -> dict[str, types.ModuleType]:
         (f"{pkg_name}._kb_loader", "_kb_loader.py"),
         (f"{pkg_name}.events", "events.py"),
         (f"{pkg_name}.tools", "tools.py"),
+        (f"{pkg_name}.graph_map", "graph_map.py"),
         (f"{pkg_name}.llm", "llm.py"),
         (f"{pkg_name}.agent", "agent.py"),
     ):
@@ -369,6 +375,20 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
         "deep_enable_thinking": parse_bool_env(source.get("LORE_DEEP_ENABLE_THINKING"), default=False),
         "deep_debug": parse_bool_env(source.get("LORE_DEEP_DEBUG"), default=False),
         "deep_post_per_step": parse_bool_env(source.get("LORE_DEEP_POST_PER_STEP"), default=False),
+        "deep_mode": (
+            source.get("LORE_DEEP_MODE", "").strip().lower()
+            if source.get("LORE_DEEP_MODE", "").strip().lower() in {"map", "react"}
+            else DEFAULT_DEEP_MODE
+        ),
+        "deep_map_seeds": parse_positive_int(source.get("LORE_DEEP_MAP_SEEDS", ""), DEFAULT_DEEP_MAP_SEEDS, "LORE_DEEP_MAP_SEEDS"),
+        "deep_map_hops": parse_positive_int(source.get("LORE_DEEP_MAP_HOPS", ""), DEFAULT_DEEP_MAP_HOPS, "LORE_DEEP_MAP_HOPS"),
+        "deep_map_max_nodes": parse_positive_int(
+            source.get("LORE_DEEP_MAP_MAX_NODES", ""), DEFAULT_DEEP_MAP_MAX_NODES, "LORE_DEEP_MAP_MAX_NODES"
+        ),
+        "deep_map_max_edges": parse_positive_int(
+            source.get("LORE_DEEP_MAP_MAX_EDGES", ""), DEFAULT_DEEP_MAP_MAX_EDGES, "LORE_DEEP_MAP_MAX_EDGES"
+        ),
+        "deep_map_auto_thread": parse_bool_env(source.get("LORE_DEEP_MAP_AUTO_THREAD"), default=True),
         "deep_trace_file": deep_trace_file,
     }
 
@@ -647,6 +667,13 @@ class LoreEngine:
         self.deep_enable_thinking: bool = bool(cfg.get("deep_enable_thinking", False))
         self.deep_debug: bool = bool(cfg.get("deep_debug", False))
         self.deep_post_per_step: bool = bool(cfg.get("deep_post_per_step", False))
+        deep_mode_raw = str(cfg.get("deep_mode", DEFAULT_DEEP_MODE) or DEFAULT_DEEP_MODE).strip().lower()
+        self.deep_mode: str = deep_mode_raw if deep_mode_raw in {"map", "react"} else DEFAULT_DEEP_MODE
+        self.deep_map_seeds: int = int(cfg.get("deep_map_seeds", DEFAULT_DEEP_MAP_SEEDS))
+        self.deep_map_hops: int = int(cfg.get("deep_map_hops", DEFAULT_DEEP_MAP_HOPS))
+        self.deep_map_max_nodes: int = int(cfg.get("deep_map_max_nodes", DEFAULT_DEEP_MAP_MAX_NODES))
+        self.deep_map_max_edges: int = int(cfg.get("deep_map_max_edges", DEFAULT_DEEP_MAP_MAX_EDGES))
+        self.deep_map_auto_thread: bool = bool(cfg.get("deep_map_auto_thread", True))
         deep_trace_raw = cfg.get("deep_trace_file")
         self.deep_trace_file: pathlib.Path | None = pathlib.Path(deep_trace_raw).expanduser() if deep_trace_raw else None
         self._deep_toolkit: Any = None
@@ -674,6 +701,64 @@ class LoreEngine:
         self._deep_toolkit = toolkit
         self._deep_registry = registry
         return toolkit, registry
+
+    def _run_deep_map_unlocked(
+        self,
+        query: str,
+        *,
+        debug_enabled: bool,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        mods = _load_react_agent_package()
+        gm_mod = mods["react_agent.graph_map"]
+
+        toolkit, _registry = self._ensure_deep_toolkit()
+        gm_cfg = gm_mod.GraphMapConfig(
+            seed_top_k=self.deep_map_seeds,
+            hops=self.deep_map_hops,
+            max_nodes=self.deep_map_max_nodes,
+            max_edges=self.deep_map_max_edges,
+        )
+        gm_result = gm_mod.build_graph_map(toolkit, query, gm_cfg)
+
+        if self.deep_trace_file is not None:
+            self.deep_trace_file.parent.mkdir(parents=True, exist_ok=True)
+            with self.deep_trace_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(gm_result.to_dict(), ensure_ascii=False) + "\n")
+
+        reply = gm_result.compact_card.strip() or gm_result.markdown.strip() or OUT_OF_KNOWLEDGE_REPLY
+        attachment = (
+            {"filename": gm_result.attachment_filename, "content": gm_result.attachment_markdown}
+            if gm_result.attachment_filename and gm_result.attachment_markdown
+            else None
+        )
+        logger.info(
+            "Deep graph_map reply: seeds=%s nodes=%s/%s unique_edges=%s/%s card_chars=%s thread_chunks=%s latency=%.3fs debug=%s",
+            gm_result.seed_ids,
+            len(gm_result.citations),
+            gm_result.total_nodes_found,
+            gm_result.unique_edges_found,
+            gm_result.total_edges_found,
+            len(reply),
+            len(gm_result.thread_chunks),
+            time.perf_counter() - t0,
+            debug_enabled,
+        )
+        return {
+            "mode": "deep_graph_map",
+            "topic": None,
+            "reply": reply,
+            "citations": gm_result.citations,
+            "visited_concepts": gm_result.citations,
+            "stop_reason": "graph_map",
+            "total_steps": 1,
+            "progress_delivered": False,
+            "slot_erased": None,
+            "latency_s": round(time.perf_counter() - t0, 3),
+            "attachment": attachment,
+            "thread_title": gm_result.thread_title if self.deep_map_auto_thread else "",
+            "thread_chunks": list(gm_result.thread_chunks) if self.deep_map_auto_thread else [],
+        }
 
     def _run_deep_agent_unlocked(
         self,
@@ -789,6 +874,8 @@ class LoreEngine:
         )
 
         with self._deep_lock:
+            if self.deep_mode == "map":
+                return self._run_deep_map_unlocked(query, debug_enabled=debug_enabled)
             if self.deep_llama_slot == 0:
                 with self._lock:
                     self.slot_lock_file.parent.mkdir(parents=True, exist_ok=True)
@@ -950,6 +1037,7 @@ class LoreEngine:
 # discord.py is not installed on the host.
 CONTAINER_WORKER_CODE = r"""
 import asyncio
+import io
 import json
 import logging
 import os
@@ -1138,9 +1226,39 @@ async def on_message(message):
 
             if resp is not None and not resp.get("progress_delivered"):
                 reply = (resp.get("reply") or "").strip()
+                attachment = resp.get("attachment")
+                thread_title = (resp.get("thread_title") or "").strip()
+                thread_chunks = resp.get("thread_chunks") or []
+                is_thread = isinstance(message.channel, discord.Thread)
+                file_obj = None
+                if isinstance(attachment, dict) and attachment.get("filename") and attachment.get("content"):
+                    file_obj = discord.File(
+                        io.BytesIO(str(attachment["content"]).encode("utf-8")),
+                        filename=str(attachment["filename"]),
+                    )
+                sent_msg = None
                 if reply:
-                    for i in range(0, len(reply), 1900):
-                        await message.channel.send(reply[i:i+1900])
+                    chunks = [reply[i:i+1900] for i in range(0, len(reply), 1900)]
+                    for idx, chunk in enumerate(chunks):
+                        if idx == 0 and file_obj is not None:
+                            sent_msg = await message.channel.send(chunk, file=file_obj)
+                        else:
+                            sent_msg = await message.channel.send(chunk)
+                elif file_obj is not None:
+                    sent_msg = await message.channel.send(file=file_obj)
+
+                if thread_chunks:
+                    target = message.channel if is_thread else None
+                    if target is None and sent_msg is not None and thread_title:
+                        try:
+                            target = await sent_msg.create_thread(name=thread_title[:95])
+                        except Exception as exc:
+                            log.warning("Failed to create detail thread: %s", exc)
+                    if target is not None:
+                        for tchunk in thread_chunks:
+                            text = str(tchunk or "").strip()
+                            for i in range(0, len(text), 1900):
+                                await target.send(text[i:i+1900])
 
 threading.Thread(target=stdin_reader, daemon=True).start()
 client.run(TOKEN, log_handler=None)
@@ -1354,6 +1472,7 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
                 _send_to_worker({"id": _rid, "type": "progress", "op": op_dict["op"], "text": op_dict["text"]})
 
             progress_delivered = False
+            final_extra: dict[str, Any] = {}
             try:
                 res = engine.handle_query(
                     content=ev.get("content", ""),
@@ -1365,6 +1484,12 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
                 )
                 reply = res["reply"]
                 progress_delivered = bool(res.get("progress_delivered", False))
+                if res.get("attachment"):
+                    final_extra["attachment"] = res["attachment"]
+                if res.get("thread_title"):
+                    final_extra["thread_title"] = res["thread_title"]
+                if res.get("thread_chunks"):
+                    final_extra["thread_chunks"] = res["thread_chunks"]
                 logger.info(
                     "Delivered req_id=%s mode=%s topic=%s erased=%s progress_delivered=%s reply=%s",
                     rid,
@@ -1377,7 +1502,9 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
             except Exception as exc:
                 logger.error("Error handling req_id=%s: %s", rid, exc, exc_info=True)
                 reply = ERROR_FALLBACK_REPLY
-            _send_to_worker({"id": rid, "type": "final", "reply": reply, "progress_delivered": progress_delivered})
+            frame_out: dict[str, Any] = {"id": rid, "type": "final", "reply": reply, "progress_delivered": progress_delivered}
+            frame_out.update(final_extra)
+            _send_to_worker(frame_out)
 
     try:
         for line in proc.stdout:

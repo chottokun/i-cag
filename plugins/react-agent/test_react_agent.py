@@ -968,6 +968,65 @@ class TestGraphMap(unittest.TestCase):
         record = json.loads(lines[0])
         self.assertGreaterEqual(len(record["citations"]), 1)
 
+    def test_proposal_a_edge_dedup_description_summary_and_compact_card(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            concepts = root / "concepts"
+            concepts.mkdir(parents=True)
+            (concepts / "alpha.md").write_text(
+                "---\ntitle: Alpha System（長い副題）\n"
+                "description: Alphaの説明文を優先して表示する。\n"
+                "tags: [strand/core, alpha]\n---\n\n"
+                "## 主張\n（要旨と本文 §1 に基づく。）Alphaの主張本文。\n\n## 関連概念\n- [beta](beta.md)\n- [bridge-1](bridge-1.md)\n- [a-only](a-only.md)\n",
+                encoding="utf-8",
+            )
+            (concepts / "beta.md").write_text(
+                "---\ntitle: Beta System（別の副題）\n"
+                "description: Betaの説明文。\n"
+                "tags: [strand/core, beta]\n---\n\n"
+                "## 主張\nBetaの主張。\n\n## 関連概念\n- [alpha](alpha.md)\n- [bridge-1](bridge-1.md)\n- [b-only](b-only.md)\n",
+                encoding="utf-8",
+            )
+            (concepts / "bridge-1.md").write_text(
+                "---\ntitle: Bridge Hub\ndescription: 共通橋渡し概念。\ntags: [strand/other]\n---\n\n## 主張\n橋渡し。\n",
+                encoding="utf-8",
+            )
+            (concepts / "a-only.md").write_text(
+                "---\ntitle: Alpha Unique\ndescription: Alpha固有。\ntags: [strand/core]\n---\n\n## 主張\n固有A。\n",
+                encoding="utf-8",
+            )
+            (concepts / "b-only.md").write_text(
+                "---\ntitle: Beta Unique\ndescription: Beta固有。\ntags: [strand/core]\n---\n\n## 主張\n固有B。\n",
+                encoding="utf-8",
+            )
+            tk = tools.OkfKbToolkit(root, exclude_fto=True)
+            cfg = graph_map.GraphMapConfig(seed_top_k=2, hops=1, max_nodes=20, max_edges=20)
+            res = graph_map.build_graph_map(tk, "Alpha Beta", cfg)
+
+            # Description preferred over claim note prefix
+            alpha_node = next(n for n in res.center_nodes if n.concept_id == "alpha")
+            self.assertIn("Alphaの説明文", alpha_node.summary)
+            self.assertNotIn("要旨と本文", alpha_node.summary)
+
+            # Bidirectional related/related_in collapsed to single ↔ edge
+            direct = [e for e in res.merged_edges if e.category == "seed_to_seed"]
+            self.assertEqual(len(direct), 1)
+            self.assertEqual(direct[0].symbol, "↔")
+
+            # Bridge prioritized before seed-unique
+            self.assertIn("bridge-1", res.bridge_ids)
+            cats = [e.category for e in res.merged_edges]
+            self.assertLess(cats.index("bridge"), cats.index("seed_unique"))
+
+            # Compact card <= 1400 chars, full md + Mermaid attachment, thread chunks <= 1900
+            self.assertLessEqual(len(res.compact_card), 1400)
+            self.assertIn("Alpha System", res.compact_card)
+            self.assertIn("```mermaid", res.attachment_markdown)
+            self.assertTrue(res.attachment_filename.endswith(".md"))
+            self.assertIn("other", dict(res.strand_counts))
+            for chunk in res.thread_chunks:
+                self.assertLessEqual(len(chunk), 1900)
+
 
 if __name__ == "__main__":
     unittest.main()
