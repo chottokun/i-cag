@@ -73,8 +73,11 @@ GREETING_REPLY = "こんにちは。お調べ司書でございます。所蔵�
 ERROR_FALLBACK_REPLY = "申し訳ございません。お調べ中にエラーが発生いたしました。少し待ってからもう一度お尋ねください。"
 DEEP_NOT_CONFIGURED_REPLY = "詳細調査モード（!deep）は現在設定されていません。LORE_DEEP_KB_ROOT を設定してください。"
 DEEP_EMPTY_QUERY_REPLY = "調査したい内容を指定してください（例: `!deep KVキャッシュの仕組み`）。"
+MAP_NOT_CONFIGURED_REPLY = "関係マップモード（!map）は現在設定されていません。LORE_DEEP_KB_ROOT を設定してください。"
+MAP_EMPTY_QUERY_REPLY = "関係マップを表示したい内容を指定してください（例: `!map KVキャッシュ`）。"
 
 DEEP_COMMAND_RE = re.compile(r"^(?:[!！/]deep|[!！]調査)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+MAP_COMMAND_RE = re.compile(r"^(?:[!！/]map|[!！]関係)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 
 IPC_PREFIX = "__LORE_IPC__"
 
@@ -198,6 +201,18 @@ def parse_deep_command(content: str) -> tuple[bool, str, bool]:
         debug_override = True
         rest = rest[len("--debug ") :].strip()
     return True, rest, debug_override
+
+
+def parse_map_command(content: str) -> tuple[bool, str]:
+    """Detect relation-map commands (`!map`, `/map`, `!関係`).
+
+    Returns ``(is_map, query)``.
+    """
+    cleaned = (content or "").strip()
+    match = MAP_COMMAND_RE.match(cleaned)
+    if match is None:
+        return False, cleaned
+    return True, (match.group(1) or "").strip()
 
 
 def _load_react_agent_package() -> dict[str, types.ModuleType]:
@@ -940,6 +955,123 @@ class LoreEngine:
             "latency_s": round(time.perf_counter() - t0, 3),
         }
 
+    def _run_map_unlocked(self, query: str) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        mods = _load_react_agent_package()
+        gm_mod = mods["react_agent.graph_map"]
+
+        toolkits = self._ensure_deep_toolkits()
+        gm_cfg = gm_mod.GraphMapConfig(
+            seed_top_k=self.deep_map_seeds,
+            hops=self.deep_map_hops,
+            max_nodes=self.deep_map_max_nodes,
+            max_edges=self.deep_map_max_edges,
+            min_seed_score=self.deep_map_min_score,
+            min_seed_coverage=self.deep_map_min_coverage,
+        )
+        if len(toolkits) > 1 and hasattr(gm_mod, "build_multi_kb_graph_map"):
+            gm_result = gm_mod.build_multi_kb_graph_map(toolkits, query, gm_cfg)
+        else:
+            only_tk = next(iter(toolkits.values()))
+            gm_result = gm_mod.build_graph_map(only_tk, query, gm_cfg)
+
+        if self.deep_trace_file is not None:
+            self.deep_trace_file.parent.mkdir(parents=True, exist_ok=True)
+            with self.deep_trace_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(gm_result.to_dict(), ensure_ascii=False) + "\n")
+
+        if getattr(gm_result, "below_threshold", False) or not gm_result.seed_ids:
+            logger.info(
+                "Relation map below threshold: top_score=%.3f top_cov=%.3f latency=%.3fs query=%s",
+                getattr(gm_result, "top_seed_score", 0.0),
+                getattr(gm_result, "top_seed_coverage", 0.0),
+                time.perf_counter() - t0,
+                query[:80],
+            )
+            return {
+                "mode": "relation_map",
+                "topic": None,
+                "kb": None,
+                "reply": OUT_OF_KNOWLEDGE_REPLY,
+                "reply_chunks": [OUT_OF_KNOWLEDGE_REPLY],
+                "citations": [],
+                "visited_concepts": [],
+                "stop_reason": "below_threshold",
+                "total_steps": 1,
+                "progress_delivered": False,
+                "slot_erased": None,
+                "latency_s": round(time.perf_counter() - t0, 3),
+                "attachment": None,
+                "thread_title": "",
+                "thread_chunks": [],
+            }
+
+        reply = gm_result.relation_card.strip() or OUT_OF_KNOWLEDGE_REPLY
+        reply_chunks = gm_mod.split_card_messages(reply, max_chars=1900, max_messages=2)
+        logger.info(
+            "Relation map reply: kb=%s seeds=%s unique_edges=%s/%s card_chars=%s latency=%.3fs",
+            getattr(gm_result, "kb_name", ""),
+            gm_result.seed_ids,
+            gm_result.unique_edges_found,
+            gm_result.total_edges_found,
+            len(reply),
+            time.perf_counter() - t0,
+        )
+        return {
+            "mode": "relation_map",
+            "topic": None,
+            "kb": getattr(gm_result, "kb_name", "") or None,
+            "reply": reply,
+            "reply_chunks": reply_chunks,
+            "citations": gm_result.citations,
+            "visited_concepts": gm_result.citations,
+            "stop_reason": "relation_map",
+            "total_steps": 1,
+            "progress_delivered": False,
+            "slot_erased": None,
+            "latency_s": round(time.perf_counter() - t0, 3),
+            "attachment": None,
+            "thread_title": "",
+            "thread_chunks": [],
+        }
+
+    def _handle_map_query(
+        self,
+        query: str,
+        *,
+        author: str,
+        author_id: int,
+        channel_id: int,
+    ) -> dict[str, Any]:
+        if not query:
+            return {
+                "mode": "map_usage",
+                "topic": None,
+                "reply": MAP_EMPTY_QUERY_REPLY,
+                "citations": [],
+                "progress_delivered": False,
+                "slot_erased": None,
+            }
+        if not self.deep_kb_roots:
+            return {
+                "mode": "map_not_configured",
+                "topic": None,
+                "reply": MAP_NOT_CONFIGURED_REPLY,
+                "citations": [],
+                "progress_delivered": False,
+                "slot_erased": None,
+            }
+
+        logger.info(
+            "Processing relation map turn from %s (%s) ch=%s: %s",
+            author,
+            author_id,
+            channel_id,
+            query[:80],
+        )
+        with self._deep_lock:
+            return self._run_map_unlocked(query)
+
     def _handle_deep_query(
         self,
         query: str,
@@ -1013,6 +1145,15 @@ class LoreEngine:
                 "citations": [],
                 "slot_erased": None,
             }
+
+        is_map, map_query = parse_map_command(cleaned)
+        if is_map:
+            return self._handle_map_query(
+                map_query,
+                author=author,
+                author_id=author_id,
+                channel_id=channel_id,
+            )
 
         is_deep, deep_query, debug_override = parse_deep_command(cleaned)
         if is_deep:

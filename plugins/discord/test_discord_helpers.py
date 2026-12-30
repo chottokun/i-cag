@@ -275,6 +275,15 @@ class TestLoreDeepMode(unittest.TestCase):
         self.assertEqual(lore_bot.parse_deep_command("!deep --debug"), (True, "", True))
         self.assertEqual(lore_bot.parse_deep_command("!deepest something"), (False, "!deepest something", False))
 
+    def test_parse_map_command_variants(self) -> None:
+        self.assertEqual(lore_bot.parse_map_command("普通の質問"), (False, "普通の質問"))
+        self.assertEqual(lore_bot.parse_map_command("!map KVキャッシュとは"), (True, "KVキャッシュとは"))
+        self.assertEqual(lore_bot.parse_map_command("/MAP   詳しく調べて"), (True, "詳しく調べて"))
+        self.assertEqual(lore_bot.parse_map_command("！map Prefix Cache"), (True, "Prefix Cache"))
+        self.assertEqual(lore_bot.parse_map_command("!関係 Prefix Cache"), (True, "Prefix Cache"))
+        self.assertEqual(lore_bot.parse_map_command("!map"), (True, ""))
+        self.assertEqual(lore_bot.parse_map_command("!mapper something"), (False, "!mapper something"))
+
     def test_load_config_deep_env_vars(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             kb = pathlib.Path(tmpdir) / "kb"
@@ -465,6 +474,56 @@ class TestLoreDeepMode(unittest.TestCase):
             self.assertEqual(res_noise["citations"], [])
             self.assertIsNone(res_noise["attachment"])
             self.assertEqual(res_noise["reply"], lore_bot.OUT_OF_KNOWLEDGE_REPLY)
+
+    def test_lore_engine_map_command_top10_only_and_deep_has_no_relations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            kb = root / "kb-test"
+            concepts = kb / "concepts"
+            concepts.mkdir(parents=True)
+            links = "\n".join(f"- [node-{i:02d}](node-{i:02d}.md)" for i in range(15))
+            (concepts / "center.md").write_text(
+                "---\ntitle: Center Hub\ndescription: Center full description stays in deep card only.\ntags: [strand/core]\n---\n\n"
+                f"## 主張\n主張。\n\n## 関連概念\n{links}\n",
+                encoding="utf-8",
+            )
+            for i in range(15):
+                (concepts / f"node-{i:02d}.md").write_text(
+                    f"---\ntitle: Periph {i:02d}\ndescription: Secret detail {i:02d}.\ntags: [strand/other]\n---\n\n## 主張\n主張。\n",
+                    encoding="utf-8",
+                )
+            engine, _cfg = self._create_synthetic_kb_and_engine(tmpdir, with_deep_kb=True, deep_mode="map")
+            engine.deep_kb_roots = [kb]
+            engine._deep_toolkits = None
+
+            # !deep card has NO relation map section
+            res_deep = engine.handle_query("!deep Center Hub", "Alice", 1, 10, True)
+            self.assertEqual(res_deep["mode"], "deep_graph_map")
+            self.assertIn("Center full description stays in deep card only.", res_deep["reply"])
+            self.assertNotIn("**🔗 関係", res_deep["reply"])
+
+            # !map returns Top 10 relations only, no center desc, no periphery, no attachment, no thread
+            res_map = engine.handle_query("!map Center Hub", "Alice", 1, 10, True)
+            self.assertEqual(res_map["mode"], "relation_map")
+            self.assertEqual(res_map["stop_reason"], "relation_map")
+            self.assertIn("**🔗 関係マップ:", res_map["reply"])
+            self.assertIn("**🔗 関係（上位 10 / 15 ペア）**", res_map["reply"])
+            self.assertIn("（ほか 5 ペア）", res_map["reply"])
+            self.assertEqual(res_map["reply"].count("\n- Center Hub "), 10)
+            self.assertNotIn("Center full description stays in deep card only.", res_map["reply"])
+            self.assertNotIn("**🌐 周辺概念", res_map["reply"])
+            self.assertIsNone(res_map["attachment"])
+            self.assertEqual(res_map["thread_title"], "")
+            self.assertEqual(res_map["thread_chunks"], [])
+
+            # Empty !map returns usage
+            res_empty = engine.handle_query("!map", "Alice", 1, 10, True)
+            self.assertEqual(res_empty["mode"], "map_usage")
+
+            # !map without configured KB returns not_configured
+            engine.deep_kb_roots = []
+            res_nokb = engine.handle_query("!map Center Hub", "Alice", 1, 10, True)
+            self.assertEqual(res_nokb["mode"], "map_not_configured")
 
 
 if __name__ == "__main__":

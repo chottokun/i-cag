@@ -27,6 +27,7 @@ from .graph_map import (
     format_detail_chunks,
     format_full_markdown_with_mermaid,
     format_graph_map_markdown,
+    format_relation_map_card,
     parse_kb_roots,
     split_card_messages,
 )
@@ -68,6 +69,7 @@ __all__ = [
     "format_event_user",
     "format_full_markdown_with_mermaid",
     "format_graph_map_markdown",
+    "format_relation_map_card",
     "parse_kb_roots",
     "parse_react_step",
     "split_card_messages",

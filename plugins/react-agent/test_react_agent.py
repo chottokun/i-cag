@@ -1098,12 +1098,21 @@ class TestGraphMap(unittest.TestCase):
             self.assertNotIn("Periph 10", card)
             self.assertNotIn("Secret detail 00", card)
             self.assertIn("（ほか 5 概念）", card)
-            # Top 10 relations, rest count only
-            self.assertIn("**🔗 関係（上位 10 / 15 ペア）**", card)
-            self.assertIn("（ほか 5 ペア）", card)
-            self.assertEqual(card.count("\n- Center Hub "), 10)
+            # !deep compact card has NO relation map section
+            self.assertNotIn("**🔗 関係", card)
+            self.assertNotIn("\n- Center Hub ", card)
             # Single compact message well under 1900 chars
             self.assertLessEqual(len(card), 1900)
+
+            # Separate !map relation card has Top 10 relations only
+            rel_card = res.relation_card
+            self.assertIn("**🔗 関係マップ:", rel_card)
+            self.assertIn("**🔗 関係（上位 10 / 15 ペア）**", rel_card)
+            self.assertIn("（ほか 5 ペア）", rel_card)
+            self.assertEqual(rel_card.count("\n- Center Hub "), 10)
+            self.assertNotIn("Center full description must stay intact.", rel_card)
+            self.assertNotIn("**🌐 周辺概念", rel_card)
+            self.assertLessEqual(len(rel_card), 1900)
 
     def test_parse_kb_roots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

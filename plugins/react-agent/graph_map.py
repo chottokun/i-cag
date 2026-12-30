@@ -101,6 +101,7 @@ class GraphMapResult:
     bridge_ids: tuple[str, ...] = ()
     strand_counts: tuple[tuple[str, int], ...] = ()
     compact_card: str = ""
+    relation_card: str = ""
     thread_title: str = ""
     thread_chunks: tuple[str, ...] = ()
     attachment_filename: str = ""
@@ -606,17 +607,18 @@ def format_compact_card(
     max_messages: int = COMPACT_CARD_MAX_MESSAGES,
     kb_name: str = "",
 ) -> str:
-    """Format the main-channel Discord compact card (v3).
+    """Format the main-channel Discord compact card for ``!deep`` (no relation map).
 
     - Center concepts keep their full untruncated description.
     - Periphery concepts show Top ``max_periphery`` (default 10) names compactly
       (bridges prioritized first, then deterministic BFS order); the rest as a count only.
-    - Relations show Top ``max_relations`` (default 10) deduplicated/prioritized edges;
-      the rest as a count only.
+    - Relations are omitted from ``!deep``; use :func:`format_relation_map_card` (``!map``).
     - Stays in a single message when ``<= max_chars``; otherwise split cleanly at section
       boundaries into at most ``max_messages`` messages via :func:`split_card_messages`.
     """
     _ = max_bridges  # Retained for backwards compatibility with callers.
+    _ = max_relations  # Relations moved to separate !map card.
+    _ = merged_edges  # Relations moved to separate !map card.
     title_q = _clip_text(question, 60)
     shown_nodes = len(center_nodes) + len(periphery_nodes)
     bridge_groups, _unique_by_seed, _other = _classify_periphery(periphery_nodes, seed_ids, node_seed_neighbors)
@@ -632,15 +634,6 @@ def format_compact_card(
         empty_card = f"**🗺️ 知識マップ: `{title_q}`**\n該当する中心概念は見つかりませんでした。\n{footer}"
         return _clip_text(empty_card, max_chars)
 
-    all_nodes = center_nodes + periphery_nodes
-    name_map: dict[str, str] = {}
-    for n in all_nodes:
-        name_map[n.concept_id] = _short_title(n.title)
-    if concepts:
-        for cid, cdata in concepts.items():
-            if cid not in name_map:
-                name_map[cid] = _short_title(str(cdata.get("title") or cid))
-
     # Build deterministic periphery order: bridges first (highest seed touch), then remaining periphery.
     ordered_periphery: list[GraphMapNode] = []
     seen_p: set[str] = set()
@@ -652,9 +645,6 @@ def format_compact_card(
     total_periphery_all = max(len(ordered_periphery), max(0, total_nodes_found - len(center_nodes)))
     shown_periphery = ordered_periphery[: max(0, max_periphery)]
     rem_periphery = max(0, total_periphery_all - len(shown_periphery))
-
-    shown_relations = merged_edges[: max(0, max_relations)]
-    rem_relations = max(0, unique_edges_found - len(shown_relations))
 
     strand_counts_text = " · ".join(f"`{name}` {count}" for name, count in strand_counts) if strand_counts else "（なし）"
 
@@ -682,20 +672,6 @@ def format_compact_card(
         lines.append("")
         lines.append(f"**🌐 周辺概念**: {total_periphery_all} 件")
 
-    if shown_relations:
-        lines.append("")
-        rel_header = f"**🔗 関係（上位 {len(shown_relations)} / {unique_edges_found} ペア）**"
-        lines.append(rel_header)
-        for edge in shown_relations:
-            src_name = name_map.get(edge.src, edge.src)
-            dst_name = name_map.get(edge.dst, edge.dst)
-            lines.append(f"- {src_name} {edge.symbol} {dst_name}")
-        if rem_relations > 0:
-            lines.append(f"（ほか {rem_relations} ペア）")
-    elif unique_edges_found > 0:
-        lines.append("")
-        lines.append(f"**🔗 関係**: {unique_edges_found} ペア")
-
     lines.append("")
     lines.append(f"**🏷️ 分野（{shown_nodes} / {total_nodes_found} 概念）**: {strand_counts_text}")
 
@@ -703,6 +679,64 @@ def format_compact_card(
         lines.append(f"📎 全文・Mermaid: `{attachment_filename}`")
     lines.append(footer)
     return "\n".join(lines)
+
+
+def format_relation_map_card(
+    *,
+    question: str,
+    center_nodes: list[GraphMapNode],
+    periphery_nodes: list[GraphMapNode],
+    merged_edges: list[MergedEdge],
+    total_nodes_found: int,
+    total_edges_found: int,
+    unique_edges_found: int,
+    elapsed_ms: float,
+    max_chars: int = COMPACT_CARD_MAX_CHARS,
+    max_relations: int = COMPACT_CARD_MAX_RELATIONS,
+    concepts: dict[str, dict[str, Any]] | None = None,
+    kb_name: str = "",
+) -> str:
+    """Format a relations-only Discord card for ``!map`` (Top ``max_relations`` edges)."""
+    title_q = _clip_text(question, 60)
+    shown_nodes = len(center_nodes) + len(periphery_nodes)
+    kb_suffix = f" / kb={kb_name}" if kb_name else ""
+    footer = (
+        f"⏱ `relation_map`{kb_suffix} / nodes={shown_nodes}/{total_nodes_found}"
+        f" / edges={unique_edges_found} unique ({total_edges_found} found) / {elapsed_ms:.1f}ms"
+    )
+    if not center_nodes:
+        empty_card = f"**🔗 関係マップ: `{title_q}`**\n該当する関係は見つかりませんでした。\n{footer}"
+        return _clip_text(empty_card, max_chars)
+
+    name_map: dict[str, str] = {}
+    for n in (*center_nodes, *periphery_nodes):
+        name_map[n.concept_id] = _short_title(n.title)
+    if concepts:
+        for cid, cdata in concepts.items():
+            if cid not in name_map:
+                name_map[cid] = _short_title(str(cdata.get("title") or cid))
+
+    shown_relations = merged_edges[: max(0, max_relations)]
+    rem_relations = max(0, unique_edges_found - len(shown_relations))
+
+    lines: list[str] = [f"**🔗 関係マップ: `{title_q}`**", ""]
+    if shown_relations:
+        lines.append(f"**🔗 関係（上位 {len(shown_relations)} / {unique_edges_found} ペア）**")
+        for edge in shown_relations:
+            src_name = name_map.get(edge.src, edge.src)
+            dst_name = name_map.get(edge.dst, edge.dst)
+            lines.append(f"- {src_name} {edge.symbol} {dst_name}")
+        if rem_relations > 0:
+            lines.append(f"（ほか {rem_relations} ペア）")
+    else:
+        lines.append("該当する関係エッジはありません。")
+
+    lines.append("")
+    lines.append(footer)
+    text = "\n".join(lines)
+    if len(text) <= max_chars:
+        return text
+    return text[: max(0, max_chars - 1)].rstrip() + "…"
 
 
 def _pack_lines_into_chunks(header: str, lines: list[str], max_chars: int = THREAD_CHUNK_MAX_CHARS) -> list[str]:
@@ -990,6 +1024,17 @@ def _empty_result(
         attachment_filename="",
         kb_name=resolved_kb_name if not below_threshold else "",
     )
+    relation_card = format_relation_map_card(
+        question=question or "（空の質問）",
+        center_nodes=[],
+        periphery_nodes=[],
+        merged_edges=[],
+        total_nodes_found=0,
+        total_edges_found=0,
+        unique_edges_found=0,
+        elapsed_ms=elapsed_ms,
+        kb_name=resolved_kb_name if not below_threshold else "",
+    )
     return GraphMapResult(
         question=question,
         seed_ids=[],
@@ -1006,6 +1051,7 @@ def _empty_result(
         kb_concept_count=concept_count,
         ranking_mode="bm25",
         compact_card=compact,
+        relation_card=relation_card,
         thread_title="",
         thread_chunks=(),
         attachment_filename="",
@@ -1208,6 +1254,20 @@ def _build_graph_map_from_seeds(
         center_descriptions=center_descriptions,
         kb_name=resolved_kb_name,
     )
+    relation_card = format_relation_map_card(
+        question=cleaned,
+        center_nodes=center_nodes,
+        periphery_nodes=periphery_nodes,
+        merged_edges=merged_edges,
+        total_nodes_found=total_nodes_found,
+        total_edges_found=total_edges_found,
+        unique_edges_found=unique_edges_found,
+        elapsed_ms=elapsed_ms,
+        max_chars=compact_max_chars,
+        max_relations=compact_max_relations,
+        concepts=toolkit.concepts,
+        kb_name=resolved_kb_name,
+    )
     thread_title = _clip_text(f"📚 詳細マップ: {cleaned}", 95)
     thread_chunks = format_detail_chunks(
         concepts=toolkit.concepts,
@@ -1256,6 +1316,7 @@ def _build_graph_map_from_seeds(
         bridge_ids=bridge_ids,
         strand_counts=strand_counts,
         compact_card=compact_card,
+        relation_card=relation_card,
         thread_title=thread_title,
         thread_chunks=tuple(thread_chunks),
         attachment_filename=attachment_filename,
