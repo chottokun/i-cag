@@ -244,6 +244,43 @@ def strip_command_footer(text: str) -> str:
     return cleaned
 
 
+def normalize_replied_query(text: str) -> str:
+    """Normalize a replied message into a clean fallback query for view commands.
+
+    Strips any appended command-help footer and any leading view-command prefix
+    (e.g. ``!deep``, ``!map``, ``!concepts``) so replying ``!map`` to Lora's
+    ``!deep foo`` answer searches for ``foo``.
+    """
+    cleaned = strip_command_footer(text)
+    if not cleaned:
+        return ""
+    is_deep, deep_q, _dbg = parse_deep_command(cleaned)
+    if is_deep:
+        return deep_q
+    is_map, map_q = parse_map_command(cleaned)
+    if is_map:
+        return map_q
+    is_concepts, concepts_q = parse_concepts_command(cleaned)
+    if is_concepts:
+        return concepts_q
+    return cleaned
+
+
+def append_command_footer(answer: str, limit: int = 1900) -> tuple[str, list[str]]:
+    """Append ``COMMAND_HELP_FOOTER`` without ever splitting the footer mid-line."""
+    body = (answer or "").strip()
+    full = body + COMMAND_HELP_FOOTER
+    if len(full) <= limit:
+        return full, [full]
+    body_chunks = split_discord_message(body, limit=limit)
+    footer_text = COMMAND_HELP_FOOTER.lstrip("\n")
+    if body_chunks and len(body_chunks[-1]) + 2 + len(footer_text) <= limit:
+        body_chunks[-1] = body_chunks[-1] + COMMAND_HELP_FOOTER
+    else:
+        body_chunks.append(footer_text)
+    return full, body_chunks
+
+
 def _load_react_agent_package() -> dict[str, types.ModuleType]:
     """Load sibling ``plugins/react-agent`` modules via importlib without mutating sys.path."""
     pkg_dir = ROOT.parent / "react-agent"
@@ -1293,7 +1330,7 @@ class LoreEngine:
                 "slot_erased": None,
             }
 
-        fallback_query = strip_command_footer(replied_query)
+        fallback_query = normalize_replied_query(replied_query)
 
         is_concepts, concepts_query = parse_concepts_command(cleaned)
         if is_concepts:
@@ -1409,10 +1446,12 @@ class LoreEngine:
                 lib.get("temp_snap_deleted"),
                 cids,
             )
+            reply_with_footer, reply_chunks = append_command_footer(answer, limit=1900)
             return {
                 "mode": "shelf_answer",
                 "topic": topic,
-                "reply": answer + COMMAND_HELP_FOOTER,
+                "reply": reply_with_footer,
+                "reply_chunks": reply_chunks,
                 "citations": cids,
                 "slot_erased": lib.get("slot_erased"),
                 "temp_snap_deleted": lib.get("temp_snap_deleted"),
@@ -1828,14 +1867,42 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
                     reply = ERROR_FALLBACK_REPLY
 
                 if not progress_delivered:
+                    import io
+
+                    attachment = res.get("attachment")
+                    thread_title = (res.get("thread_title") or "").strip()
+                    thread_chunks = res.get("thread_chunks") or []
+                    file_obj = None
+                    if isinstance(attachment, dict) and attachment.get("filename") and attachment.get("content"):
+                        file_obj = discord.File(
+                            io.BytesIO(str(attachment["content"]).encode("utf-8")),
+                            filename=str(attachment["filename"]),
+                        )
                     resp_chunks = res.get("reply_chunks")
                     chunks = (
                         [str(c) for c in resp_chunks if str(c).strip()]
                         if isinstance(resp_chunks, list) and resp_chunks
                         else split_discord_message(reply)
                     )
-                    for chunk in chunks:
-                        await message.channel.send(chunk)
+                    sent_msg = None
+                    if chunks:
+                        for idx, chunk in enumerate(chunks):
+                            if idx == 0 and file_obj is not None:
+                                sent_msg = await message.channel.send(chunk, file=file_obj)
+                            else:
+                                sent_msg = await message.channel.send(chunk)
+                    elif file_obj is not None:
+                        sent_msg = await message.channel.send(file=file_obj)
+
+                    if thread_chunks:
+                        target = message.channel if isinstance(message.channel, discord.Thread) else None
+                        if target is None and sent_msg is not None and thread_title:
+                            with contextlib.suppress(Exception):
+                                target = await sent_msg.create_thread(name=thread_title[:95])
+                        if target is not None:
+                            for tchunk in thread_chunks:
+                                for piece in split_discord_message(str(tchunk or "").strip()):
+                                    await target.send(piece)
 
     client.run(token, log_handler=None)
     return 0

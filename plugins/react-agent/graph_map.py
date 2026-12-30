@@ -737,7 +737,15 @@ def format_relation_map_card(
     text = "\n".join(lines)
     if len(text) <= max_chars:
         return text
-    return text[: max(0, max_chars - 1)].rstrip() + "…"
+    body_lines = lines[:-2]
+    suffix = f"\n\n{footer}"
+    budget = max(0, max_chars - len(suffix))
+    if budget <= 1:
+        return footer[:max_chars]
+    body = "\n".join(body_lines)
+    if len(body) > budget:
+        body = body[: budget - 1].rstrip() + "…"
+    return f"{body}{suffix}"
 
 
 def format_concepts_card(
@@ -777,7 +785,15 @@ def format_concepts_card(
     text = "\n".join(lines)
     if len(text) <= max_chars:
         return text
-    return text[: max(0, max_chars - 1)].rstrip() + "…"
+    body_lines = lines[:-2]
+    suffix = f"\n\n{footer}"
+    budget = max(0, max_chars - len(suffix))
+    if budget <= 1:
+        return footer[:max_chars]
+    body = "\n".join(body_lines)
+    if len(body) > budget:
+        body = body[: budget - 1].rstrip() + "…"
+    return f"{body}{suffix}"
 
 
 def _pack_lines_into_chunks(header: str, lines: list[str], max_chars: int = THREAD_CHUNK_MAX_CHARS) -> list[str]:
