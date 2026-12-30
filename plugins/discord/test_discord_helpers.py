@@ -580,6 +580,22 @@ class TestLoreDeepMode(unittest.TestCase):
             # Command help footer stripped cleanly
             self.assertEqual(lore_bot.strip_command_footer("本文" + lore_bot.COMMAND_HELP_FOOTER), "本文")
 
+            # normalize_replied_query strips leading view command prefix and footer
+            self.assertEqual(lore_bot.normalize_replied_query("!deep Center Hub" + lore_bot.COMMAND_HELP_FOOTER), "Center Hub")
+            self.assertEqual(lore_bot.normalize_replied_query("!map Center Hub"), "Center Hub")
+            self.assertEqual(lore_bot.normalize_replied_query("!concepts Center Hub"), "Center Hub")
+            self.assertEqual(lore_bot.normalize_replied_query("!deep --debug Center Hub"), "Center Hub")
+
+            # Reply !map to a !deep command does not leak '!deep' into title
+            r_cross = engine.handle_query("!map", "Alice", 1, 10, True, replied_query="!deep Center Hub")
+            self.assertEqual(r_cross["mode"], "relation_map")
+            self.assertNotIn("!deep", r_cross["reply"].splitlines()[0])
+
+            # append_command_footer keeps footer intact under 1900 chars even when answer is long
+            _full, chunks = lore_bot.append_command_footer("A" * 1880, limit=1900)
+            self.assertTrue(all(len(c) <= 1900 for c in chunks))
+            self.assertIn(lore_bot.COMMAND_HELP_FOOTER.strip(), chunks[-1])
+
             # !concepts without configured KB returns not_configured
             engine.deep_kb_roots = []
             self.assertEqual(engine.handle_query("!concepts Center Hub", "Alice", 1, 10, True)["mode"], "concepts_not_configured")

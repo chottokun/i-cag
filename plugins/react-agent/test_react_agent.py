@@ -1261,6 +1261,49 @@ class TestGraphMap(unittest.TestCase):
             self.assertNotIn("↔", card)
             self.assertNotIn("**🔗 関係", card)
 
+    def test_relation_and_concepts_card_preserve_footer_when_truncated(self) -> None:
+        center = [graph_map.GraphMapNode(concept_id="c0", title="Center", summary="", hop=0)]
+        periph = [
+            graph_map.GraphMapNode(concept_id=f"n{i}", title=f"VeryLongConceptName_{i}_" + ("X" * 90), summary="", hop=1) for i in range(30)
+        ]
+        c_card = graph_map.format_concepts_card(
+            question="Long test",
+            center_nodes=center,
+            periphery_nodes=periph,
+            total_nodes_found=31,
+            elapsed_ms=12.3,
+            max_chars=400,
+            kb_name="kb-test",
+        )
+        self.assertLessEqual(len(c_card), 400)
+        self.assertIn("⏱ `concepts_list`", c_card)
+
+        edges = [
+            graph_map.MergedEdge(
+                src="c0",
+                dst=f"n{i}",
+                symbol="→",
+                edge_types=("related",),
+                hop=1,
+                category="seed_unique",
+            )
+            for i in range(10)
+        ]
+        r_card = graph_map.format_relation_map_card(
+            question="Long test",
+            center_nodes=center,
+            periphery_nodes=periph,
+            merged_edges=edges,
+            total_nodes_found=31,
+            total_edges_found=10,
+            unique_edges_found=10,
+            elapsed_ms=12.3,
+            max_chars=400,
+            kb_name="kb-test",
+        )
+        self.assertLessEqual(len(r_card), 400)
+        self.assertIn("⏱ `relation_map`", r_card)
+
 
 if __name__ == "__main__":
     unittest.main()
