@@ -15,6 +15,8 @@ from .tools import OkfKbToolkit, _clamp_int
 
 COMPACT_CARD_MAX_CHARS = 1900
 COMPACT_CARD_MAX_MESSAGES = 2
+COMPACT_CARD_MAX_PERIPHERY = 10
+COMPACT_CARD_MAX_RELATIONS = 10
 THREAD_CHUNK_MAX_CHARS = 1900
 DEFAULT_MIN_SEED_SCORE = 6.0
 DEFAULT_MIN_SEED_COVERAGE = 0.30
@@ -35,6 +37,8 @@ class GraphMapConfig:
     summary_max_chars: int = 120
     compact_max_chars: int = COMPACT_CARD_MAX_CHARS
     compact_max_bridges: int = 6
+    compact_max_periphery: int = COMPACT_CARD_MAX_PERIPHERY
+    compact_max_relations: int = COMPACT_CARD_MAX_RELATIONS
     min_seed_score: float = 0.0
     min_seed_coverage: float = 0.0
 
@@ -595,23 +599,28 @@ def format_compact_card(
     attachment_filename: str,
     max_chars: int = COMPACT_CARD_MAX_CHARS,
     max_bridges: int = 6,
+    max_periphery: int = COMPACT_CARD_MAX_PERIPHERY,
+    max_relations: int = COMPACT_CARD_MAX_RELATIONS,
+    concepts: dict[str, dict[str, Any]] | None = None,
     center_descriptions: dict[str, str] | None = None,
     max_messages: int = COMPACT_CARD_MAX_MESSAGES,
     kb_name: str = "",
 ) -> str:
-    """Format the main-channel Discord compact card.
+    """Format the main-channel Discord compact card (v3).
 
-    Center concepts always keep their full description without truncation.
-    Periphery/bridge concepts are shown as names only. When the card fits in
-    ``max_chars`` it stays a single message; otherwise it can be split into
-    at most ``max_messages`` messages at section boundaries via
-    :func:`split_card_messages`.
+    - Center concepts keep their full untruncated description.
+    - Periphery concepts show Top ``max_periphery`` (default 10) names compactly
+      (bridges prioritized first, then deterministic BFS order); the rest as a count only.
+    - Relations show Top ``max_relations`` (default 10) deduplicated/prioritized edges;
+      the rest as a count only.
+    - Stays in a single message when ``<= max_chars``; otherwise split cleanly at section
+      boundaries into at most ``max_messages`` messages via :func:`split_card_messages`.
     """
+    _ = max_bridges  # Retained for backwards compatibility with callers.
     title_q = _clip_text(question, 60)
     shown_nodes = len(center_nodes) + len(periphery_nodes)
     bridge_groups, _unique_by_seed, _other = _classify_periphery(periphery_nodes, seed_ids, node_seed_neighbors)
     all_bridges = [n for _cnt, grp in bridge_groups for n in grp]
-    top_bridge_count = bridge_groups[0][0] if bridge_groups else 0
     bridge_total = len(all_bridges)
 
     kb_suffix = f" / kb={kb_name}" if kb_name else ""
@@ -623,72 +632,77 @@ def format_compact_card(
         empty_card = f"**🗺️ 知識マップ: `{title_q}`**\n該当する中心概念は見つかりませんでした。\n{footer}"
         return _clip_text(empty_card, max_chars)
 
-    direct_edges = [e for e in merged_edges if e.category == "seed_to_seed"]
-    direct_line = _format_direct_relations_inline(merged_edges)
     all_nodes = center_nodes + periphery_nodes
-    strand_line = _format_strand_summary_line(strand_counts, all_nodes, max_examples=2)
+    name_map: dict[str, str] = {}
+    for n in all_nodes:
+        name_map[n.concept_id] = _short_title(n.title)
+    if concepts:
+        for cid, cdata in concepts.items():
+            if cid not in name_map:
+                name_map[cid] = _short_title(str(cdata.get("title") or cid))
 
-    if len(seed_ids) >= 2:
-        summary_line = (
-            f"**要点**: 中心 {len(seed_ids)} 概念の直接関係 {len(direct_edges)} 件"
-            f"・共通橋渡し **{bridge_total} 概念**" + (f"（最多 {top_bridge_count} 中心直結）" if bridge_total else "") + "。"
-        )
-    else:
-        summary_line = f"**要点**: `{seed_ids[0]}` を中心に周辺 **{len(periphery_nodes)} 概念**・関係 {unique_edges_found} ペアを抽出。"
+    # Build deterministic periphery order: bridges first (highest seed touch), then remaining periphery.
+    ordered_periphery: list[GraphMapNode] = []
+    seen_p: set[str] = set()
+    for n in (*all_bridges, *periphery_nodes):
+        if n.concept_id not in seen_p:
+            seen_p.add(n.concept_id)
+            ordered_periphery.append(n)
 
-    def _render(bridge_limit: int) -> str:
-        lines: list[str] = [f"**🗺️ 知識マップ: `{title_q}`**", summary_line, ""]
-        lines.append(f"**🎯 中心概念（{len(center_nodes)} 件）**")
-        for node in center_nodes:
-            short = _short_title(node.title)
-            full_desc = (center_descriptions.get(node.concept_id) if center_descriptions else None) or node.summary
-            if full_desc:
-                lines.append(f"- **{short}** (`{node.concept_id}`): {full_desc}")
-            else:
-                lines.append(f"- **{short}** (`{node.concept_id}`)")
+    total_periphery_all = max(len(ordered_periphery), max(0, total_nodes_found - len(center_nodes)))
+    shown_periphery = ordered_periphery[: max(0, max_periphery)]
+    rem_periphery = max(0, total_periphery_all - len(shown_periphery))
 
-        if len(seed_ids) >= 2:
-            lines.append("")
-            lines.append("**🔗 直接関係**")
-            lines.append(direct_line)
+    shown_relations = merged_edges[: max(0, max_relations)]
+    rem_relations = max(0, unique_edges_found - len(shown_relations))
 
-        shown_bridges = all_bridges[:bridge_limit]
-        if shown_bridges:
-            lines.append("")
-            label_extra = f"・最多 {top_bridge_count} 中心直結" if top_bridge_count >= 2 else ""
-            lines.append(f"**🌉 共通橋渡し（上位 {len(shown_bridges)} / {bridge_total} 件{label_extra}）**")
-            for node in shown_bridges:
-                short = _short_title(node.title)
-                lines.append(f"- **{short}** (`{node.concept_id}`)")
+    strand_counts_text = " · ".join(f"`{name}` {count}" for name, count in strand_counts) if strand_counts else "（なし）"
 
+    lines: list[str] = [f"**🗺️ 知識マップ: `{title_q}`**", ""]
+    lines.append(f"**🎯 中心概念（{len(center_nodes)} 件）**")
+    for node in center_nodes:
+        short = _short_title(node.title)
+        full_desc = (center_descriptions.get(node.concept_id) if center_descriptions else None) or node.summary
+        if full_desc:
+            lines.append(f"- **{short}** (`{node.concept_id}`): {full_desc}")
+        else:
+            lines.append(f"- **{short}** (`{node.concept_id}`)")
+
+    if ordered_periphery and max_periphery > 0:
         lines.append("")
-        lines.append(f"**🏷️ 分野（{shown_nodes} / {total_nodes_found} 概念）**")
-        lines.append(strand_line)
-
-        remaining_concepts = max(0, shown_nodes - len(center_nodes) - len(shown_bridges))
+        header = f"**🌐 周辺概念（上位 {len(shown_periphery)} / {total_periphery_all} 件）**"
+        if bridge_total:
+            header = f"**🌐 周辺概念（上位 {len(shown_periphery)} / {total_periphery_all} 件・橋渡し {bridge_total} 件）**"
+        names_compact = " · ".join(_short_title(n.title) for n in shown_periphery)
+        if rem_periphery > 0:
+            names_compact += f"（ほか {rem_periphery} 概念）"
+        lines.append(header)
+        lines.append(names_compact)
+    elif total_periphery_all > 0:
         lines.append("")
-        hint_parts = []
-        if attachment_filename:
-            hint_parts.append(f"📎 全文・Mermaid: `{attachment_filename}`")
-        if remaining_concepts > 0 or unique_edges_found > len(direct_edges):
-            hint_parts.append(f"🧵 残り {remaining_concepts} 概念・全関係はスレッドへ")
-        if hint_parts:
-            lines.append(" ｜ ".join(hint_parts))
-        lines.append(footer)
-        return "\n".join(lines)
+        lines.append(f"**🌐 周辺概念**: {total_periphery_all} 件")
 
-    # Prefer fitting in a single message by trimming only bridge count, never center descriptions.
-    full_rendered = _render(max_bridges)
-    if len(full_rendered) <= max_chars:
-        return full_rendered
+    if shown_relations:
+        lines.append("")
+        rel_header = f"**🔗 関係（上位 {len(shown_relations)} / {unique_edges_found} ペア）**"
+        lines.append(rel_header)
+        for edge in shown_relations:
+            src_name = name_map.get(edge.src, edge.src)
+            dst_name = name_map.get(edge.dst, edge.dst)
+            lines.append(f"- {src_name} {edge.symbol} {dst_name}")
+        if rem_relations > 0:
+            lines.append(f"（ほか {rem_relations} ペア）")
+    elif unique_edges_found > 0:
+        lines.append("")
+        lines.append(f"**🔗 関係**: {unique_edges_found} ペア")
 
-    for b_lim in (min(max_bridges, 4), min(max_bridges, 3), 0):
-        rendered = _render(b_lim)
-        if len(rendered) <= max_chars:
-            return rendered
+    lines.append("")
+    lines.append(f"**🏷️ 分野（{shown_nodes} / {total_nodes_found} 概念）**: {strand_counts_text}")
 
-    # Still over single-message limit: return un-truncated full card (split at section boundary by caller, <= max_messages).
-    return full_rendered
+    if attachment_filename:
+        lines.append(f"📎 全文・Mermaid: `{attachment_filename}`")
+    lines.append(footer)
+    return "\n".join(lines)
 
 
 def _pack_lines_into_chunks(header: str, lines: list[str], max_chars: int = THREAD_CHUNK_MAX_CHARS) -> list[str]:
@@ -1039,6 +1053,8 @@ def _build_graph_map_from_seeds(
     summary_chars = _clamp_int(cfg.summary_max_chars, default=120, minimum=20, maximum=400)
     compact_max_chars = _clamp_int(cfg.compact_max_chars, default=COMPACT_CARD_MAX_CHARS, minimum=200, maximum=1900)
     compact_max_bridges = _clamp_int(cfg.compact_max_bridges, default=6, minimum=0, maximum=12)
+    compact_max_periphery = _clamp_int(cfg.compact_max_periphery, default=COMPACT_CARD_MAX_PERIPHERY, minimum=0, maximum=50)
+    compact_max_relations = _clamp_int(cfg.compact_max_relations, default=COMPACT_CARD_MAX_RELATIONS, minimum=0, maximum=50)
 
     resolved_kb_name = kb_name or toolkit.kb_root.name
     concept_count = kb_concept_count if kb_concept_count is not None else toolkit.concept_count
@@ -1186,6 +1202,9 @@ def _build_graph_map_from_seeds(
         attachment_filename=attachment_filename,
         max_chars=compact_max_chars,
         max_bridges=compact_max_bridges,
+        max_periphery=compact_max_periphery,
+        max_relations=compact_max_relations,
+        concepts=toolkit.concepts,
         center_descriptions=center_descriptions,
         kb_name=resolved_kb_name,
     )

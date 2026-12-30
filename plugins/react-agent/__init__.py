@@ -10,6 +10,8 @@ from .events import (
 )
 from .graph_map import (
     COMPACT_CARD_MAX_CHARS,
+    COMPACT_CARD_MAX_PERIPHERY,
+    COMPACT_CARD_MAX_RELATIONS,
     DEFAULT_MIN_SEED_COVERAGE,
     DEFAULT_MIN_SEED_SCORE,
     GraphMapConfig,
@@ -33,6 +35,8 @@ from .tools import OkfKbToolkit, ToolRegistry, ToolResult, ToolSpec
 
 __all__ = [
     "COMPACT_CARD_MAX_CHARS",
+    "COMPACT_CARD_MAX_PERIPHERY",
+    "COMPACT_CARD_MAX_RELATIONS",
     "DEFAULT_MIN_SEED_COVERAGE",
     "DEFAULT_MIN_SEED_SCORE",
     "AgentConfig",

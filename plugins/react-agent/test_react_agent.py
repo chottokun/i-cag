@@ -1066,7 +1066,44 @@ class TestGraphMap(unittest.TestCase):
             for msg in msgs:
                 self.assertLessEqual(len(msg), 1900)
             if len(msgs) == 2:
-                self.assertIn("**🔗 直接関係**", msgs[1])
+                self.assertIn("**🌐 周辺概念（", msgs[1])
+
+    def test_compact_card_v3_top10_periphery_and_relations_rest_counts_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            concepts = root / "concepts"
+            concepts.mkdir(parents=True)
+            links = "\n".join(f"- [node-{i:02d}](node-{i:02d}.md)" for i in range(15))
+            (concepts / "center.md").write_text(
+                "---\ntitle: Center Hub\ndescription: Center full description must stay intact.\ntags: [strand/core]\n---\n\n"
+                f"## 主張\n主張。\n\n## 関連概念\n{links}\n",
+                encoding="utf-8",
+            )
+            for i in range(15):
+                (concepts / f"node-{i:02d}.md").write_text(
+                    f"---\ntitle: Periph {i:02d}\ndescription: Secret detail {i:02d} must not appear.\ntags: [strand/other]\n---\n\n"
+                    "## 主張\n主張。\n",
+                    encoding="utf-8",
+                )
+            tk = tools.OkfKbToolkit(root, exclude_fto=True)
+            res = graph_map.build_graph_map(tk, "Center Hub", graph_map.GraphMapConfig(seed_top_k=1, hops=1, max_nodes=40, max_edges=40))
+
+            card = res.compact_card
+            # Center keeps full description
+            self.assertIn("Center full description must stay intact.", card)
+            # Top 10 periphery names compact, rest count only
+            self.assertIn("**🌐 周辺概念（上位 10 / 15 件）**", card)
+            self.assertIn("Periph 00", card)
+            self.assertIn("Periph 09", card)
+            self.assertNotIn("Periph 10", card)
+            self.assertNotIn("Secret detail 00", card)
+            self.assertIn("（ほか 5 概念）", card)
+            # Top 10 relations, rest count only
+            self.assertIn("**🔗 関係（上位 10 / 15 ペア）**", card)
+            self.assertIn("（ほか 5 ペア）", card)
+            self.assertEqual(card.count("\n- Center Hub "), 10)
+            # Single compact message well under 1900 chars
+            self.assertLessEqual(len(card), 1900)
 
     def test_parse_kb_roots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
