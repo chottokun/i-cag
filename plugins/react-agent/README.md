@@ -10,9 +10,10 @@ Core `pyproject.toml` runtime dependencies and `src/cag_gateway/` are unchanged.
 | --- | --- |
 | [`events.py`](events.py) | `StepEvent` schema, user/debug Japanese formatters, `ConsoleEventRenderer` (immediate `flush=True`), and `JsonlTraceWriter`. |
 | [`tools.py`](tools.py) | `ToolRegistry`, `ToolSpec`, `ToolResult`, and `OkfKbToolkit` (`search_kb`, `get_concept` defaulting to `compact` + capped title links, `expand_links`, `follow_links`) reusing [`plugins/knowledge-shelf`](../knowledge-shelf/). FTO/patent concepts are excluded by default (`exclude_fto=True`). |
+| [`graph_map.py`](graph_map.py) | Deterministic seed-and-expand graph map builder (`GraphMapConfig`, `GraphMapResult`, `build_graph_map`, `format_graph_map_markdown`) requiring no LLM: BM25 seed search + 1–2 hop BFS expansion → structured Markdown (`中心概念` / `周辺・関連概念` / `関係・構造マップ` / `参照概念`). FTO/patent concepts remain excluded. |
 | [`llm.py`](llm.py) | `LLMClient` protocol, JSON Schema `response_format` builder, and `LlamaHttpClient` (defaults to `slot=1`, `cache_prompt=True` on `slot != 0` for prefix reuse without touching `chat_slot=0`, and `reasoning_content` / `finish_reason` capture). |
 | [`agent.py`](agent.py) | `ReactAgent` (`run_iter` / `run`), append-only prefix-stable history with automatic compression of old steps, JSON repair/truncation recovery & 1-shot retry, `reasoning_content` fallback + auto token-budget bump under `--thinking`, duplicate-action/unknown-tool guards, step output cap guidance, and structured survey-map synthesis (`中心概念` / `周辺・関連概念` / `関係・構造マップ` / `参照概念`). |
-| [`cli.py`](cli.py) | Standalone CLI runner supporting normal live output, `--debug` diagnostics, `--trace-out` JSONL logging, `--request-timeout`, `--timeout`, `--step-max-tokens`, and `--no-cache-prompt`. |
+| [`cli.py`](cli.py) | Standalone CLI runner supporting `--map` deterministic graph-map mode (no LLM), normal live ReACT output, `--debug` diagnostics, `--trace-out` JSONL logging, `--request-timeout`, `--timeout`, `--step-max-tokens`, and `--no-cache-prompt`. |
 | [`_kb_loader.py`](_kb_loader.py) | `importlib` loader for sibling `plugins/knowledge-shelf` modules without mutating `sys.path`. |
 
 ## Event Types (`StepEvent.kind`)
@@ -27,6 +28,12 @@ Core `pyproject.toml` runtime dependencies and `src/cag_gateway/` are unchanged.
 ## CLI Usage
 
 ```bash
+# Deterministic graph map mode (no LLM required)
+python3 plugins/react-agent/cli.py \
+  --kb-root /path/to/okf-kb \
+  --question "KVキャッシュとPrefix Cacheの関係を教えて" \
+  --map
+
 # Normal step-by-step display
 python3 plugins/react-agent/cli.py \
   --kb-root /path/to/okf-kb \

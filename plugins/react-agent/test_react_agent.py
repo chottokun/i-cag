@@ -30,6 +30,7 @@ def _load_package() -> types.ModuleType:
         (f"{pkg_name}._kb_loader", "_kb_loader.py"),
         (f"{pkg_name}.events", "events.py"),
         (f"{pkg_name}.tools", "tools.py"),
+        (f"{pkg_name}.graph_map", "graph_map.py"),
         (f"{pkg_name}.llm", "llm.py"),
         (f"{pkg_name}.agent", "agent.py"),
         (f"{pkg_name}.cli", "cli.py"),
@@ -46,6 +47,7 @@ def _load_package() -> types.ModuleType:
 _PKG = _load_package()
 events = sys.modules["react_agent.events"]
 tools = sys.modules["react_agent.tools"]
+graph_map = sys.modules["react_agent.graph_map"]
 llm = sys.modules["react_agent.llm"]
 agent = sys.modules["react_agent.agent"]
 cli = sys.modules["react_agent.cli"]
@@ -863,6 +865,108 @@ class TestReactAgentCore(unittest.TestCase):
         args = parser.parse_args(["--kb-root", str(self.kb_root), "-q", "関係は？", "--min-steps", "3", "--require-relation-check"])
         self.assertEqual(args.min_steps, 3)
         self.assertTrue(args.require_relation_check)
+
+
+class TestGraphMap(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.kb_root = _create_synthetic_kb(pathlib.Path(self._tmp.name))
+        self.toolkit = tools.OkfKbToolkit(self.kb_root, exclude_fto=True)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_build_graph_map_1hop_and_2hop_and_fto_excluded(self) -> None:
+        cfg_1 = graph_map.GraphMapConfig(seed_top_k=1, hops=1, max_nodes=20, max_edges=30)
+        res_1 = graph_map.build_graph_map(self.toolkit, "KVキャッシュ", cfg_1)
+        self.assertEqual(res_1.seed_ids, ["kv-cache"])
+        self.assertEqual([n.concept_id for n in res_1.center_nodes], ["kv-cache"])
+        periph_1 = {n.concept_id for n in res_1.periphery_nodes}
+        self.assertIn("prefix-cache", periph_1)
+        self.assertNotIn("patent-xyz", periph_1)
+        self.assertNotIn("patent-xyz", res_1.citations)
+        self.assertIn("## 中心概念", res_1.markdown)
+        self.assertIn("## 周辺・関連概念", res_1.markdown)
+        self.assertIn("## 関係・構造マップ", res_1.markdown)
+        self.assertIn("## 参照概念", res_1.markdown)
+
+        cfg_2 = graph_map.GraphMapConfig(seed_top_k=1, hops=2, max_nodes=20, max_edges=30)
+        res_2 = graph_map.build_graph_map(self.toolkit, "KVキャッシュ", cfg_2)
+        periph_2 = {n.concept_id for n in res_2.periphery_nodes}
+        self.assertIn("dreaming", periph_2)
+        self.assertNotIn("patent-xyz", periph_2)
+        self.assertNotIn("patent-xyz", res_2.citations)
+        self.assertGreaterEqual(len(res_2.edges), len(res_1.edges))
+
+    def test_build_graph_map_is_deterministic(self) -> None:
+        cfg = graph_map.GraphMapConfig(seed_top_k=2, hops=2, max_nodes=20, max_edges=30)
+        a = graph_map.build_graph_map(self.toolkit, "KVキャッシュ Prefix Cache", cfg)
+        b = graph_map.build_graph_map(self.toolkit, "KVキャッシュ Prefix Cache", cfg)
+        self.assertEqual(a.seed_ids, b.seed_ids)
+        self.assertEqual(a.citations, b.citations)
+        self.assertEqual(a.edges, b.edges)
+        self.assertEqual(a.markdown, b.markdown)
+
+    def test_build_graph_map_caps_nodes_and_edges(self) -> None:
+        cfg = graph_map.GraphMapConfig(seed_top_k=1, hops=2, max_nodes=2, max_edges=1)
+        res = graph_map.build_graph_map(self.toolkit, "KVキャッシュ", cfg)
+        self.assertLessEqual(len(res.citations), 2)
+        self.assertLessEqual(len(res.edges), 1)
+        self.assertTrue(res.truncated_nodes)
+        self.assertTrue(res.truncated_edges)
+        self.assertIn("省略", res.markdown)
+
+    def test_build_graph_map_empty_and_no_match(self) -> None:
+        empty = graph_map.build_graph_map(self.toolkit, "   ")
+        self.assertEqual(empty.seed_ids, [])
+        self.assertEqual(empty.citations, [])
+        self.assertIn("## 中心概念", empty.markdown)
+
+        nomatch = graph_map.build_graph_map(self.toolkit, "zzzzunknownterm999")
+        self.assertEqual(nomatch.seed_ids, [])
+        self.assertEqual(nomatch.citations, [])
+
+    def test_build_graph_map_to_dict_serializable(self) -> None:
+        res = graph_map.build_graph_map(self.toolkit, "KVキャッシュ")
+        payload = res.to_dict()
+        encoded = json.dumps(payload, ensure_ascii=False)
+        decoded = json.loads(encoded)
+        self.assertEqual(decoded["seed_ids"], res.seed_ids)
+        self.assertEqual(decoded["citations"], res.citations)
+        self.assertIsNone(decoded["narration"])
+
+    def test_cli_map_mode_no_llm_and_trace_out(self) -> None:
+        trace_path = pathlib.Path(self._tmp.name) / "map_trace.jsonl"
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = cli.main(
+                [
+                    "--kb-root",
+                    str(self.kb_root),
+                    "--question",
+                    "KVキャッシュとPrefix Cacheの関係",
+                    "--map",
+                    "--map-seeds",
+                    "2",
+                    "--map-hops",
+                    "2",
+                    "--trace-out",
+                    str(trace_path),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("## 中心概念", out)
+        self.assertIn("## 周辺・関連概念", out)
+        self.assertIn("## 関係・構造マップ", out)
+        self.assertIn("## 参照概念", out)
+        self.assertIn("deterministic graph_map", out)
+        self.assertNotIn("patent-xyz", out)
+
+        lines = trace_path.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        record = json.loads(lines[0])
+        self.assertGreaterEqual(len(record["citations"]), 1)
 
 
 if __name__ == "__main__":
