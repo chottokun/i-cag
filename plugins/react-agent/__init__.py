@@ -22,6 +22,7 @@ from .graph_map import (
     format_detail_chunks,
     format_full_markdown_with_mermaid,
     format_graph_map_markdown,
+    split_card_messages,
 )
 from .llm import LlamaHttpClient, LLMClient, LLMResponse, build_react_step_response_format
 from .tools import OkfKbToolkit, ToolRegistry, ToolResult, ToolSpec
@@ -57,4 +58,5 @@ __all__ = [
     "format_full_markdown_with_mermaid",
     "format_graph_map_markdown",
     "parse_react_step",
+    "split_card_messages",
 ]

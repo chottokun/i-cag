@@ -727,19 +727,21 @@ class LoreEngine:
                 fh.write(json.dumps(gm_result.to_dict(), ensure_ascii=False) + "\n")
 
         reply = gm_result.compact_card.strip() or gm_result.markdown.strip() or OUT_OF_KNOWLEDGE_REPLY
+        reply_chunks = gm_mod.split_card_messages(reply, max_chars=1900, max_messages=2)
         attachment = (
             {"filename": gm_result.attachment_filename, "content": gm_result.attachment_markdown}
             if gm_result.attachment_filename and gm_result.attachment_markdown
             else None
         )
         logger.info(
-            "Deep graph_map reply: seeds=%s nodes=%s/%s unique_edges=%s/%s card_chars=%s thread_chunks=%s latency=%.3fs debug=%s",
+            "Deep graph_map reply: seeds=%s nodes=%s/%s unique_edges=%s/%s card_chars=%s reply_chunks=%s thread_chunks=%s latency=%.3fs debug=%s",
             gm_result.seed_ids,
             len(gm_result.citations),
             gm_result.total_nodes_found,
             gm_result.unique_edges_found,
             gm_result.total_edges_found,
             len(reply),
+            len(reply_chunks),
             len(gm_result.thread_chunks),
             time.perf_counter() - t0,
             debug_enabled,
@@ -748,6 +750,7 @@ class LoreEngine:
             "mode": "deep_graph_map",
             "topic": None,
             "reply": reply,
+            "reply_chunks": reply_chunks,
             "citations": gm_result.citations,
             "visited_concepts": gm_result.citations,
             "stop_reason": "graph_map",
@@ -1238,7 +1241,11 @@ async def on_message(message):
                     )
                 sent_msg = None
                 if reply:
-                    chunks = [reply[i:i+1900] for i in range(0, len(reply), 1900)]
+                    resp_chunks = resp.get("reply_chunks")
+                    if isinstance(resp_chunks, list) and resp_chunks:
+                        chunks = [str(c) for c in resp_chunks if str(c).strip()]
+                    else:
+                        chunks = [reply[i:i+1900] for i in range(0, len(reply), 1900)]
                     for idx, chunk in enumerate(chunks):
                         if idx == 0 and file_obj is not None:
                             sent_msg = await message.channel.send(chunk, file=file_obj)
@@ -1366,7 +1373,13 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
                     reply = ERROR_FALLBACK_REPLY
 
                 if not progress_delivered:
-                    for chunk in split_discord_message(reply):
+                    resp_chunks = res.get("reply_chunks")
+                    chunks = (
+                        [str(c) for c in resp_chunks if str(c).strip()]
+                        if isinstance(resp_chunks, list) and resp_chunks
+                        else split_discord_message(reply)
+                    )
+                    for chunk in chunks:
                         await message.channel.send(chunk)
 
     client.run(token, log_handler=None)
@@ -1484,6 +1497,8 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
                 )
                 reply = res["reply"]
                 progress_delivered = bool(res.get("progress_delivered", False))
+                if res.get("reply_chunks"):
+                    final_extra["reply_chunks"] = res["reply_chunks"]
                 if res.get("attachment"):
                     final_extra["attachment"] = res["attachment"]
                 if res.get("thread_title"):

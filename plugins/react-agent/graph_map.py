@@ -10,7 +10,8 @@ from typing import Any
 
 from .tools import OkfKbToolkit, _clamp_int
 
-COMPACT_CARD_MAX_CHARS = 1400
+COMPACT_CARD_MAX_CHARS = 1900
+COMPACT_CARD_MAX_MESSAGES = 2
 THREAD_CHUNK_MAX_CHARS = 1900
 _LEADING_NOTE_RE = re.compile(r"^[（(]要旨[^）)]*[）)]\s*")
 _TRAILING_PAREN_RE = re.compile(r"\s*[（(][^（()）]*[）)]\s*$")
@@ -174,6 +175,18 @@ def _concept_strand(concept: dict[str, Any]) -> str | None:
         if text.startswith("strand/") and len(text) > len("strand/"):
             return text[len("strand/") :]
     return None
+
+
+def _full_description(concept: dict[str, Any]) -> str:
+    """Return the full untruncated description (falling back to claim) normalized to single line."""
+    desc = str(concept.get("description") or "").strip()
+    if desc:
+        return re.sub(r"\s+", " ", desc).strip()
+    claim = str(concept.get("claim") or "").strip()
+    if claim:
+        claim = _LEADING_NOTE_RE.sub("", claim).strip()
+        return re.sub(r"\s+", " ", claim).strip()
+    return ""
 
 
 def _short_summary(toolkit: OkfKbToolkit, concept: dict[str, Any], max_chars: int) -> str:
@@ -498,6 +511,59 @@ def _format_strand_summary_line(
     return " · ".join(parts)
 
 
+def split_card_messages(
+    text: str,
+    max_chars: int = COMPACT_CARD_MAX_CHARS,
+    max_messages: int = COMPACT_CARD_MAX_MESSAGES,
+) -> list[str]:
+    """Split a card into ``<= max_messages`` messages of ``<= max_chars`` at section boundaries."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_chars:
+        return [cleaned]
+
+    sections = [s for s in cleaned.split("\n\n") if s.strip()]
+    chunks: list[str] = []
+    cur = ""
+    for sec in sections:
+        candidate = f"{cur}\n\n{sec}" if cur else sec
+        if len(candidate) <= max_chars:
+            cur = candidate
+            continue
+        if cur:
+            chunks.append(cur)
+            cur = ""
+        if len(sec) <= max_chars:
+            cur = sec
+            continue
+        # Single section exceeds max_chars: fall back to line boundaries.
+        for line in sec.splitlines():
+            lcand = f"{cur}\n{line}" if cur else line
+            if len(lcand) <= max_chars:
+                cur = lcand
+            else:
+                if cur:
+                    chunks.append(cur)
+                if len(line) <= max_chars:
+                    cur = line
+                else:
+                    for i in range(0, len(line), max_chars):
+                        piece = line[i : i + max_chars]
+                        if len(piece) == max_chars:
+                            chunks.append(piece)
+                        else:
+                            cur = piece
+    if cur:
+        chunks.append(cur)
+
+    if len(chunks) <= max_messages:
+        return chunks
+    # Keep within max_messages by capping the final chunk to max_chars if unavoidable.
+    merged_tail = "\n\n".join(chunks[max_messages - 1 :])
+    return [*chunks[: max_messages - 1], _clip_text(merged_tail, max_chars)]
+
+
 def format_compact_card(
     *,
     question: str,
@@ -514,8 +580,17 @@ def format_compact_card(
     attachment_filename: str,
     max_chars: int = COMPACT_CARD_MAX_CHARS,
     max_bridges: int = 6,
+    center_descriptions: dict[str, str] | None = None,
+    max_messages: int = COMPACT_CARD_MAX_MESSAGES,
 ) -> str:
-    """Format the main-channel Discord compact card, guaranteed ``<= max_chars``."""
+    """Format the main-channel Discord compact card.
+
+    Center concepts always keep their full description without truncation.
+    Periphery/bridge concepts are shown as names only. When the card fits in
+    ``max_chars`` it stays a single message; otherwise it can be split into
+    at most ``max_messages`` messages at section boundaries via
+    :func:`split_card_messages`.
+    """
     title_q = _clip_text(question, 60)
     shown_nodes = len(center_nodes) + len(periphery_nodes)
     bridge_groups, _unique_by_seed, _other = _classify_periphery(periphery_nodes, seed_ids, node_seed_neighbors)
@@ -541,13 +616,14 @@ def format_compact_card(
     else:
         summary_line = f"**要点**: `{seed_ids[0]}` を中心に周辺 **{len(periphery_nodes)} 概念**・関係 {unique_edges_found} ペアを抽出。"
 
-    def _render(center_desc_chars: int, bridge_limit: int, bridge_desc_chars: int) -> str:
+    def _render(bridge_limit: int) -> str:
         lines: list[str] = [f"**🗺️ 知識マップ: `{title_q}`**", summary_line, ""]
         lines.append(f"**🎯 中心概念（{len(center_nodes)} 件）**")
         for node in center_nodes:
             short = _short_title(node.title)
-            if center_desc_chars > 0 and node.summary:
-                lines.append(f"- **{short}** (`{node.concept_id}`): {_clip_text(node.summary, center_desc_chars)}")
+            full_desc = (center_descriptions.get(node.concept_id) if center_descriptions else None) or node.summary
+            if full_desc:
+                lines.append(f"- **{short}** (`{node.concept_id}`): {full_desc}")
             else:
                 lines.append(f"- **{short}** (`{node.concept_id}`)")
 
@@ -563,10 +639,7 @@ def format_compact_card(
             lines.append(f"**🌉 共通橋渡し（上位 {len(shown_bridges)} / {bridge_total} 件{label_extra}）**")
             for node in shown_bridges:
                 short = _short_title(node.title)
-                if bridge_desc_chars > 0 and node.summary:
-                    lines.append(f"- **{short}** (`{node.concept_id}`): {_clip_text(node.summary, bridge_desc_chars)}")
-                else:
-                    lines.append(f"- **{short}** (`{node.concept_id}`)")
+                lines.append(f"- **{short}** (`{node.concept_id}`)")
 
         lines.append("")
         lines.append(f"**🏷️ 分野（{shown_nodes} / {total_nodes_found} 概念）**")
@@ -584,22 +657,18 @@ def format_compact_card(
         lines.append(footer)
         return "\n".join(lines)
 
-    # Try progressively tighter budgets so the card always stays <= max_chars cleanly.
-    attempts = [
-        (60, max_bridges, 32),
-        (48, max_bridges, 22),
-        (42, max_bridges, 0),
-        (32, min(max_bridges, 4), 0),
-        (24, min(max_bridges, 3), 0),
-        (0, min(max_bridges, 3), 0),
-        (0, 0, 0),
-    ]
-    for c_desc, b_lim, b_desc in attempts:
-        rendered = _render(c_desc, b_lim, b_desc)
+    # Prefer fitting in a single message by trimming only bridge count, never center descriptions.
+    full_rendered = _render(max_bridges)
+    if len(full_rendered) <= max_chars:
+        return full_rendered
+
+    for b_lim in (min(max_bridges, 4), min(max_bridges, 3), 0):
+        rendered = _render(b_lim)
         if len(rendered) <= max_chars:
             return rendered
 
-    return _clip_text(_render(0, 0, 0), max_chars)
+    # Still over single-message limit: return un-truncated full card (split at section boundary by caller, <= max_messages).
+    return full_rendered
 
 
 def _pack_lines_into_chunks(header: str, lines: list[str], max_chars: int = THREAD_CHUNK_MAX_CHARS) -> list[str]:
@@ -1030,6 +1099,7 @@ def build_graph_map(
         truncated_edges=truncated_edges,
         merged_edges=merged_edges,
     )
+    center_descriptions = {cid: _full_description(toolkit.concepts[cid]) for cid in center_ids}
     compact_card = format_compact_card(
         question=cleaned,
         seed_ids=center_ids,
@@ -1045,6 +1115,7 @@ def build_graph_map(
         attachment_filename=attachment_filename,
         max_chars=compact_max_chars,
         max_bridges=compact_max_bridges,
+        center_descriptions=center_descriptions,
     )
     thread_title = _clip_text(f"📚 詳細マップ: {cleaned}", 95)
     thread_chunks = format_detail_chunks(
