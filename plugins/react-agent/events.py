@@ -116,7 +116,14 @@ def format_event_debug(event: StepEvent) -> str:
         prompt_n = d.get("prompt_n", 0)
         predicted_n = d.get("predicted_n", 0)
         parse_mode = d.get("parse_mode", "unknown")
-        extra.append(f"    [debug] elapsed={elapsed_ms:.1f}ms prompt_n={prompt_n} predicted_n={predicted_n} parse={parse_mode}")
+        finish_reason = str(d.get("finish_reason") or "")
+        finish_part = f" finish={finish_reason}" if finish_reason else ""
+        extra.append(
+            f"    [debug] elapsed={elapsed_ms:.1f}ms prompt_n={prompt_n} predicted_n={predicted_n} parse={parse_mode}{finish_part}"
+        )
+        reasoning = str(d.get("reasoning_content") or "")
+        if reasoning:
+            extra.append(f"    [debug] reasoning={_preview_single_line(reasoning, 300)}")
         raw_out = str(d.get("raw_output") or "")
         if raw_out:
             extra.append(f"    [debug] raw={_preview_single_line(raw_out, 300)}")

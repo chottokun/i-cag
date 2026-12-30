@@ -693,7 +693,7 @@ class LoreEngine:
             base_url=self.deep_llama_url,
             slot=self.deep_llama_slot,
             enable_thinking=self.deep_enable_thinking,
-            timeout_sec=min(120.0, float(self.timeout_seconds)),
+            timeout_sec=float(self.timeout_seconds),
         )
         react_agent = agent_mod.ReactAgent(
             llm_client,

@@ -470,7 +470,15 @@ class TestReactAgentCore(unittest.TestCase):
             def read(self) -> bytes:
                 return json.dumps(
                     {
-                        "choices": [{"message": {"content": '{"thought":"ok","action":"final","action_input":{},"final_answer":"x"}'}}],
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": '{"thought":"ok","action":"final","action_input":{},"final_answer":"x"}',
+                                    "reasoning_content": "internal thought trace",
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
                         "timings": {"prompt_n": 77, "predicted_n": 22},
                     }
                 ).encode("utf-8")
@@ -481,10 +489,14 @@ class TestReactAgentCore(unittest.TestCase):
             captured["payload"] = json.loads(req.data.decode("utf-8"))
             return _FakeResp()
 
-        client = llm.LlamaHttpClient("http://127.0.0.1:8086", slot=1, enable_thinking=True, timeout_sec=30.0)
+        client_slot1 = llm.LlamaHttpClient("http://127.0.0.1:8086", slot=1, enable_thinking=True, timeout_sec=240.0)
+        self.assertTrue(client_slot1.cache_prompt)
+        client_slot0 = llm.LlamaHttpClient("http://127.0.0.1:8086", slot=0)
+        self.assertFalse(client_slot0.cache_prompt)
+
         rf = llm.build_react_step_response_format(["search_kb"])
         with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
-            resp = client.complete(
+            resp = client_slot1.complete(
                 [{"role": "user", "content": "hi"}],
                 max_tokens=256,
                 temperature=0.0,
@@ -492,16 +504,99 @@ class TestReactAgentCore(unittest.TestCase):
             )
 
         self.assertEqual(captured["url"], "http://127.0.0.1:8086/v1/chat/completions")
-        self.assertEqual(captured["timeout"], 30.0)
+        self.assertEqual(captured["timeout"], 240.0)
         self.assertEqual(captured["payload"]["id_slot"], 1)
-        self.assertFalse(captured["payload"]["cache_prompt"])
+        self.assertTrue(captured["payload"]["cache_prompt"])
         self.assertFalse(captured["payload"]["stream"])
         self.assertEqual(captured["payload"]["chat_template_kwargs"], {"enable_thinking": True})
         self.assertEqual(captured["payload"]["response_format"], rf)
         self.assertEqual(resp.prompt_n, 77)
         self.assertEqual(resp.predicted_n, 22)
+        self.assertEqual(resp.reasoning_content, "internal thought trace")
+        self.assertEqual(resp.finish_reason, "stop")
 
-    def test_cli_main_with_mock_llm(self) -> None:
+    def test_prefix_stable_append_only_messages_and_synthesis_reuse(self) -> None:
+        mock_llm = ScriptedLLM(
+            [
+                json.dumps({"thought": "s1", "action": "search_kb", "action_input": {"query": "KVキャッシュ"}}),
+                json.dumps({"thought": "s2", "action": "get_concept", "action_input": {"concept_id": "kv-cache"}}),
+                "統合回答 (kv-cache)",
+            ]
+        )
+        react = agent.ReactAgent(mock_llm, self.registry, agent.AgentConfig(max_steps=2))
+        result = react.run("KVキャッシュとは？")
+        self.assertEqual(result.stop_reason, "max_steps_reached")
+        self.assertEqual(len(mock_llm.calls), 3)
+        # Prefix (system + initial user prompt) stays identical across steps 1, 2, and synthesis
+        p0 = mock_llm.calls[0]["messages"]
+        p1 = mock_llm.calls[1]["messages"]
+        p2 = mock_llm.calls[2]["messages"]
+        self.assertEqual(p0[:2], p1[:2])
+        self.assertEqual(p1[:4], p2[:4])
+        self.assertGreater(len(p1), len(p0))
+        self.assertGreater(len(p2), len(p1))
+
+    def test_thinking_mode_bumps_max_tokens_and_handles_reasoning_content(self) -> None:
+        class _ThinkingLLM:
+            enable_thinking = True
+
+            def __init__(self, responses: list[Any]) -> None:
+                self._responses = list(responses)
+                self.calls: list[dict[str, Any]] = []
+
+            def complete(self, messages: list[dict[str, Any]], *, max_tokens: int, temperature: float, response_format: Any = None) -> Any:
+                self.calls.append({"messages": messages, "max_tokens": max_tokens, "response_format": response_format})
+                return self._responses.pop(0)
+
+        # Case 1: content empty, JSON present inside reasoning_content -> reasoning_fallback
+        t_llm = _ThinkingLLM(
+            [
+                llm.LLMResponse(
+                    content="",
+                    elapsed_ms=20.0,
+                    prompt_n=100,
+                    predicted_n=80,
+                    reasoning_content='思考結果: {"thought": "思考から救出", "action": "final", "action_input": {}, "final_answer": "救出成功"}',
+                    finish_reason="stop",
+                )
+            ]
+        )
+        react = agent.ReactAgent(t_llm, self.registry, agent.AgentConfig(max_steps=2))
+        res = react.run("thinkingテスト")
+        self.assertEqual(res.answer, "救出成功")
+        self.assertGreaterEqual(t_llm.calls[0]["max_tokens"], 2048)
+        ta = next(e for e in res.events if e.kind == "thought_action")
+        self.assertEqual(ta.data["parse_mode"], "reasoning_fallback")
+        self.assertIn("思考結果:", ta.data["reasoning_content"])
+
+        # Case 2: finish_reason=length with empty content -> thinking_truncated guard emitted
+        t_llm2 = _ThinkingLLM(
+            [
+                llm.LLMResponse(
+                    content="",
+                    elapsed_ms=20.0,
+                    prompt_n=100,
+                    predicted_n=2048,
+                    reasoning_content="延々と考えてトークンを使い切った...",
+                    finish_reason="length",
+                ),
+                llm.LLMResponse(
+                    content=json.dumps({"thought": "短縮", "action": "final", "action_input": {}, "final_answer": "リトライで完了"}),
+                    elapsed_ms=10.0,
+                    prompt_n=120,
+                    predicted_n=30,
+                    finish_reason="stop",
+                ),
+            ]
+        )
+        react2 = agent.ReactAgent(t_llm2, self.registry, agent.AgentConfig(max_steps=2, max_parse_retries=1))
+        res2 = react2.run("thinking上限テスト")
+        guard_reasons = [e.data["reason"] for e in res2.events if e.kind == "guard"]
+        self.assertIn("thinking_truncated", guard_reasons)
+        self.assertIn("parse_retry", guard_reasons)
+        self.assertEqual(res2.answer, "リトライで完了")
+
+    def test_cli_main_with_mock_llm_and_request_timeout(self) -> None:
         buf = io.StringIO()
         mock_llm = ScriptedLLM(
             [
@@ -509,12 +604,26 @@ class TestReactAgentCore(unittest.TestCase):
             ]
         )
         with (
-            mock.patch.object(llm, "LlamaHttpClient", return_value=mock_llm),
+            mock.patch.object(llm, "LlamaHttpClient", return_value=mock_llm) as ctor,
             mock.patch("sys.stdout", buf),
         ):
-            rc = cli.main(["--kb-root", str(self.kb_root), "--question", "CLIテスト", "--max-steps", "2"])
+            rc = cli.main(
+                [
+                    "--kb-root",
+                    str(self.kb_root),
+                    "--question",
+                    "CLIテスト",
+                    "--max-steps",
+                    "2",
+                    "--request-timeout",
+                    "240",
+                    "--no-cache-prompt",
+                ]
+            )
         self.assertEqual(rc, 0)
         self.assertIn("CLI回答", buf.getvalue())
+        self.assertEqual(ctor.call_args.kwargs["timeout_sec"], 240.0)
+        self.assertIs(ctor.call_args.kwargs["cache_prompt"], False)
 
 
 if __name__ == "__main__":

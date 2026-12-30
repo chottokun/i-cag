@@ -12,7 +12,7 @@ from typing import Any, Protocol
 
 DEFAULT_LLAMA_URL = os.environ.get("REACT_LLAMA_URL", "http://127.0.0.1:8086").rstrip("/")
 DEFAULT_LLAMA_SLOT = int(os.environ.get("REACT_LLAMA_SLOT", "1"))
-DEFAULT_TIMEOUT_SEC = float(os.environ.get("REACT_REQUEST_TIMEOUT_SEC", "120"))
+DEFAULT_TIMEOUT_SEC = float(os.environ.get("REACT_REQUEST_TIMEOUT_SEC", "300"))
 
 
 def _parse_bool_env(raw: str | None, default: bool = False) -> bool:
@@ -61,12 +61,14 @@ def build_react_step_response_format(tool_names: list[str]) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class LLMResponse:
-    """Normalized LLM completion result including timing and token counters."""
+    """Normalized LLM completion result including timing, token counters, and reasoning metadata."""
 
     content: str
     elapsed_ms: float
     prompt_n: int = 0
     predicted_n: int = 0
+    reasoning_content: str = ""
+    finish_reason: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -86,8 +88,10 @@ class LLMClient(Protocol):
 class LlamaHttpClient:
     """Stdlib HTTP client for llama-server /v1/chat/completions.
 
-    Defaults to ``slot=1`` and ``cache_prompt=False`` so ReACT reasoning never
-    pollutes or overwrites the user conversation KV cache on ``chat_slot=0``.
+    Defaults to ``slot=1`` and ``cache_prompt=True`` (for ``slot != 0``) so
+    multi-step ReACT reuses the slot-1 KV prefix across steps on CPU without
+    touching ``chat_slot=0``. When ``slot == 0``, ``cache_prompt`` defaults to
+    ``False`` to avoid polluting user chat KV snapshots.
     """
 
     def __init__(
@@ -98,7 +102,7 @@ class LlamaHttpClient:
         enable_thinking: bool = DEFAULT_ENABLE_THINKING,
         timeout_sec: float = DEFAULT_TIMEOUT_SEC,
         use_response_format: bool = True,
-        cache_prompt: bool = False,
+        cache_prompt: bool | None = None,
     ) -> None:
         self.base_url = validate_http_url(base_url.rstrip("/"))
         if slot < 0:
@@ -107,7 +111,14 @@ class LlamaHttpClient:
         self.enable_thinking = enable_thinking
         self.timeout_sec = timeout_sec
         self.use_response_format = use_response_format
-        self.cache_prompt = cache_prompt
+        if cache_prompt is None:
+            env_cache = os.environ.get("REACT_CACHE_PROMPT")
+            if env_cache is not None and env_cache.strip():
+                self.cache_prompt = _parse_bool_env(env_cache, default=(slot != 0))
+            else:
+                self.cache_prompt = slot != 0
+        else:
+            self.cache_prompt = cache_prompt
 
     def complete(
         self,
@@ -144,14 +155,20 @@ class LlamaHttpClient:
         data: dict[str, Any] = json.loads(raw_txt) if raw_txt.strip() else {}
         choices = data.get("choices") or []
         content = ""
+        reasoning_content = ""
+        finish_reason = ""
         if choices and isinstance(choices[0], dict):
             msg = choices[0].get("message") or {}
             content = str(msg.get("content") or "")
+            reasoning_content = str(msg.get("reasoning_content") or "")
+            finish_reason = str(choices[0].get("finish_reason") or "")
         timings = data.get("timings") or {}
         return LLMResponse(
             content=content,
             elapsed_ms=elapsed_ms,
             prompt_n=int(timings.get("prompt_n") or 0),
             predicted_n=int(timings.get("predicted_n") or 0),
+            reasoning_content=reasoning_content,
+            finish_reason=finish_reason,
             raw=data,
         )

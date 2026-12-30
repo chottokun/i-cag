@@ -84,7 +84,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--trace-out", default="", help="Optional path to append JSONL StepEvent trace")
     parser.add_argument("--persona-file", default="", help="Optional persona prompt text file")
     parser.add_argument("--include-fto", action="store_true", help="Include FTO/patent concepts (excluded by default)")
-    parser.add_argument("--timeout", type=float, default=180.0, help="Total timeout seconds (default: 180)")
+    parser.add_argument(
+        "--request-timeout",
+        type=float,
+        default=float(os.environ.get("REACT_REQUEST_TIMEOUT_SEC", "300")),
+        help="Per-request HTTP timeout seconds (default: REACT_REQUEST_TIMEOUT_SEC or 300)",
+    )
+    parser.add_argument("--timeout", type=float, default=600.0, help="Total run timeout seconds (default: 600)")
+    parser.add_argument("--step-max-tokens", type=int, default=None, help="Override max_tokens per reasoning step")
+    parser.add_argument("--no-cache-prompt", action="store_true", help="Disable llama-server prompt KV caching on the agent slot")
     return parser
 
 
@@ -111,16 +119,21 @@ def main(argv: list[str] | None = None) -> int:
         base_url=args.llama_url,
         slot=args.slot,
         enable_thinking=args.thinking,
-        timeout_sec=min(120.0, args.timeout),
+        timeout_sec=args.request_timeout,
+        cache_prompt=(False if args.no_cache_prompt else None),
     )
+    cfg_kwargs: dict[str, object] = {
+        "max_steps": args.max_steps,
+        "total_timeout_sec": args.timeout,
+        "persona_text": persona_text,
+    }
+    if args.step_max_tokens is not None:
+        cfg_kwargs["step_max_tokens"] = args.step_max_tokens
+        cfg_kwargs["thinking_step_max_tokens"] = args.step_max_tokens
     agent = ReactAgent(
         llm,
         registry,
-        AgentConfig(
-            max_steps=args.max_steps,
-            total_timeout_sec=args.timeout,
-            persona_text=persona_text,
-        ),
+        AgentConfig(**cfg_kwargs),
         kb_concept_count=toolkit.concept_count,
     )
     renderer = ConsoleEventRenderer(debug=args.debug)

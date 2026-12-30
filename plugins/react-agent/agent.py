@@ -52,9 +52,11 @@ class AgentConfig:
     max_scratchpad_chars: int = 6000
     step_max_tokens: int = 512
     final_max_tokens: int = 768
+    thinking_step_max_tokens: int = 2048
+    thinking_final_max_tokens: int = 2048
     temperature: float = 0.0
     max_parse_retries: int = 1
-    total_timeout_sec: float = 180.0
+    total_timeout_sec: float = 600.0
     persona_text: str = ""
 
 
@@ -162,6 +164,11 @@ def _compact_scratchpad(entries: list[dict[str, Any]], max_chars: int) -> tuple[
     return rendered[-max_chars:], True
 
 
+def _conversation_char_count(messages: list[dict[str, Any]]) -> int:
+    # Exclude static system prompt + initial question when measuring scratchpad budget.
+    return sum(len(str(m.get("content") or "")) for m in messages[2:])
+
+
 class ReactAgent:
     """Multi-step ReACT orchestrator that yields StepEvents immediately per reasoning/tool step."""
 
@@ -179,6 +186,16 @@ class ReactAgent:
         self.kb_concept_count = kb_concept_count
         _okf, search_mod, _select = load_knowledge_shelf_modules()
         self._extract_concept_ids = search_mod.extract_concept_ids
+
+    def _effective_step_max_tokens(self) -> int:
+        if getattr(self.llm, "enable_thinking", False):
+            return max(self.config.step_max_tokens, self.config.thinking_step_max_tokens)
+        return self.config.step_max_tokens
+
+    def _effective_final_max_tokens(self) -> int:
+        if getattr(self.llm, "enable_thinking", False):
+            return max(self.config.final_max_tokens, self.config.thinking_final_max_tokens)
+        return self.config.final_max_tokens
 
     def _build_system_prompt(self) -> str:
         parts: list[str] = []
@@ -208,28 +225,56 @@ class ReactAgent:
                     cited.append(cid)
         return cited
 
-    def _synthesize_final_answer(self, question: str, scratchpad: list[dict[str, Any]], stop_reason: str) -> str:
-        sys_parts: list[str] = []
-        if self.config.persona_text.strip():
-            sys_parts.append(self.config.persona_text.strip())
-        sys_parts.append(SYNTHESIS_SYSTEM_INSTRUCTIONS)
-        compact_text, _ = _compact_scratchpad(scratchpad, self.config.max_scratchpad_chars)
-        user_msg = (
-            f"質問: {question}\n"
-            f"打ち切り理由: {stop_reason}\n\n"
-            f"### これまでに収集した観測結果\n{compact_text}\n\n"
-            "上記の観測結果のみを根拠に、質問への最終回答を日本語でまとめてください。"
-        )
-        resp = self.llm.complete(
-            [
+    def _synthesize_final_answer(
+        self,
+        question: str,
+        scratchpad: list[dict[str, Any]],
+        stop_reason: str,
+        conversation: list[dict[str, Any]] | None = None,
+    ) -> str:
+        final_max_tokens = self._effective_final_max_tokens()
+        if conversation and len(conversation) >= 2:
+            # Append onto the existing prefix so slot-1 KV cache is reused for synthesis.
+            synth_messages = [
+                *conversation,
+                {
+                    "role": "user",
+                    "content": (
+                        f"調査は打ち切り（理由: {stop_reason}）になりました。\n"
+                        f"{SYNTHESIS_SYSTEM_INSTRUCTIONS}\n\n"
+                        "JSON 形式ではなく、通常の日本語テキストで最終回答のみを出力してください。"
+                    ),
+                },
+            ]
+        else:
+            sys_parts: list[str] = []
+            if self.config.persona_text.strip():
+                sys_parts.append(self.config.persona_text.strip())
+            sys_parts.append(SYNTHESIS_SYSTEM_INSTRUCTIONS)
+            compact_text, _ = _compact_scratchpad(scratchpad, self.config.max_scratchpad_chars)
+            user_msg = (
+                f"質問: {question}\n"
+                f"打ち切り理由: {stop_reason}\n\n"
+                f"### これまでに収集した観測結果\n{compact_text}\n\n"
+                "上記の観測結果のみを根拠に、質問への最終回答を日本語でまとめてください。"
+            )
+            synth_messages = [
                 {"role": "system", "content": "\n\n".join(sys_parts)},
                 {"role": "user", "content": user_msg},
-            ],
-            max_tokens=self.config.final_max_tokens,
+            ]
+
+        resp = self.llm.complete(
+            synth_messages,
+            max_tokens=final_max_tokens,
             temperature=self.config.temperature,
             response_format=None,
         )
         answer = resp.content.strip()
+        if not answer and resp.reasoning_content.strip():
+            # Last-resort extraction if thinking exhausted tokens before emitting content.
+            parsed, _mode = parse_react_step(resp.reasoning_content)
+            if parsed is not None and str(parsed.get("final_answer") or "").strip():
+                answer = str(parsed["final_answer"]).strip()
         if not answer:
             return "所蔵資料から十分な根拠を確認できませんでした。"
         return answer
@@ -243,11 +288,12 @@ class ReactAgent:
         guards: list[StepEvent] = []
         attempt_messages = list(messages)
         last_resp = LLMResponse(content="", elapsed_ms=0.0)
+        step_max_tokens = self._effective_step_max_tokens()
 
         for attempt in range(self.config.max_parse_retries + 1):
             last_resp = self.llm.complete(
                 attempt_messages,
-                max_tokens=self.config.step_max_tokens,
+                max_tokens=step_max_tokens,
                 temperature=self.config.temperature,
                 response_format=response_format,
             )
@@ -255,6 +301,28 @@ class ReactAgent:
             if parsed is not None:
                 mode_label = "retry" if attempt > 0 else parse_mode
                 return parsed, mode_label, last_resp, guards
+
+            if last_resp.reasoning_content.strip():
+                r_parsed, _r_mode = parse_react_step(last_resp.reasoning_content)
+                if r_parsed is not None:
+                    return r_parsed, "reasoning_fallback", last_resp, guards
+
+            if last_resp.finish_reason == "length" and not last_resp.content.strip() and last_resp.reasoning_content.strip():
+                guards.append(
+                    StepEvent(
+                        kind="guard",
+                        step=step,
+                        data={
+                            "reason": "thinking_truncated",
+                            "detail": (
+                                f"thinking が max_tokens={step_max_tokens} を消費し切って content が空になりました"
+                                "（--step-max-tokens の引き上げまたは --thinking 無効化を検討してください）"
+                            ),
+                            "reasoning_preview": last_resp.reasoning_content[:200],
+                        },
+                    )
+                )
+
             if attempt < self.config.max_parse_retries:
                 guards.append(
                     StepEvent(
@@ -263,11 +331,11 @@ class ReactAgent:
                         data={
                             "reason": "parse_retry",
                             "detail": f"JSON 解析失敗のため形式修正リトライ ({attempt + 1}/{self.config.max_parse_retries})",
-                            "raw_preview": last_resp.content[:200],
+                            "raw_preview": (last_resp.content or last_resp.reasoning_content)[:200],
                         },
                     )
                 )
-                attempt_messages.append({"role": "assistant", "content": last_resp.content})
+                attempt_messages.append({"role": "assistant", "content": last_resp.content or "(empty)"})
                 attempt_messages.append({"role": "user", "content": PARSE_RETRY_PROMPT})
 
         return None, "parse_failed", last_resp, guards
@@ -291,6 +359,17 @@ class ReactAgent:
             },
         )
 
+        # Append-only conversation keeps the prompt prefix invariant across steps
+        # so slot-1 KV caching (cache_prompt=True) avoids re-prefilling prior turns.
+        conversation: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": (
+                    f"質問: {question}\n\n最大ステップ数: {max_steps}\n最初の1ステップを JSON オブジェクト1つだけで出力してください。"
+                ),
+            },
+        ]
         scratchpad: list[dict[str, Any]] = []
         seen_calls: set[tuple[str, str]] = set()
         visited_concepts: list[str] = []
@@ -315,8 +394,8 @@ class ReactAgent:
             steps_executed = step
             yield StepEvent(kind="step_start", step=step, data={"max_steps": max_steps})
 
-            pad_text, was_trimmed = _compact_scratchpad(scratchpad, self.config.max_scratchpad_chars)
-            if was_trimmed:
+            if scratchpad and _conversation_char_count(conversation) > self.config.max_scratchpad_chars:
+                pad_text, _was_trimmed = _compact_scratchpad(scratchpad, self.config.max_scratchpad_chars)
                 yield StepEvent(
                     kind="guard",
                     step=step,
@@ -326,19 +405,20 @@ class ReactAgent:
                         "compacted_chars": len(pad_text),
                     },
                 )
+                conversation = [
+                    {"role": "system", "content": system_prompt},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"質問: {question}\n\n"
+                            f"残りステップ数: {max_steps - step + 1}/{max_steps}\n"
+                            f"### これまでの調査履歴（圧縮済み）\n{pad_text}\n\n"
+                            "次の1ステップを JSON オブジェクト1つだけで出力してください。"
+                        ),
+                    },
+                ]
 
-            user_content = (
-                f"質問: {question}\n\n"
-                f"残りステップ数: {max_steps - step + 1}/{max_steps}\n"
-                f"### これまでの調査履歴\n{pad_text}\n\n"
-                "次の1ステップを JSON オブジェクト1つだけで出力してください。"
-            )
-            messages = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ]
-
-            parsed, parse_mode, llm_resp, retry_guards = self._call_step_with_retry(step, messages, response_format)
+            parsed, parse_mode, llm_resp, retry_guards = self._call_step_with_retry(step, conversation, response_format)
             yield from retry_guards
 
             if parsed is None:
@@ -349,7 +429,7 @@ class ReactAgent:
                     data={
                         "reason": "parse_error",
                         "detail": "JSON 出力の解析に失敗したため収集済み情報から回答を統合します",
-                        "raw_preview": llm_resp.content[:200],
+                        "raw_preview": (llm_resp.content or llm_resp.reasoning_content)[:200],
                     },
                 )
                 break
@@ -360,27 +440,34 @@ class ReactAgent:
             action_input: dict[str, Any] = raw_input if isinstance(raw_input, dict) else {}
             step_final_answer = str(parsed.get("final_answer") or "").strip()
 
-            yield StepEvent(
-                kind="thought_action",
-                step=step,
-                data={
-                    "max_steps": max_steps,
-                    "thought": thought,
-                    "action": action,
-                    "action_input": action_input,
-                    "elapsed_ms": round(llm_resp.elapsed_ms, 2),
-                    "prompt_n": llm_resp.prompt_n,
-                    "predicted_n": llm_resp.predicted_n,
-                    "parse_mode": parse_mode,
-                    "raw_output": llm_resp.content,
-                },
-            )
+            ta_data: dict[str, Any] = {
+                "max_steps": max_steps,
+                "thought": thought,
+                "action": action,
+                "action_input": action_input,
+                "elapsed_ms": round(llm_resp.elapsed_ms, 2),
+                "prompt_n": llm_resp.prompt_n,
+                "predicted_n": llm_resp.predicted_n,
+                "parse_mode": parse_mode,
+                "raw_output": llm_resp.content,
+            }
+            if llm_resp.finish_reason:
+                ta_data["finish_reason"] = llm_resp.finish_reason
+            if llm_resp.reasoning_content:
+                ta_data["reasoning_content"] = llm_resp.reasoning_content
+
+            yield StepEvent(kind="thought_action", step=step, data=ta_data)
 
             if action == "final":
                 stop_reason = "completed"
                 if step_final_answer:
                     final_answer_text = step_final_answer
                 break
+
+            assistant_turn_json = json.dumps(
+                {"thought": thought, "action": action, "action_input": action_input},
+                ensure_ascii=False,
+            )
 
             call_key = _canonical_call_key(action, action_input)
             if call_key in seen_calls:
@@ -404,6 +491,16 @@ class ReactAgent:
                         "summary": "重複呼び出しを抑止",
                     }
                 )
+                conversation.append({"role": "assistant", "content": assistant_turn_json})
+                conversation.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[Observation Step {step}] {obs_msg}\n"
+                            f"残りステップ数: {max_steps - step}/{max_steps}。次の1ステップを JSON で出力してください。"
+                        ),
+                    }
+                )
                 continue
 
             if self.registry.get(action) is None:
@@ -414,14 +511,25 @@ class ReactAgent:
                     step=step,
                     data={"reason": "unknown_tool", "detail": detail, "action": action},
                 )
+                obs_msg = f"{detail}。正しいツール名または 'final' を選択してください。"
                 scratchpad.append(
                     {
                         "step": step,
                         "thought": thought,
                         "action": action,
                         "action_input": action_input,
-                        "observation": f"{detail}。正しいツール名または 'final' を選択してください。",
+                        "observation": obs_msg,
                         "summary": f"未知ツール: {action}",
+                    }
+                )
+                conversation.append({"role": "assistant", "content": assistant_turn_json})
+                conversation.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[Observation Step {step}] {obs_msg}\n"
+                            f"残りステップ数: {max_steps - step}/{max_steps}。次の1ステップを JSON で出力してください。"
+                        ),
                     }
                 )
                 continue
@@ -463,9 +571,20 @@ class ReactAgent:
                     "summary": tool_res.summary,
                 }
             )
+            conversation.append({"role": "assistant", "content": assistant_turn_json})
+            conversation.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[Observation Step {step} ({action})]\n{obs_content}\n\n"
+                        f"残りステップ数: {max_steps - step}/{max_steps}。"
+                        "根拠が揃っていれば action='final' で回答し、不足があれば次のツールを JSON で出力してください。"
+                    ),
+                }
+            )
 
         if final_answer_text is None:
-            final_answer_text = self._synthesize_final_answer(question, scratchpad, stop_reason)
+            final_answer_text = self._synthesize_final_answer(question, scratchpad, stop_reason, conversation=conversation)
 
         citations = self._extract_citations(final_answer_text, visited_concepts)
         total_ms = (time.perf_counter() - t_start) * 1000.0
