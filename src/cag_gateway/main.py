@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 import time
@@ -29,6 +30,8 @@ from .llama_client import LlamaSlotClient
 from .memory import MemoryEngine, sanitize_speaker_name
 from .scheduler import DreamScheduler
 from .store import SQLiteMemoryStore, sanitize_channel_id, sanitize_user_id
+
+logger = logging.getLogger(__name__)
 
 
 class ChatMessage(BaseModel):
@@ -108,6 +111,16 @@ def create_app(
     llama_client: LlamaSlotClient | None = None,
 ) -> FastAPI:
     cfg = config or GatewayConfig.load()
+    configured_api_key = cfg.api_key.strip() if cfg.api_key else ""
+    if not configured_api_key:
+        if not cfg.allow_no_auth:
+            raise RuntimeError(
+                "CAG_API_KEY is not set. Refusing to start without authentication (fail-closed). "
+                "Set CAG_API_KEY, or set CAG_ALLOW_NO_AUTH=1 to explicitly allow unauthenticated local development."
+            )
+        logger.warning(
+            "CAG_ALLOW_NO_AUTH is enabled and CAG_API_KEY is not set; serving requests WITHOUT authentication (local development only)."
+        )
     store = SQLiteMemoryStore(db_path=cfg.data_dir / "cag_memory.db", snapshot_dir=cfg.snapshot_dir)
     llama = llama_client or LlamaSlotClient(cfg)
     engine = MemoryEngine(cfg, store, llama)
@@ -230,12 +243,15 @@ def create_app(
         )
 
     def verify_api_key(authorization: str | None = Header(default=None)) -> None:
-        if not cfg.api_key:
-            return
+        active_key = cfg.api_key.strip() if cfg.api_key else ""
+        if not active_key:
+            if cfg.allow_no_auth:
+                return
+            raise HTTPException(status_code=503, detail="Gateway authentication is not configured")
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
         token = authorization.split(" ", 1)[1].strip()
-        if not secrets.compare_digest(token, cfg.api_key):
+        if not secrets.compare_digest(token, active_key):
             raise HTTPException(status_code=401, detail="Invalid API key")
 
     @app.get("/health")

@@ -54,11 +54,13 @@ flowchart LR
 
 ### 2. コンテナの起動
 
+デフォルトでは fail-closed のため、`docker-compose.yml` の `cag-gateway.environment` に `CAG_API_KEY` を設定してから起動します（ローカル開発で無認証にする場合のみ `CAG_ALLOW_NO_AUTH: "1"` を明示指定してください）。
+
 ```bash
 docker compose up -d --build
 ```
 
-ヘルスチェック:
+ヘルスチェック（認証不要）:
 
 ```bash
 curl http://127.0.0.1:8090/health
@@ -66,13 +68,14 @@ curl http://127.0.0.1:8090/health
 
 ### 3. OpenAI 互換 API として呼び出す
 
-Open WebUI 等から接続する場合は、Base URL に `http://<host>:8090/v1` を指定します。  
+Open WebUI 等から接続する場合は、Base URL に `http://<host>:8090/v1`、API Key に設定した `CAG_API_KEY` を指定します。  
 ユーザー識別には `X-User-Id` ヘッダー（優先）またはリクエストボディの `user` フィールドを使用します（未指定時は `default_user`）。  
 複数人が参加するチャンネル共有記憶を使う場合は `X-Channel-Id`（および任意で URL エンコード可能な `X-Speaker-Name`）ヘッダーを付与します。
 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <your-api-key>" \
   -H "X-User-Id: alice" \
   -d '{
     "model": "gemma-4-e4b-cag-bot",
@@ -99,7 +102,8 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 |---|---|---|---|
 | `CAG_LLAMA_URL` | `llama_url` | `http://127.0.0.1:8086` | `llama-server` の URL |
 | `CAG_MODEL_ID` | `model_id` | `gemma-4-e4b-cag-bot` | `/v1/models` 等で返すモデル ID |
-| `CAG_API_KEY` | `api_key` | `null` | 設定時は `Authorization: Bearer <key>` を必須化 |
+| `CAG_API_KEY` | `api_key` | `null` | `Authorization: Bearer <key>` 用の API キー（未設定かつ `CAG_ALLOW_NO_AUTH` が無効な場合は起動拒否 / fail-closed） |
+| `CAG_ALLOW_NO_AUTH` | `allow_no_auth` | `false` | `CAG_API_KEY` 未設定時の無認証アクセスを明示的に許可するローカル開発用オプトイン（`1`/`true`） |
 | `CAG_SYSTEM_PROMPT_FILE` | `system_prompt_file` | `null` | 起動時に1回読み込むデフォルト人格ファイル（`system` 未送信時に使用） |
 | `CAG_STATE_TEMPLATE` | `state_template` | `null` | ターン毎に最新ユーザー発言末尾へ注入する状態テンプレート（`{{date}}` / `{{time}}` / `{{weekday}}`、未設定時は注入なし） |
 | `CAG_STATE_TEMPLATE_FILE` | `state_template_file` | `null` | 状態テンプレートファイルのパス（`CAG_STATE_TEMPLATE` が非空の場合はそちらを優先） |
@@ -126,7 +130,7 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 
 ## エンドポイント一覧
 
-`CAG_API_KEY` が設定されている場合、`/health` 以外のすべてのエンドポイントに `Authorization: Bearer <api_key>` が必要です。
+デフォルトでは fail-closed で動作し、`CAG_API_KEY` が未設定（または空・空白のみ）かつ `CAG_ALLOW_NO_AUTH=1`（`allow_no_auth: true`）が明示されていない場合は起動を拒否します。`CAG_API_KEY` が設定されている場合、`/health` 以外のすべてのエンドポイントに `Authorization: Bearer <api_key>` が必要です。
 
 ### OpenAI 互換 API
 
@@ -168,9 +172,11 @@ uv run ruff format .
 uv run mypy src
 
 # 4. ローカル起動（別途 llama-server が起動している状態で）
-CAG_LLAMA_URL=http://127.0.0.1:8086 uv run cag-gateway
+CAG_LLAMA_URL=http://127.0.0.1:8086 CAG_API_KEY=dev-secret uv run cag-gateway
+# ローカル開発で無認証にする場合のみ:
+# CAG_LLAMA_URL=http://127.0.0.1:8086 CAG_ALLOW_NO_AUTH=1 uv run cag-gateway
 # uvicorn を直接起動する場合（factory モード）:
-# CAG_LLAMA_URL=http://127.0.0.1:8086 uv run uvicorn cag_gateway.main:create_app --factory --host 0.0.0.0 --port 8090
+# CAG_LLAMA_URL=http://127.0.0.1:8086 CAG_API_KEY=dev-secret uv run uvicorn cag_gateway.main:create_app --factory --host 0.0.0.0 --port 8090
 ```
 
 依存の追加・更新は `uv add <pkg>` / `uv add --dev <pkg>` / `uv lock --upgrade` で行います。

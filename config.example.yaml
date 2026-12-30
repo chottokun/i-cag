@@ -3,8 +3,10 @@
 
 llama_url: "http://127.0.0.1:8086"
 model_id: "gemma-4-e4b-cag-bot"
-# 設定した場合のみ Authorization: Bearer <api_key> を必須化
+# Authorization: Bearer <api_key> 用の API キー (必須 / fail-closed)
 api_key: null
+# api_key 未設定時の無認証アクセスを許可するローカル開発用オプトイン (既定: false)
+allow_no_auth: false
 # 起動時に読み込むデフォルト人格プロンプトファイル (未指定時は組み込みデフォルトを使用)
 system_prompt_file: null
 # ターン毎に最新ユーザー発言末尾へ注入する状態テンプレート (未指定時は注入なし)

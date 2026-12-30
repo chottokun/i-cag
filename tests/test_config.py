@@ -97,3 +97,33 @@ def test_mix_user_memory_in_channel_default_and_env_override(tmp_path, monkeypat
     monkeypatch.setenv("CAG_MIX_USER_MEMORY_IN_CHANNEL", "false")
     cfg3 = GatewayConfig.load()
     assert cfg3.mix_user_memory_in_channel is False
+
+
+def test_allow_no_auth_default_and_env_override(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("CAG_DATA_DIR", str(tmp_path / "d"))
+    monkeypatch.setenv("CAG_SNAPSHOT_DIR", str(tmp_path / "s"))
+    monkeypatch.delenv("CAG_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("CAG_ALLOW_NO_AUTH", raising=False)
+
+    cfg = GatewayConfig.load()
+    assert cfg.allow_no_auth is False
+
+    monkeypatch.setenv("CAG_ALLOW_NO_AUTH", "1")
+    cfg2 = GatewayConfig.load()
+    assert cfg2.allow_no_auth is True
+
+    monkeypatch.setenv("CAG_ALLOW_NO_AUTH", "0")
+    cfg3 = GatewayConfig.load()
+    assert cfg3.allow_no_auth is False
+
+
+def test_allow_no_auth_yaml_load(tmp_path, monkeypatch) -> None:
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        f"data_dir: {tmp_path / 'd'}\nsnapshot_dir: {tmp_path / 's'}\nallow_no_auth: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CAG_CONFIG_PATH", str(cfg_file))
+    monkeypatch.delenv("CAG_ALLOW_NO_AUTH", raising=False)
+    cfg = GatewayConfig.load()
+    assert cfg.allow_no_auth is True
