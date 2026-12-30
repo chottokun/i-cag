@@ -34,6 +34,7 @@ DEFAULT_MODEL_NAME = "gemma-4-e4b-cag-bot"
 DEFAULT_MAX_TOKENS = 200
 DEFAULT_HISTORY_TURNS = 6
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
+DEFAULT_LORE_RECORD_MAX_CHARS = 800
 DEFAULT_TOKEN_FILE = "~/.secrets/sara-bot/token.txt"  # noqa: S105
 DEFAULT_API_KEY_FILE = "~/.secrets/i-cag/api-key.txt"
 DEFAULT_DOCKER_PYTHON = "python3"
@@ -185,6 +186,16 @@ def split_discord_message(text: str, limit: int = 1900) -> list[str]:
     if limit <= 0:
         raise ValueError(f"limit must be > 0, got {limit}")
     return [text[i : i + limit] for i in range(0, len(text), limit)]
+
+
+def cap_lore_record(text: str, max_chars: int = DEFAULT_LORE_RECORD_MAX_CHARS) -> str:
+    """Trim a recorded Lore message so it cannot overflow Sara's context window."""
+    cleaned = (text or "").strip()
+    if max_chars <= 0 or len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars == 1:
+        return "…"
+    return cleaned[: max_chars - 1].rstrip() + "…"
 
 
 def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[str, object]:
@@ -609,13 +620,14 @@ def run_bot(cfg: dict[str, object]) -> None:
 
         if action == "record_lore":
             lore_raw = message.clean_content if hasattr(message, "clean_content") else message.content
-            lore_text = (lore_raw or "").strip()
+            lore_text = cap_lore_record(lore_raw or "", DEFAULT_LORE_RECORD_MAX_CHARS)
             if lore_text:
                 channel_histories[message.channel.id].append({"role": "user", "content": f"Lore: {lore_text}"})
                 logger.info(
-                    "Recorded Lore message in history ch=%s [history_msgs=%s]: %s",
+                    "Recorded Lore message in history ch=%s [history_msgs=%s, chars=%s]: %s",
                     message.channel.id,
                     len(channel_histories[message.channel.id]),
+                    len(lore_text),
                     lore_text[:40],
                 )
             return
