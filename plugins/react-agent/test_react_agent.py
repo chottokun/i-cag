@@ -1379,5 +1379,540 @@ class TestGraphMap(unittest.TestCase):
             self.assertEqual(res_map_all.relation_card.count("\n- Center Hub "), 15)
 
 
+class TestEvidenceContext(unittest.TestCase):
+    """Tests for evidence_context.py, tools integration, graph_map integration, and loader safety."""
+
+    def _ev_mod(self) -> Any:
+        return tools._load_evidence_context_module()
+
+    def _write_concept(self, root: pathlib.Path, cid: str, content: str) -> pathlib.Path:
+        concepts_dir = root / "concepts"
+        concepts_dir.mkdir(parents=True, exist_ok=True)
+        path = concepts_dir / f"{cid}.md"
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def _snapshot_hashes(self, root: pathlib.Path) -> dict[str, str]:
+        import hashlib
+
+        out: dict[str, str] = {}
+        for p in sorted(root.rglob("*")):
+            if p.is_file():
+                out[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+        return out
+
+    def test_1_frontmatter_temporal_and_sources(self) -> None:
+        ev = self._ev_mod()
+        # 4 precisions + missing
+        self.assertEqual(ev.parse_temporal("2005").precision, "year")
+        self.assertEqual(ev.parse_temporal("2025-06").precision, "month")
+        self.assertEqual(ev.parse_temporal("2025-06-15").precision, "day")
+        self.assertEqual(ev.parse_temporal("2025-03-10T09:00:00+09:00").precision, "datetime")
+        self.assertIsNone(ev.parse_temporal(None))
+        self.assertIsNone(ev.parse_temporal("null"))
+        self.assertIsNone(ev.parse_temporal("2025-02-30"))  # invalid date
+
+        # generated scalar + map; verified scalar + array + x-okfkb-verified-at
+        fm_scalar = ev.parse_evidence_frontmatter('---\ngenerated: "2025-03-10T09:00:00+09:00"\nverified: "2026-01-15"\n---\n')
+        self.assertEqual(fm_scalar["generated"]["at"], "2025-03-10T09:00:00+09:00")
+        self.assertEqual(fm_scalar["verified"], [{"at": "2026-01-15", "by": ""}])
+
+        fm_xver = ev.parse_evidence_frontmatter(
+            '---\nbasis: external\nx-okfkb-verified-at: "2026-02-01"\n'
+            "sources:\n  - id: arxiv-2310.08560\n    resource: https://arxiv.org/abs/2310.08560\n"
+            '    x-okfkb-issued: "2023-10-12"\n    x-okfkb-retrieved: "2026-11-13"\n---\n'
+        )
+        self.assertEqual(fm_xver["x-okfkb-verified-at"], "2026-02-01")
+        # sources[].x-okfkb-issued must NOT be copied to event_at
+        self.assertIsNone(fm_xver.get("event_at"))
+
+        # Relation event_at override + inherit
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_concept(
+                root,
+                "alpha",
+                """---
+title: Alpha
+description: Alpha desc
+basis: synthesis
+event_at: "2024"
+generated:
+  by: tester/1
+  at: "2026-01-01"
+verified:
+  - by: reviewer/1
+    at: "2026-02-01"
+  - by: reviewer/2
+    at: "2026-03-01"
+sources:
+  - id: src-1
+    resource: https://example.org/p1
+    x-okfkb-issued: "2023-05-01"
+relations:
+  - rel: refined_from
+    target: concepts/beta.md
+  - rel: documented_in
+    target: concepts/gamma.md
+    event_at: "2025-05-01"
+---
+## 主張
+Alpha claim
+""",
+            )
+            self._write_concept(root, "beta", "---\ntitle: Beta\ndescription: Beta desc\n---\n## 主張\nBeta claim\n")
+            self._write_concept(root, "gamma", "---\ntitle: Gamma\ndescription: Gamma desc\n---\n## 主張\nGamma claim\n")
+
+            tk = tools.OkfKbToolkit(root)
+            idx = tk.get_evidence_index()
+            prov = idx.get_provenance("alpha")
+            self.assertEqual(prov.basis, "synthesis")
+            self.assertEqual(prov.generated_by, "tester/1")
+            self.assertEqual(prov.verified_at.raw, "2026-03-01")
+            self.assertEqual(prov.recorded_at.raw, "2026-03-01")
+            self.assertEqual(prov.event_at.raw, "2024")
+            self.assertEqual(prov.sources[0].issued, "2023-05-01")
+
+            res = idx.query("alpha")
+            by_dst = {r.dst: r for r in res.explicit_relations}
+            self.assertEqual(by_dst["beta"].event_at.raw, "2024")  # inherited
+            self.assertEqual(by_dst["gamma"].event_at.raw, "2025-05-01")  # overridden
+
+    def test_2_temporal_compare_and_as_of_filtering(self) -> None:
+        ev = self._ev_mod()
+        target = ev.parse_temporal("2025-06-15")
+        self.assertEqual(ev.compare_temporal_as_of(ev.parse_temporal("2024"), target), "before_or_equal")
+        self.assertEqual(ev.compare_temporal_as_of(ev.parse_temporal("2025"), target), "overlap")
+        self.assertEqual(ev.compare_temporal_as_of(ev.parse_temporal("2026"), target), "after")
+        self.assertEqual(ev.compare_temporal_as_of(None, target), "unknown")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "okfkb-relations.yaml").write_text(
+                "version: 1\nrelations:\n  depends_on:\n    transitive: true\n",
+                encoding="utf-8",
+            )
+            self._write_concept(
+                root,
+                "a",
+                """---
+title: A
+description: A desc
+generated: "2025-01-10"
+event_at: "2024"
+relations:
+  - rel: depends_on
+    target: b
+---
+## 主張
+A
+""",
+            )
+            self._write_concept(
+                root,
+                "b",
+                """---
+title: B
+description: B desc
+generated: "2025-06-01"
+event_at: "2026"
+relations:
+  - rel: depends_on
+    target: c
+---
+## 主張
+B
+""",
+            )
+            self._write_concept(
+                root,
+                "c",
+                """---
+title: C
+description: C desc
+generated: "2025-01-10"
+event_at: "2024"
+---
+## 主張
+C
+""",
+            )
+            tk = tools.OkfKbToolkit(root)
+            idx = tk.get_evidence_index()
+
+            # Without filter: transitive a -> b -> c exists
+            res_all = idx.query("a", max_depth=2)
+            self.assertTrue(any(r.dst == "c" and r.inferred_type == "transitive" for r in res_all.inferred_relations))
+
+            # event_as_of blocks middle hop (b has event_at 2026 > 2025-06-15)
+            res_ev = idx.query("a", event_as_of="2025-06-15", max_depth=2)
+            self.assertFalse(any(r.dst == "c" for r in res_ev.inferred_relations))
+
+            # as_of before recorded excludes a's outgoing edges
+            res_rec = idx.query("a", as_of="2024-12-31", max_depth=2)
+            self.assertEqual(res_rec.explicit_relations, ())
+            self.assertEqual(res_rec.recorded_time_match, "after")
+
+    def test_3_relations_dedup_inverse_symmetric_transitive_cycle_rollup_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "okfkb-relations.yaml").write_text(
+                """version: 1
+relations:
+  introduces:
+    inverse: documented_in
+  documented_in:
+    inverse: introduces
+  contrasts_with:
+    symmetric: true
+    aliases: [contrasts]
+  depends_on:
+    transitive: true
+  strictly_depends_on:
+    parent: depends_on
+    transitive: false
+""",
+                encoding="utf-8",
+            )
+            self._write_concept(
+                root,
+                "a",
+                """---
+title: A
+description: A desc
+relations:
+  - rel: introduces
+    target: b
+  - rel: depends_on
+    target: b
+  - rel: strictly_depends_on
+    target: d
+---
+## 主張
+A
+""",
+            )
+            self._write_concept(
+                root,
+                "b",
+                """---
+title: B
+description: B desc
+relations:
+  - rel: documented_in
+    target: a
+  - rel: contrasts
+    target: a
+  - rel: depends_on
+    target: c
+---
+## 主張
+B
+""",
+            )
+            self._write_concept(
+                root,
+                "c",
+                """---
+title: C
+description: C desc
+relations:
+  - rel: depends_on
+    target: a
+---
+## 主張
+C
+""",
+            )
+            self._write_concept(root, "d", "---\ntitle: D\ndescription: D desc\n---\n## 主張\nD\n")
+
+            tk = tools.OkfKbToolkit(root)
+            idx = tk.get_evidence_index()
+            before_hashes = self._snapshot_hashes(root)
+
+            res_a = idx.query("a", max_depth=3)
+            # explicit_both dedup: a introduces b <-> b documented_in a
+            exp_ab = [r for r in res_a.explicit_relations if r.rel == "introduces" and r.dst == "b"]
+            self.assertEqual(len(exp_ab), 1)
+            self.assertEqual(exp_ab[0].origin, "explicit_both")
+            self.assertEqual(set(exp_ab[0].evidence_refs), {"concepts/a.md", "concepts/b.md"})
+
+            # symmetric inferred (via alias 'contrasts' canonicalized to 'contrasts_with')
+            sym = [r for r in res_a.inferred_relations if r.rel == "contrasts_with" and r.dst == "b"]
+            self.assertEqual(len(sym), 1)
+            self.assertEqual(sym[0].inferred_type, "symmetric")
+            self.assertEqual(sym[0].evidence_refs, ("concepts/b.md",))
+
+            # transitive depth 2 with path, cycle (a->b->c->a) terminates
+            trans = [r for r in res_a.inferred_relations if r.rel == "depends_on" and r.dst == "c"]
+            self.assertEqual(len(trans), 1)
+            self.assertEqual(trans[0].inferred_type, "transitive")
+            self.assertEqual(len(trans[0].path), 2)
+
+            # inverse inferred from c's perspective (or d)
+            res_c = idx.query("c")
+            self.assertEqual(res_c.found, True)
+
+            # parent_rollup via relation_filter
+            res_rollup = idx.query("a", relation_filter="depends_on")
+            rollup_d = [r for r in res_rollup.inferred_relations if r.dst == "d" and r.inferred_type == "parent_rollup"]
+            self.assertEqual(len(rollup_d), 1)
+            self.assertEqual(rollup_d[0].source_relation, "strictly_depends_on")
+
+            # Verify no KB mutation
+            self.assertEqual(before_hashes, self._snapshot_hashes(root))
+
+    def test_4_rules_absent_cycle_and_conflicts(self) -> None:
+        ev = self._ev_mod()
+        # Absent rules file -> flat
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            report = ev.load_relation_rules(root)
+            self.assertFalse(report.loaded)
+            self.assertEqual(report.rules, {})
+            self.assertEqual(report.warnings, ())
+
+        # Cycle, inverse asymmetry, symmetric+inverse conflict
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "okfkb-relations.yaml").write_text(
+                """version: 1
+relations:
+  cyc_a:
+    parent: cyc_b
+  cyc_b:
+    parent: cyc_a
+  inv_x:
+    inverse: inv_y
+  inv_y:
+    inverse: inv_z
+  inv_z:
+    description: mismatch
+  sym_bad:
+    symmetric: true
+    inverse: other_rel
+""",
+                encoding="utf-8",
+            )
+            report = ev.load_relation_rules(root)
+            self.assertTrue(report.loaded)
+            self.assertTrue(report.rules["cyc_a"].disabled_for_inference)
+            self.assertTrue(report.rules["cyc_b"].disabled_for_inference)
+            self.assertTrue(report.rules["inv_x"].disabled_for_inference)
+            self.assertTrue(report.rules["inv_y"].disabled_for_inference)
+            self.assertTrue(report.rules["sym_bad"].disabled_for_inference)
+            self.assertGreaterEqual(len(report.warnings), 3)
+
+            # Explicit relations still work even when rule inference is disabled
+            self._write_concept(
+                root,
+                "n1",
+                "---\ntitle: N1\ndescription: N1 desc\nrelations:\n  - rel: cyc_a\n    target: n2\n---\n## 主張\nN1\n",
+            )
+            self._write_concept(root, "n2", "---\ntitle: N2\ndescription: N2 desc\n---\n## 主張\nN2\n")
+            tk = tools.OkfKbToolkit(root)
+            res = tk.get_evidence_index().query("n1")
+            self.assertEqual(len(res.explicit_relations), 1)
+            self.assertEqual(res.inferred_relations, ())
+            self.assertTrue(res.rule_warnings)
+
+    def test_5_stubs_and_external_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_concept(
+                root,
+                "origin",
+                """---
+title: Origin
+description: Origin desc
+relations:
+  - rel: introduces
+    target: concepts/future-concept.md
+  - rel: cites
+    target: https://example.org/paper
+---
+## 主張
+Origin
+""",
+            )
+            tk = tools.OkfKbToolkit(root)
+            res_default = tk.evidence_context("origin", include_stubs=False)
+            self.assertEqual(res_default.meta["discovered_ids"], [])
+            self.assertEqual(res_default.meta["stub_count"], 1)
+            self.assertNotIn("future-concept", res_default.content)
+            self.assertNotIn("example.org", res_default.content)
+
+            res_stubs = tk.evidence_context("origin", include_stubs=True)
+            self.assertEqual(res_stubs.meta["discovered_ids"], [])  # stubs NEVER in discovered_ids
+            self.assertIn("【未作成stub】", res_stubs.content)
+            self.assertIn("future-concept", res_stubs.content)
+            self.assertNotIn("example.org", res_stubs.content)
+
+    def test_6_fto_relations_dropped_completely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_concept(
+                root,
+                "safe-node",
+                """---
+title: Safe Node
+description: Safe desc
+relations:
+  - rel: relates_to
+    target: concepts/patent-secret.md
+  - rel: relates_to
+    target: concepts/other-safe.md
+---
+## 主張
+Safe
+""",
+            )
+            self._write_concept(
+                root,
+                "patent-secret",
+                "---\ntitle: Secret Patent\ndescription: FTO confidential\ntags: [patent, fto]\n---\n## 主張\nSecret\n",
+            )
+            self._write_concept(
+                root,
+                "other-safe",
+                "---\ntitle: Other Safe\ndescription: Other desc\n---\n## 主張\nOther\n",
+            )
+            tk = tools.OkfKbToolkit(root, exclude_fto=True)
+            res = tk.evidence_context("safe-node", include_stubs=True)
+            self.assertNotIn("patent-secret", res.content)
+            self.assertNotIn("Secret Patent", res.content)
+            self.assertEqual(res.meta["stub_count"], 0)
+            self.assertEqual(res.meta["discovered_ids"], ["other-safe"])
+
+    def test_7_toolkit_registration_and_get_concept_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_concept(
+                root,
+                "mem",
+                """---
+title: Memory
+description: Memory desc
+basis: external
+verified:
+  - by: v1
+    at: "2026-11-13"
+sources:
+  - id: arxiv-1234.5678
+    resource: https://arxiv.org/abs/1234.5678
+---
+## 主張
+Memory claim
+""",
+            )
+            tk = tools.OkfKbToolkit(root)
+            reg = tools.ToolRegistry()
+            tk.register_tools(reg)
+            self.assertIn("evidence_context", reg.tool_names())
+
+            gc = tk.get_concept("mem", mode="compact")
+            self.assertIn("### 根拠・時刻メタ", gc.content)
+            self.assertIn("arxiv-1234.5678", gc.content)
+            # Old meta keys intact
+            for key in ("concept_id", "found", "mode", "links", "links_total", "links_shown", "links_omitted"):
+                self.assertIn(key, gc.meta)
+            self.assertIn("provenance", gc.meta)
+            self.assertEqual(gc.meta["provenance"]["basis"], "external")
+
+    def test_8_graph_map_integration_and_real_kb_shaped_degrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            # Real-KB shaped: no event_at, no relations, no okfkb-relations.yaml
+            self._write_concept(
+                root,
+                "node-a",
+                """---
+title: Node A
+description: Node A desc about memory paging
+basis: external
+sources:
+  - id: s1
+    resource: https://example.org/1
+    x-okfkb-issued: "2023-10-12"
+verified:
+  - by: shana/1
+    at: "2026-11-13"
+---
+## 主張
+Node A claim
+## 関連概念
+- [node-b](node-b.md)
+""",
+            )
+            self._write_concept(
+                root,
+                "node-b",
+                "---\ntitle: Node B\ndescription: Node B desc\n---\n## 主張\nNode B claim\n",
+            )
+            tk = tools.OkfKbToolkit(root)
+            res = graph_map.build_graph_map(tk, "memory paging")
+            # compact_card unchanged shape (no evidence section)
+            self.assertNotIn("根拠・時間軸", res.compact_card)
+            self.assertNotIn("根拠メタ", res.compact_card)
+            # relation_card, detail_chunks, attachment contain evidence info
+            self.assertIn("根拠メタ", res.relation_card)
+            self.assertIn("2026-11-13", res.relation_card)
+            self.assertIn("不明", res.relation_card)
+            joined_chunks = "\n".join(res.thread_chunks)
+            self.assertIn("根拠・時間軸・関係詳細", joined_chunks)
+            self.assertIn("不明", joined_chunks)
+            self.assertIn("## 根拠・時間軸・関係詳細", res.attachment_markdown)
+            self.assertIn("s1", res.attachment_markdown)
+
+    def test_9_resident_loader_compatibility(self) -> None:
+        # Simulate resident loader: load tools + graph_map WITHOUT evidence_context in module list.
+        tmp_pkg = "react_agent_sim_resident"
+        for k in [k for k in sys.modules if k == tmp_pkg or k.startswith(tmp_pkg + ".")]:
+            del sys.modules[k]
+        pkg = types.ModuleType(tmp_pkg)
+        pkg.__path__ = [str(PLUGIN_DIR)]  # type: ignore[attr-defined]
+        sys.modules[tmp_pkg] = pkg
+        try:
+            for mod_name, filename in (
+                (f"{tmp_pkg}._kb_loader", "_kb_loader.py"),
+                (f"{tmp_pkg}.events", "events.py"),
+                (f"{tmp_pkg}.tools", "tools.py"),
+                (f"{tmp_pkg}.graph_map", "graph_map.py"),
+            ):
+                spec = importlib.util.spec_from_file_location(mod_name, str(PLUGIN_DIR / filename))
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+
+            sim_tools = sys.modules[f"{tmp_pkg}.tools"]
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                self._write_concept(root, "sim-c", "---\ntitle: Sim\ndescription: Sim desc\n---\n## 主張\nSim\n")
+                tk = sim_tools.OkfKbToolkit(root)
+                res = tk.evidence_context("sim-c")
+                self.assertTrue(res.meta["found"])
+                self.assertIn(f"{tmp_pkg}.evidence_context", sys.modules)
+        finally:
+            for k in [k for k in sys.modules if k == tmp_pkg or k.startswith(tmp_pkg + ".")]:
+                del sys.modules[k]
+
+    def test_10_real_kb_readonly_smoke(self) -> None:
+        kb_dir = pathlib.Path.home() / "okf-kb" / "kb-ai-research"
+        if not kb_dir.is_dir():
+            self.skipTest(f"Real KB not found: {kb_dir}")
+        tk = tools.OkfKbToolkit(kb_dir, exclude_fto=True)
+        ev_res = tk.evidence_context("agent-memory")
+        self.assertTrue(ev_res.meta["found"])
+        self.assertIn("external", ev_res.content)
+        self.assertIn("2026-11-13", ev_res.content)
+        self.assertIn("不明", ev_res.content)
+
+        gm = graph_map.build_graph_map(tk, "エージェント記憶機構と計画機構")
+        self.assertTrue(gm.center_nodes)
+        self.assertNotIn("根拠・時間軸", gm.compact_card)
+        for chunk in gm.thread_chunks:
+            self.assertLessEqual(len(chunk), graph_map.THREAD_CHUNK_MAX_CHARS)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,11 +7,11 @@ import os
 import re
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .tools import OkfKbToolkit, _clamp_int
+from .tools import OkfKbToolkit, _clamp_int, _load_evidence_context_module
 
 COMPACT_CARD_MAX_CHARS = 1900
 COMPACT_CARD_MAX_MESSAGES = 2
@@ -116,6 +116,7 @@ class GraphMapResult:
     top_seed_score: float = 0.0
     top_seed_coverage: float = 0.0
     below_threshold: bool = False
+    evidence_summary: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the graph map result to a JSON-compatible dictionary."""
@@ -181,6 +182,7 @@ class GraphMapResult:
             "attachment_filename": self.attachment_filename,
             "citations": self.citations,
             "narration": self.narration,
+            "evidence_summary": self.evidence_summary,
         }
 
 
@@ -715,6 +717,74 @@ def format_compact_card(
     return "\n".join(lines)
 
 
+def _summarize_evidence_results(evidence_results: Sequence[Any] | None) -> dict[str, Any]:
+    if not evidence_results:
+        return {}
+    found_res = [r for r in evidence_results if getattr(r, "found", False) and getattr(r, "provenance", None) is not None]
+    if not found_res:
+        return {}
+    total_sources = sum(len(r.provenance.sources) for r in found_res)
+    total_explicit = sum(len(r.explicit_relations) + int(getattr(r, "omitted_explicit", 0)) for r in found_res)
+    total_inferred = sum(len(r.inferred_relations) + int(getattr(r, "omitted_inferred", 0)) for r in found_res)
+    total_stubs = sum(len(r.stub_references) for r in found_res)
+    recorded_dates = sorted({r.provenance.recorded_at.raw for r in found_res if r.provenance.recorded_at is not None})
+    event_dates = sorted({r.provenance.event_at.raw for r in found_res if r.provenance.event_at is not None})
+    warnings: list[str] = []
+    for r in found_res:
+        for w in getattr(r, "rule_warnings", ()):
+            if w not in warnings:
+                warnings.append(w)
+    return {
+        "center_count": len(found_res),
+        "sources_total": total_sources,
+        "explicit_total": total_explicit,
+        "inferred_total": total_inferred,
+        "stub_total": total_stubs,
+        "recorded_dates": recorded_dates,
+        "event_dates": event_dates,
+        "rule_warnings": warnings,
+    }
+
+
+def _format_relation_card_evidence_lines(
+    evidence_results: Sequence[Any] | None,
+    *,
+    max_items: int = 5,
+) -> list[str]:
+    if not evidence_results:
+        return []
+    found_res = [r for r in evidence_results if getattr(r, "found", False) and getattr(r, "provenance", None) is not None]
+    if not found_res:
+        return []
+    combined: list[Any] = []
+    for r in found_res:
+        combined.extend(r.explicit_relations)
+        combined.extend(r.inferred_relations)
+    if combined:
+        shown = combined[:max_items]
+        lines = ["", "**🧭 明示・推論関係（frontmatter）**"]
+        for rel in shown:
+            if rel.origin == "inferred":
+                label = "推論"
+            elif rel.origin == "explicit_both":
+                label = "両側明示"
+            else:
+                label = "明示"
+            lines.append(f"- 【{label}】 `{rel.src}` `{rel.rel}` → `{rel.dst}`")
+        rem = len(combined) - len(shown)
+        if rem > 0:
+            lines.append(f"（ほか {rem} 件）")
+        return lines
+
+    summary = _summarize_evidence_results(found_res)
+    rec_txt = summary["recorded_dates"][-1] if summary.get("recorded_dates") else "不明"
+    ev_txt = ", ".join(summary["event_dates"]) if summary.get("event_dates") else "不明"
+    return [
+        "",
+        f"🗂️ 根拠メタ: 中心 {summary['center_count']} 概念（記録日 {rec_txt} / 出来事時刻: {ev_txt} / 出典計 {summary['sources_total']} 件）",
+    ]
+
+
 def format_relation_map_card(
     *,
     question: str,
@@ -729,6 +799,7 @@ def format_relation_map_card(
     max_relations: int | None = COMPACT_CARD_MAX_RELATIONS,
     concepts: dict[str, dict[str, Any]] | None = None,
     kb_name: str = "",
+    evidence_results: Sequence[Any] | None = None,
 ) -> str:
     """Format a relations-only Discord card for ``!map`` / ``!map<N>`` / ``!mapall``."""
     title_q = _clip_text(question, 60)
@@ -769,6 +840,7 @@ def format_relation_map_card(
     else:
         lines.append("該当する関係エッジはありません。")
 
+    lines.extend(_format_relation_card_evidence_lines(evidence_results, max_items=5))
     lines.append("")
     lines.append(footer)
     text = "\n".join(lines)
@@ -863,6 +935,7 @@ def format_detail_chunks(
     unique_edges_found: int,
     max_chunk_chars: int = THREAD_CHUNK_MAX_CHARS,
     skip_top_bridges: int = 6,
+    evidence_results: Sequence[Any] | None = None,
 ) -> list[str]:
     """Format detailed periphery clusters and deduplicated edges for Discord thread posts."""
     bridge_groups, unique_by_seed, other_nodes = _classify_periphery(periphery_nodes, seed_ids, node_seed_neighbors)
@@ -907,6 +980,24 @@ def format_detail_chunks(
     if citations:
         cit_text = ", ".join(f"`{cid}`" for cid in citations)
         chunks.extend(_pack_lines_into_chunks(f"**参照概念一覧（{len(citations)} 件）**", [cit_text], body_limit))
+
+    if evidence_results:
+        ev_mod = _load_evidence_context_module()
+        ev_block = ev_mod.format_graph_evidence_block(
+            evidence_results,
+            concepts,
+            max_relations_per_concept=10,
+            max_sources_per_concept=5,
+            include_paths=True,
+        )
+        if ev_block.strip():
+            chunks.extend(
+                _pack_lines_into_chunks(
+                    "**根拠・時間軸・関係詳細（中心概念）**",
+                    ev_block.splitlines(),
+                    body_limit,
+                )
+            )
 
     total = len(chunks)
     if total <= 1:
@@ -978,6 +1069,7 @@ def format_full_markdown_with_mermaid(
     node_seed_neighbors: dict[str, set[str]],
     strand_counts: tuple[tuple[str, int], ...],
     elapsed_ms: float,
+    evidence_results: Sequence[Any] | None = None,
 ) -> str:
     """Format the complete Markdown attachment report including a Mermaid diagram."""
     sections: list[str] = [
@@ -1045,6 +1137,18 @@ def format_full_markdown_with_mermaid(
     else:
         rel_lines.append("- 該当する関係エッジはありません。")
     sections.append("\n".join(rel_lines))
+
+    if evidence_results:
+        ev_mod = _load_evidence_context_module()
+        ev_block = ev_mod.format_graph_evidence_block(
+            evidence_results,
+            concepts,
+            max_relations_per_concept=30,
+            max_sources_per_concept=10,
+            include_paths=True,
+        )
+        if ev_block.strip():
+            sections.append("## 根拠・時間軸・関係詳細\n\n" + ev_block)
 
     cit_lines = ["## 参照概念", ", ".join(citations) if citations else "（なし）"]
     sections.append("\n".join(cit_lines))
@@ -1368,6 +1472,21 @@ def _build_graph_map_from_seeds(
         show_all=compact_show_all,
         kb_name=resolved_kb_name,
     )
+    evidence_results: list[Any] = []
+    if center_ids:
+        ev_idx = toolkit.get_evidence_index()
+        for cid in center_ids:
+            evidence_results.append(
+                ev_idx.query(
+                    cid,
+                    include_inferred=True,
+                    include_stubs=True,
+                    max_depth=2,
+                    max_relations=20,
+                )
+            )
+    evidence_summary = _summarize_evidence_results(evidence_results)
+
     relation_card_max_chars = (
         0 if (compact_max_relations is None or compact_max_relations > COMPACT_CARD_MAX_RELATIONS) else compact_max_chars
     )
@@ -1384,6 +1503,7 @@ def _build_graph_map_from_seeds(
         max_relations=compact_max_relations,
         concepts=toolkit.concepts,
         kb_name=resolved_kb_name,
+        evidence_results=evidence_results,
     )
     concepts_card = format_concepts_card(
         question=cleaned,
@@ -1405,6 +1525,7 @@ def _build_graph_map_from_seeds(
         unique_edges_found=unique_edges_found,
         max_chunk_chars=THREAD_CHUNK_MAX_CHARS,
         skip_top_bridges=compact_max_bridges,
+        evidence_results=evidence_results,
     )
     attachment_markdown = format_full_markdown_with_mermaid(
         question=cleaned,
@@ -1420,6 +1541,7 @@ def _build_graph_map_from_seeds(
         node_seed_neighbors=node_seed_neighbors,
         strand_counts=strand_counts,
         elapsed_ms=elapsed_ms,
+        evidence_results=evidence_results,
     )
 
     return GraphMapResult(
@@ -1452,6 +1574,7 @@ def _build_graph_map_from_seeds(
         top_seed_score=top_seed_score,
         top_seed_coverage=top_seed_coverage,
         below_threshold=False,
+        evidence_summary=evidence_summary,
     )
 
 
