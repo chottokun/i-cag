@@ -80,12 +80,36 @@ CONCEPTS_EMPTY_QUERY_REPLY = "概念一覧を表示したい内容を指定し�
 COMMAND_FOOTER_MARKER = "\n\n---\n💡"
 COMMAND_HELP_FOOTER = (
     "\n\n---\n💡 表示切替（このメッセージへの返信 or キーワード指定）: "
-    "`!deep`（上位10・`!deepall`で全件） / `!map`（関係上位10・`!map20`/`!mapall`） / `!concepts`（概念名のみ）"
+    "`!deep`（上位10・`!deepall`で全件） / `!map`（関係上位10・`!map20`/`!mapall`） / `!concepts`（概念名のみ） / `!help`"
+)
+HELP_REPLY = (
+    "**📖 Lora コマンド一覧**\n"
+    "- `!deep <キーワード>` — 中心概念（全文）・周辺概念 Top 10・分野 Top 10・参照概念 Top 10\n"
+    "- `!deepall <キーワード>` — 周辺概念・分野・参照概念を全件表示\n"
+    "- `!map <キーワード>` — 関係マップ（既定 Top 10）\n"
+    "- `!map<N> <キーワード>` / `!mapall <キーワード>` — 関係マップを上位 N 件または全件表示（例: `!map20` / `!map100` / `!mapall`）\n"
+    "- `!concepts <キーワード>` — 関連概念名のみ一覧表示\n"
+    "- `!help` — このヘルプを表示（別名: `/help`, `!ヘルプ`）\n"
+    "\n"
+    "**↩️ 返信コマンドの流れ**\n"
+    "1. ユーザー発言や Lora の回答へ **コマンド単体で返信**（例: `!map`）すると、その質問に対して表示を切り替えます。\n"
+    "2. Lora の回答へ返信した場合は、1 つ前のユーザー質問を自動で取得します。\n"
+    "3. スレッド内でコマンド単体を送ると、**スレッド先頭の質問** を使います（特定メッセージへの返信を優先）。\n"
+    "4. コマンドにキーワードを添えると、返信先より **キーワード指定を優先** します。\n"
+    "\n"
+    "**💡 使用例**\n"
+    "- `!deep ハイエントロピー合金`\n"
+    "- `!deepall ハイエントロピー合金`\n"
+    "- `!map20 Prefix Caching`\n"
+    "- `!mapall ハイエントロピー合金`\n"
+    "- `!concepts KVキャッシュ`\n"
+    "- （返信で）`!map` / `!concepts` / `!deepall`"
 )
 
 DEEP_COMMAND_RE = re.compile(r"^(?:[!！/]deep|[!！]調査)(all)?(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 MAP_COMMAND_RE = re.compile(r"^(?:[!！/]map|[!！]関係)(\d+|all)?(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 CONCEPTS_COMMAND_RE = re.compile(r"^(?:[!！/]concepts?|[!！]概念)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+HELP_COMMAND_RE = re.compile(r"^(?:[!！/]help|[!！]ヘルプ)$", re.IGNORECASE)
 
 IPC_PREFIX = "__LORE_IPC__"
 
@@ -261,6 +285,12 @@ def parse_concepts_command(content: str) -> tuple[bool, str]:
     if match is None:
         return False, cleaned
     return True, (match.group(1) or "").strip()
+
+
+def parse_help_command(content: str) -> bool:
+    """Detect help commands (`!help`, `/help`, `！help`, `!ヘルプ`)."""
+    cleaned = (content or "").strip()
+    return HELP_COMMAND_RE.match(cleaned) is not None
 
 
 def strip_command_footer(text: str) -> str:
@@ -1367,6 +1397,19 @@ class LoreEngine:
                 "reply": GREETING_REPLY,
                 "citations": [],
                 "slot_erased": None,
+            }
+
+        if parse_help_command(cleaned):
+            return {
+                "mode": "help",
+                "topic": None,
+                "reply": HELP_REPLY,
+                "citations": [],
+                "slot_erased": None,
+                "attachment": None,
+                "thread_title": "",
+                "thread_chunks": [],
+                "reply_chunks": split_discord_message(HELP_REPLY),
             }
 
         fallback_query = normalize_replied_query(replied_query) or normalize_replied_query(thread_query)
