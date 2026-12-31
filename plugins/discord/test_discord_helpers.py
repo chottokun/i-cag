@@ -784,6 +784,27 @@ class TestLoreDeepMode(unittest.TestCase):
             self.assertEqual(r_pref["mode"], "relation_map")
             self.assertIn("Center Hub", r_pref["reply"])
 
+    def test_help_command(self) -> None:
+        self.assertTrue(lore_bot.parse_help_command("!help"))
+        self.assertTrue(lore_bot.parse_help_command("/help"))
+        self.assertTrue(lore_bot.parse_help_command("！help"))
+        self.assertTrue(lore_bot.parse_help_command("!ヘルプ"))
+        self.assertTrue(lore_bot.parse_help_command("！ヘルプ"))
+        self.assertTrue(lore_bot.parse_help_command("  !HELP  "))
+        self.assertFalse(lore_bot.parse_help_command("!helper"))
+        self.assertFalse(lore_bot.parse_help_command("!help something"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine, _cfg = self._create_synthetic_kb_and_engine(tmpdir, with_deep_kb=False)
+            r = engine.handle_query("!help", "Alice", 1, 10, True)
+            self.assertEqual(r["mode"], "help")
+            self.assertLessEqual(len(r["reply"]), 1900)
+            self.assertEqual(len(r["reply_chunks"]), 1)
+            self.assertIsNone(r["attachment"])
+            self.assertEqual(r["thread_chunks"], [])
+            for token in ("!deep", "!deepall", "!map", "!map20", "!mapall", "!concepts", "!help", "返信", "スレッド先頭", "使用例"):
+                self.assertIn(token, r["reply"])
+
 
 if __name__ == "__main__":
     unittest.main()
