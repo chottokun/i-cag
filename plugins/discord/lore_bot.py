@@ -80,11 +80,11 @@ CONCEPTS_EMPTY_QUERY_REPLY = "概念一覧を表示したい内容を指定し�
 COMMAND_FOOTER_MARKER = "\n\n---\n💡"
 COMMAND_HELP_FOOTER = (
     "\n\n---\n💡 表示切替（このメッセージへの返信 or キーワード指定）: "
-    "`!deep`（中心＋周辺上位10） / `!map`（関係上位10） / `!concepts`（概念名のみ）"
+    "`!deep`（上位10・`!deepall`で全件） / `!map`（関係上位10・`!map20`/`!mapall`） / `!concepts`（概念名のみ）"
 )
 
-DEEP_COMMAND_RE = re.compile(r"^(?:[!！/]deep|[!！]調査)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
-MAP_COMMAND_RE = re.compile(r"^(?:[!！/]map|[!！]関係)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+DEEP_COMMAND_RE = re.compile(r"^(?:[!！/]deep|[!！]調査)(all)?(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+MAP_COMMAND_RE = re.compile(r"^(?:[!！/]map|[!！]関係)(\d+|all)?(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 CONCEPTS_COMMAND_RE = re.compile(r"^(?:[!！/]concepts?|[!！]概念)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 
 IPC_PREFIX = "__LORE_IPC__"
@@ -191,24 +191,55 @@ def parse_bool_env(raw: str | None, default: bool = False) -> bool:
     return default
 
 
+def parse_deep_command_with_all(content: str) -> tuple[bool, str, bool, bool]:
+    """Detect opt-in deep research commands (`!deep`, `!deepall`, `/deep`, `!調査`).
+
+    Supports an optional leading `--debug` flag right after the command.
+    Returns ``(is_deep, query, debug_override, show_all)``.
+    """
+    cleaned = (content or "").strip()
+    match = DEEP_COMMAND_RE.match(cleaned)
+    if match is None:
+        return False, cleaned, False, False
+    show_all = (match.group(1) or "").lower() == "all"
+    rest = (match.group(2) or "").strip()
+    debug_override = False
+    if rest == "--debug":
+        return True, "", True, show_all
+    if rest.startswith("--debug "):
+        debug_override = True
+        rest = rest[len("--debug ") :].strip()
+    return True, rest, debug_override, show_all
+
+
 def parse_deep_command(content: str) -> tuple[bool, str, bool]:
     """Detect opt-in deep research commands (`!deep`, `/deep`, `!調査`).
 
     Supports an optional leading `--debug` flag right after the command.
     Returns ``(is_deep, query, debug_override)``.
     """
+    is_deep, query, debug_override, _show_all = parse_deep_command_with_all(content)
+    return is_deep, query, debug_override
+
+
+def parse_map_command_with_limit(content: str) -> tuple[bool, str, int | None]:
+    """Detect relation-map commands (`!map`, `!map20`, `!map100`, `!mapall`, `/map`, `!関係`).
+
+    Returns ``(is_map, query, max_relations)`` where ``max_relations=None`` means all pairs.
+    """
     cleaned = (content or "").strip()
-    match = DEEP_COMMAND_RE.match(cleaned)
+    match = MAP_COMMAND_RE.match(cleaned)
     if match is None:
-        return False, cleaned, False
-    rest = (match.group(1) or "").strip()
-    debug_override = False
-    if rest == "--debug":
-        return True, "", True
-    if rest.startswith("--debug "):
-        debug_override = True
-        rest = rest[len("--debug ") :].strip()
-    return True, rest, debug_override
+        return False, cleaned, 10
+    suffix = (match.group(1) or "").strip().lower()
+    if suffix == "all":
+        limit: int | None = None
+    elif suffix.isdigit():
+        parsed = int(suffix)
+        limit = parsed if parsed > 0 else 10
+    else:
+        limit = 10
+    return True, (match.group(2) or "").strip(), limit
 
 
 def parse_map_command(content: str) -> tuple[bool, str]:
@@ -216,11 +247,8 @@ def parse_map_command(content: str) -> tuple[bool, str]:
 
     Returns ``(is_map, query)``.
     """
-    cleaned = (content or "").strip()
-    match = MAP_COMMAND_RE.match(cleaned)
-    if match is None:
-        return False, cleaned
-    return True, (match.group(1) or "").strip()
+    is_map, query, _limit = parse_map_command_with_limit(content)
+    return is_map, query
 
 
 def parse_concepts_command(content: str) -> tuple[bool, str]:
@@ -254,10 +282,10 @@ def normalize_replied_query(text: str) -> str:
     cleaned = strip_command_footer(text)
     if not cleaned:
         return ""
-    is_deep, deep_q, _dbg = parse_deep_command(cleaned)
+    is_deep, deep_q, _dbg, _all = parse_deep_command_with_all(cleaned)
     if is_deep:
         return deep_q
-    is_map, map_q = parse_map_command(cleaned)
+    is_map, map_q, _lim = parse_map_command_with_limit(cleaned)
     if is_map:
         return map_q
     is_concepts, concepts_q = parse_concepts_command(cleaned)
@@ -858,6 +886,7 @@ class LoreEngine:
         query: str,
         *,
         debug_enabled: bool,
+        show_all: bool = False,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         mods = _load_react_agent_package()
@@ -867,8 +896,12 @@ class LoreEngine:
         gm_cfg = gm_mod.GraphMapConfig(
             seed_top_k=self.deep_map_seeds,
             hops=self.deep_map_hops,
-            max_nodes=self.deep_map_max_nodes,
+            max_nodes=200 if show_all else self.deep_map_max_nodes,
             max_edges=self.deep_map_max_edges,
+            compact_max_periphery=200 if show_all else 10,
+            compact_max_fields=200 if show_all else 10,
+            compact_max_refs=200 if show_all else 10,
+            compact_show_all=show_all,
             min_seed_score=self.deep_map_min_score,
             min_seed_coverage=self.deep_map_min_coverage,
         )
@@ -910,14 +943,10 @@ class LoreEngine:
             }
 
         reply = gm_result.compact_card.strip() or gm_result.markdown.strip() or OUT_OF_KNOWLEDGE_REPLY
-        reply_chunks = gm_mod.split_card_messages(reply, max_chars=1900, max_messages=2)
-        attachment = (
-            {"filename": gm_result.attachment_filename, "content": gm_result.attachment_markdown}
-            if gm_result.attachment_filename and gm_result.attachment_markdown
-            else None
-        )
+        max_msgs = 20 if show_all else 2
+        reply_chunks = gm_mod.split_card_messages(reply, max_chars=1900, max_messages=max_msgs)
         logger.info(
-            "Deep graph_map reply: kb=%s seeds=%s nodes=%s/%s unique_edges=%s/%s card_chars=%s reply_chunks=%s thread_chunks=%s latency=%.3fs debug=%s",
+            "Deep graph_map reply: kb=%s seeds=%s nodes=%s/%s unique_edges=%s/%s card_chars=%s reply_chunks=%s show_all=%s latency=%.3fs debug=%s",
             getattr(gm_result, "kb_name", ""),
             gm_result.seed_ids,
             len(gm_result.citations),
@@ -926,7 +955,7 @@ class LoreEngine:
             gm_result.total_edges_found,
             len(reply),
             len(reply_chunks),
-            len(gm_result.thread_chunks),
+            show_all,
             time.perf_counter() - t0,
             debug_enabled,
         )
@@ -943,9 +972,9 @@ class LoreEngine:
             "progress_delivered": False,
             "slot_erased": None,
             "latency_s": round(time.perf_counter() - t0, 3),
-            "attachment": attachment,
-            "thread_title": gm_result.thread_title if self.deep_map_auto_thread else "",
-            "thread_chunks": list(gm_result.thread_chunks) if self.deep_map_auto_thread else [],
+            "attachment": None,
+            "thread_title": "",
+            "thread_chunks": [],
         }
 
     def _run_deep_agent_unlocked(
@@ -1021,17 +1050,19 @@ class LoreEngine:
             "latency_s": round(time.perf_counter() - t0, 3),
         }
 
-    def _run_map_unlocked(self, query: str) -> dict[str, Any]:
+    def _run_map_unlocked(self, query: str, *, map_limit: int | None = 10) -> dict[str, Any]:
         t0 = time.perf_counter()
         mods = _load_react_agent_package()
         gm_mod = mods["react_agent.graph_map"]
 
         toolkits = self._ensure_deep_toolkits()
+        eff_max_edges = 2000 if map_limit is None else max(self.deep_map_max_edges, map_limit)
         gm_cfg = gm_mod.GraphMapConfig(
             seed_top_k=self.deep_map_seeds,
             hops=self.deep_map_hops,
             max_nodes=self.deep_map_max_nodes,
-            max_edges=self.deep_map_max_edges,
+            max_edges=eff_max_edges,
+            compact_max_relations=map_limit,
             min_seed_score=self.deep_map_min_score,
             min_seed_coverage=self.deep_map_min_coverage,
         )
@@ -1073,14 +1104,17 @@ class LoreEngine:
             }
 
         reply = gm_result.relation_card.strip() or OUT_OF_KNOWLEDGE_REPLY
-        reply_chunks = gm_mod.split_card_messages(reply, max_chars=1900, max_messages=2)
+        max_msgs = 2 if (map_limit is not None and map_limit <= 10) else 20
+        reply_chunks = gm_mod.split_card_messages(reply, max_chars=1900, max_messages=max_msgs)
         logger.info(
-            "Relation map reply: kb=%s seeds=%s unique_edges=%s/%s card_chars=%s latency=%.3fs",
+            "Relation map reply: kb=%s seeds=%s limit=%s unique_edges=%s/%s card_chars=%s reply_chunks=%s latency=%.3fs",
             getattr(gm_result, "kb_name", ""),
             gm_result.seed_ids,
+            "all" if map_limit is None else map_limit,
             gm_result.unique_edges_found,
             gm_result.total_edges_found,
             len(reply),
+            len(reply_chunks),
             time.perf_counter() - t0,
         )
         return {
@@ -1108,6 +1142,7 @@ class LoreEngine:
         author: str,
         author_id: int,
         channel_id: int,
+        map_limit: int | None = 10,
     ) -> dict[str, Any]:
         if not query:
             return {
@@ -1129,14 +1164,15 @@ class LoreEngine:
             }
 
         logger.info(
-            "Processing relation map turn from %s (%s) ch=%s: %s",
+            "Processing relation map turn from %s (%s) ch=%s limit=%s: %s",
             author,
             author_id,
             channel_id,
+            "all" if map_limit is None else map_limit,
             query[:80],
         )
         with self._deep_lock:
-            return self._run_map_unlocked(query)
+            return self._run_map_unlocked(query, map_limit=map_limit)
 
     def _run_concepts_unlocked(self, query: str) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -1263,6 +1299,7 @@ class LoreEngine:
         author_id: int,
         channel_id: int,
         debug_override: bool,
+        show_all: bool = False,
         on_progress: Callable[[dict[str, str]], None] | None,
     ) -> dict[str, Any]:
         if not query:
@@ -1286,18 +1323,19 @@ class LoreEngine:
 
         debug_enabled = self.deep_debug or debug_override
         logger.info(
-            "Processing deep turn from %s (%s) ch=%s slot=%s debug=%s: %s",
+            "Processing deep turn from %s (%s) ch=%s slot=%s debug=%s show_all=%s: %s",
             author,
             author_id,
             channel_id,
             self.deep_llama_slot,
             debug_enabled,
+            show_all,
             query[:80],
         )
 
         with self._deep_lock:
             if self.deep_mode == "map":
-                return self._run_deep_map_unlocked(query, debug_enabled=debug_enabled)
+                return self._run_deep_map_unlocked(query, debug_enabled=debug_enabled, show_all=show_all)
             if self.deep_llama_slot == 0:
                 with self._lock:
                     self.slot_lock_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1317,6 +1355,7 @@ class LoreEngine:
         channel_id: int,
         mentioned: bool,
         replied_query: str = "",
+        thread_query: str = "",
         *,
         on_progress: Callable[[dict[str, str]], None] | None = None,
     ) -> dict[str, Any]:
@@ -1330,7 +1369,7 @@ class LoreEngine:
                 "slot_erased": None,
             }
 
-        fallback_query = normalize_replied_query(replied_query)
+        fallback_query = normalize_replied_query(replied_query) or normalize_replied_query(thread_query)
 
         is_concepts, concepts_query = parse_concepts_command(cleaned)
         if is_concepts:
@@ -1341,16 +1380,17 @@ class LoreEngine:
                 channel_id=channel_id,
             )
 
-        is_map, map_query = parse_map_command(cleaned)
+        is_map, map_query, map_limit = parse_map_command_with_limit(cleaned)
         if is_map:
             return self._handle_map_query(
                 map_query or fallback_query,
                 author=author,
                 author_id=author_id,
                 channel_id=channel_id,
+                map_limit=map_limit,
             )
 
-        is_deep, deep_query, debug_override = parse_deep_command(cleaned)
+        is_deep, deep_query, debug_override, show_all = parse_deep_command_with_all(cleaned)
         if is_deep:
             return self._handle_deep_query(
                 deep_query or fallback_query,
@@ -1358,6 +1398,7 @@ class LoreEngine:
                 author_id=author_id,
                 channel_id=channel_id,
                 debug_override=debug_override,
+                show_all=show_all,
                 on_progress=on_progress,
             )
 
@@ -1569,6 +1610,31 @@ async def resolve_replied_query(message, bot_id):
     raw = getattr(ref_msg, "content", "") or ""
     return strip_bot_mention(raw, bot_id)
 
+async def resolve_thread_top_query(message, bot_id):
+    channel = getattr(message, "channel", None)
+    if not isinstance(channel, discord.Thread):
+        return ""
+    starter = getattr(channel, "starter_message", None)
+    if starter is None:
+        parent = getattr(channel, "parent", None)
+        if parent is not None and hasattr(parent, "fetch_message"):
+            try:
+                starter = await parent.fetch_message(channel.id)
+            except Exception:
+                starter = None
+    if starter is None and hasattr(channel, "history"):
+        try:
+            async for item in channel.history(limit=3, oldest_first=True):
+                if getattr(item, "content", ""):
+                    starter = item
+                    break
+        except Exception:
+            starter = None
+    if starter is None:
+        return ""
+    raw = getattr(starter, "content", "") or ""
+    return strip_bot_mention(raw, bot_id)
+
 intents = discord.Intents.default()
 intents.message_content = True
 intents.messages = True
@@ -1657,6 +1723,7 @@ async def on_message(message):
     async with message.channel.typing():
         async with turn_lock:
             replied_query = await resolve_replied_query(message, client.user.id)
+            thread_query = await resolve_thread_top_query(message, client.user.id)
             req_seq += 1
             rid = req_seq
             q = asyncio.Queue()
@@ -1671,6 +1738,7 @@ async def on_message(message):
                 "mentioned": mentioned,
                 "in_dedicated": in_dedicated,
                 "replied_query": replied_query,
+                "thread_query": thread_query,
                 "content": content,
             })
             progress_msg = None
@@ -1841,6 +1909,22 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
                             if pmsg is not None and hasattr(pmsg, "content"):
                                 ref_msg = pmsg
                         replied_query = strip_bot_mention(getattr(ref_msg, "content", "") or "", client.user.id)
+                thread_query = ""
+                if isinstance(message.channel, discord.Thread):
+                    starter = getattr(message.channel, "starter_message", None)
+                    if starter is None:
+                        parent = getattr(message.channel, "parent", None)
+                        if parent is not None and hasattr(parent, "fetch_message"):
+                            with contextlib.suppress(Exception):
+                                starter = await parent.fetch_message(message.channel.id)
+                    if starter is None and hasattr(message.channel, "history"):
+                        with contextlib.suppress(Exception):
+                            async for item in message.channel.history(limit=3, oldest_first=True):
+                                if getattr(item, "content", ""):
+                                    starter = item
+                                    break
+                    if starter is not None:
+                        thread_query = strip_bot_mention(getattr(starter, "content", "") or "", client.user.id)
                 try:
                     res = await asyncio.to_thread(
                         engine.handle_query,
@@ -1850,6 +1934,7 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
                         message.channel.id,
                         mentioned,
                         replied_query,
+                        thread_query,
                         on_progress=_on_progress,
                     )
                     reply = str(res["reply"]).strip()
@@ -2016,6 +2101,7 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
                     channel_id=int(ev.get("channel_id", 0)),
                     mentioned=bool(ev.get("mentioned", False)),
                     replied_query=str(ev.get("replied_query") or ""),
+                    thread_query=str(ev.get("thread_query") or ""),
                     on_progress=_send_progress,
                 )
                 reply = res["reply"]

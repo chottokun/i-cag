@@ -1098,9 +1098,16 @@ class TestGraphMap(unittest.TestCase):
             self.assertNotIn("Periph 10", card)
             self.assertNotIn("Secret detail 00", card)
             self.assertIn("（ほか 5 概念）", card)
-            # !deep compact card has NO relation map section
+            # !deep compact card has NO relation map, NO attachment line, NO timing footer
             self.assertNotIn("**🔗 関係", card)
             self.assertNotIn("\n- Center Hub ", card)
+            self.assertNotIn("📎", card)
+            self.assertNotIn("⏱", card)
+            # Has fields and refs Top 10, nothing after refs
+            self.assertIn("**🏷️ 分野（", card)
+            self.assertIn("**📚 参照概念（上位 10 / 16 件）**", card)
+            self.assertIn("（ほか 6 件）", card)
+            self.assertTrue(card.splitlines()[-1].startswith("**📚 参照概念"))
             # Single compact message well under 1900 chars
             self.assertLessEqual(len(card), 1900)
 
@@ -1171,6 +1178,8 @@ class TestGraphMap(unittest.TestCase):
             self.assertFalse(res_hea.below_threshold)
             self.assertEqual(res_hea.kb_name, "kb-hea")
             self.assertIn("kb=kb-hea", res_hea.compact_card)
+            self.assertNotIn("📎", res_hea.compact_card)
+            self.assertNotIn("⏱", res_hea.compact_card)
             self.assertNotIn("fto-patent", res_hea.citations)
 
             # AI query must pick kb-ai.
@@ -1303,6 +1312,71 @@ class TestGraphMap(unittest.TestCase):
         )
         self.assertLessEqual(len(r_card), 400)
         self.assertIn("⏱ `relation_map`", r_card)
+
+    def test_deep_top10_fields_refs_nothing_after_and_deepall_and_mapall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            concepts = root / "concepts"
+            concepts.mkdir(parents=True)
+            links = "\n".join(f"- [node-{i:02d}](node-{i:02d}.md)" for i in range(15))
+            (concepts / "center.md").write_text(
+                "---\ntitle: Center Hub\ndescription: Center full desc.\ntags: [strand/s-core]\n---\n\n"
+                f"## 主張\n主張。\n\n## 関連概念\n{links}\n",
+                encoding="utf-8",
+            )
+            for i in range(15):
+                (concepts / f"node-{i:02d}.md").write_text(
+                    f"---\ntitle: Periph {i:02d}\ndescription: Desc {i:02d}.\ntags: [strand/s-{i:02d}]\n---\n\n## 主張\n主張。\n",
+                    encoding="utf-8",
+                )
+            tk = tools.OkfKbToolkit(root, exclude_fto=True)
+
+            # !deep default: center, periphery Top10, fields Top10, refs Top10, nothing after
+            res = graph_map.build_graph_map(tk, "Center Hub", graph_map.GraphMapConfig(seed_top_k=1, hops=1, max_nodes=40, max_edges=40))
+            card = res.compact_card
+            self.assertIn("**🎯 中心概念（1 件）**", card)
+            self.assertIn("**🌐 周辺概念（上位 10 / 15 件）**", card)
+            self.assertIn("（ほか 5 概念）", card)
+            self.assertIn("**🏷️ 分野（上位 10 / 16 件", card)
+            self.assertIn("（ほか 6 分野）", card)
+            self.assertIn("**📚 参照概念（上位 10 / 16 件）**", card)
+            self.assertIn("（ほか 6 件）", card)
+            self.assertNotIn("📎", card)
+            self.assertNotIn("⏱", card)
+            self.assertTrue(card.splitlines()[-1].startswith("**📚 参照概念"))
+
+            # !deepall: all periphery, all fields, all refs, nothing after
+            res_all = graph_map.build_graph_map(
+                tk,
+                "Center Hub",
+                graph_map.GraphMapConfig(
+                    seed_top_k=1,
+                    hops=1,
+                    max_nodes=200,
+                    max_edges=40,
+                    compact_max_periphery=200,
+                    compact_max_fields=200,
+                    compact_max_refs=200,
+                    compact_show_all=True,
+                ),
+            )
+            card_all = res_all.compact_card
+            self.assertIn("**🌐 周辺概念（全 15 / 15 件）**", card_all)
+            self.assertIn("Periph 14", card_all)
+            self.assertNotIn("（ほか", card_all)
+            self.assertIn("node-14", card_all)
+            self.assertNotIn("📎", card_all)
+            self.assertNotIn("⏱", card_all)
+
+            # !mapall: all 15 unique pairs
+            res_map_all = graph_map.build_graph_map(
+                tk,
+                "Center Hub",
+                graph_map.GraphMapConfig(seed_top_k=1, hops=1, max_nodes=40, max_edges=2000, compact_max_relations=None),
+            )
+            self.assertIn("**🔗 関係（全 15 / 15 ペア）**", res_map_all.relation_card)
+            self.assertNotIn("（ほか", res_map_all.relation_card)
+            self.assertEqual(res_map_all.relation_card.count("\n- Center Hub "), 15)
 
 
 if __name__ == "__main__":
