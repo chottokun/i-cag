@@ -18,6 +18,7 @@ import asyncio
 import atexit
 import contextlib
 import logging
+import math
 import os
 import re
 import shutil
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from typing import Literal
 from urllib.parse import quote
 
@@ -33,11 +35,24 @@ DEFAULT_API_URL = "http://localhost:8090/v1/chat/completions"
 DEFAULT_MODEL_NAME = "gemma-4-e4b-cag-bot"
 DEFAULT_MAX_TOKENS = 200
 DEFAULT_HISTORY_TURNS = 6
+DEFAULT_HISTORY_MAX_CHARS = 2400
+DEFAULT_HISTORY_MAX_TOKENS = 1500
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
-DEFAULT_LORE_RECORD_MAX_CHARS = 800
+DEFAULT_LORE_RECORD_MAX_CHARS = 300
+DEFAULT_CONTEXT_RETRY_MAX_ATTEMPTS = 4
+DEFAULT_MESSAGE_OVERHEAD_TOKENS = 4
 DEFAULT_TOKEN_FILE = "~/.secrets/sara-bot/token.txt"  # noqa: S105
 DEFAULT_API_KEY_FILE = "~/.secrets/i-cag/api-key.txt"
 DEFAULT_DOCKER_PYTHON = "python3"
+
+CONTEXT_OVERFLOW_MARKERS = (
+    "400 bad request",
+    "exceeds the available context",
+    "context size",
+    "context length",
+    "context_length_exceeded",
+    "maximum context",
+)
 
 TIMEOUT_FALLBACK_MSG = "ごめんね、応答がタイムアウトしちゃった。少し待ってからもう一度話しかけてみてね。"
 ERROR_FALLBACK_MSG = "ごめんね、うまくお返事できなかった。少し待ってから試してみてね。"
@@ -163,18 +178,131 @@ def decide_sara_action(
     return "reply"
 
 
+def estimate_tokens(text: str) -> int:
+    """Conservatively estimate token count for mixed ASCII and CJK/emoji text."""
+    if not text:
+        return 0
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii_chars = len(text) - ascii_chars
+    return math.ceil(ascii_chars / 3.5 + non_ascii_chars * 1.1)
+
+
+def trim_history_to_budget(
+    history: deque[dict[str, str]] | list[dict[str, str]],
+    *,
+    max_chars: int = DEFAULT_HISTORY_MAX_CHARS,
+    max_tokens: int = DEFAULT_HISTORY_MAX_TOKENS,
+    current_content: str = "",
+) -> list[dict[str, str]]:
+    """
+    Keep the newest history entries that fit within total char and estimated token budgets.
+
+    Always drops oldest messages first so recent conversation continuity is preserved.
+    """
+    if max_chars <= 0 or max_tokens <= 0:
+        return []
+    current_tokens = estimate_tokens(current_content) + DEFAULT_MESSAGE_OVERHEAD_TOKENS
+    used_chars = 0
+    used_tokens = current_tokens
+    kept_rev: list[dict[str, str]] = []
+    for entry in reversed(list(history)):
+        content = str(entry.get("content", ""))
+        entry_chars = len(content)
+        entry_tokens = estimate_tokens(content) + DEFAULT_MESSAGE_OVERHEAD_TOKENS
+        if used_chars + entry_chars > max_chars or used_tokens + entry_tokens > max_tokens:
+            break
+        kept_rev.append(dict(entry))
+        used_chars += entry_chars
+        used_tokens += entry_tokens
+    kept_rev.reverse()
+    return kept_rev
+
+
+def next_trimmed_history(history: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Drop the oldest messages from history, keeping the newest half (or empty when len <= 1)."""
+    if len(history) <= 1:
+        return []
+    keep = len(history) // 2
+    return [dict(entry) for entry in history[-keep:]]
+
+
+def is_context_overflow_error(status: int, body: str) -> bool:
+    """Return True for HTTP 400 or gateway-wrapped 502 upstream 400/context-overflow errors."""
+    if status == 400:
+        return True
+    if status == 502:
+        lowered = (body or "").lower()
+        return any(marker in lowered for marker in CONTEXT_OVERFLOW_MARKERS)
+    return False
+
+
+async def post_with_context_retry(
+    send_once: Callable[[list[dict[str, str]]], Awaitable[tuple[int, str, str | None]]],
+    history: deque[dict[str, str]] | list[dict[str, str]],
+    current_content: str,
+    *,
+    max_chars: int = DEFAULT_HISTORY_MAX_CHARS,
+    max_tokens: int = DEFAULT_HISTORY_MAX_TOKENS,
+    max_retries: int = DEFAULT_CONTEXT_RETRY_MAX_ATTEMPTS,
+) -> tuple[str, bool, list[dict[str, str]]]:
+    """
+    Send chat payload with budget-trimmed history and retry with progressively shorter history
+    on upstream 400 / context overflow errors.
+
+    `send_once(messages)` returns `(status_code, body_or_error_text, reply_text_or_none)`.
+    Returns `(reply_text, is_error, history_used)`.
+    """
+    active_history = trim_history_to_budget(
+        history,
+        max_chars=max_chars,
+        max_tokens=max_tokens,
+        current_content=current_content,
+    )
+    attempts = 0
+    while True:
+        messages = [*active_history, {"role": "user", "content": current_content}]
+        status, body, reply_text = await send_once(messages)
+        if status == 200 and reply_text is not None:
+            return reply_text, False, active_history
+        if is_context_overflow_error(status, body) and active_history and attempts < max_retries:
+            trimmed = next_trimmed_history(active_history)
+            logger.warning(
+                "Context overflow (HTTP %s); retrying with trimmed history %s -> %s msgs (attempt %s/%s)",
+                status,
+                len(active_history),
+                len(trimmed),
+                attempts + 1,
+                max_retries,
+            )
+            active_history = trimmed
+            attempts += 1
+            continue
+        if status == 200:
+            return ERROR_FALLBACK_MSG, True, active_history
+        return f"[i-cag error: HTTP {status}]", True, active_history
+
+
 def build_messages_payload(
     history: deque[dict[str, str]] | list[dict[str, str]],
     current_content: str,
+    *,
+    max_chars: int = DEFAULT_HISTORY_MAX_CHARS,
+    max_tokens: int = DEFAULT_HISTORY_MAX_TOKENS,
 ) -> list[dict[str, str]]:
     """
     Build the chat completions messages payload:
     - Prior user messages (including Lore context) prefixed with "{author_name}: {text}"
     - Prior assistant messages (Sara) unprefixed
+    - Oldest history entries dropped when exceeding char/token budgets
     - Current message unprefixed raw text (preserves gateway fact extraction)
     - No system message (gateway manages persona/memory state)
     """
-    messages: list[dict[str, str]] = [dict(entry) for entry in history]
+    messages = trim_history_to_budget(
+        history,
+        max_chars=max_chars,
+        max_tokens=max_tokens,
+        current_content=current_content,
+    )
     messages.append({"role": "user", "content": current_content})
     return messages
 
@@ -216,6 +344,21 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
         "model_name": (source.get("ICAG_MODEL", DEFAULT_MODEL_NAME).strip() or DEFAULT_MODEL_NAME),
         "max_tokens": parse_positive_int(source.get("SARA_MAX_TOKENS", ""), DEFAULT_MAX_TOKENS, "SARA_MAX_TOKENS"),
         "history_turns": parse_positive_int(source.get("SARA_HISTORY_TURNS", ""), DEFAULT_HISTORY_TURNS, "SARA_HISTORY_TURNS"),
+        "history_max_chars": parse_positive_int(
+            source.get("SARA_HISTORY_MAX_CHARS", ""),
+            DEFAULT_HISTORY_MAX_CHARS,
+            "SARA_HISTORY_MAX_CHARS",
+        ),
+        "history_max_tokens": parse_positive_int(
+            source.get("SARA_HISTORY_MAX_TOKENS", ""),
+            DEFAULT_HISTORY_MAX_TOKENS,
+            "SARA_HISTORY_MAX_TOKENS",
+        ),
+        "lore_record_max_chars": parse_positive_int(
+            source.get("SARA_LORE_RECORD_MAX_CHARS", ""),
+            DEFAULT_LORE_RECORD_MAX_CHARS,
+            "SARA_LORE_RECORD_MAX_CHARS",
+        ),
         "timeout_seconds": parse_positive_int(
             source.get("SARA_REQUEST_TIMEOUT_SECONDS", ""),
             DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -439,6 +582,9 @@ def _exec_in_container(cfg: dict[str, object]) -> int:
         "ICAG_MODEL": str(cfg["model_name"]),
         "SARA_MAX_TOKENS": str(cfg["max_tokens"]),
         "SARA_HISTORY_TURNS": str(cfg["history_turns"]),
+        "SARA_HISTORY_MAX_CHARS": str(cfg["history_max_chars"]),
+        "SARA_HISTORY_MAX_TOKENS": str(cfg["history_max_tokens"]),
+        "SARA_LORE_RECORD_MAX_CHARS": str(cfg["lore_record_max_chars"]),
         "SARA_REQUEST_TIMEOUT_SECONDS": str(cfg["timeout_seconds"]),
         "SARA_MENTION_ONLY": "1" if cfg["mention_only"] else "0",
         "PYTHONUNBUFFERED": "1",
@@ -485,6 +631,9 @@ def run_bot(cfg: dict[str, object]) -> None:
     model_name: str = str(cfg["model_name"])
     max_tokens: int = int(cfg["max_tokens"])  # type: ignore[arg-type]
     history_turns: int = int(cfg["history_turns"])  # type: ignore[arg-type]
+    history_max_chars: int = int(cfg["history_max_chars"])  # type: ignore[arg-type]
+    history_max_tokens: int = int(cfg["history_max_tokens"])  # type: ignore[arg-type]
+    lore_record_max_chars: int = int(cfg["lore_record_max_chars"])  # type: ignore[arg-type]
     timeout_seconds: int = int(cfg["timeout_seconds"])  # type: ignore[arg-type]
     mention_only: bool = bool(cfg["mention_only"])
     pid_file: str = str(cfg["pid_file"])
@@ -525,10 +674,11 @@ def run_bot(cfg: dict[str, object]) -> None:
         session: aiohttp.ClientSession,
         channel_id: int,
         user_id: int,
-        messages: list[dict[str, str]],
+        history: deque[dict[str, str]] | list[dict[str, str]],
+        current_content: str,
         speaker_name: str | None = None,
-    ) -> tuple[str, bool]:
-        """Return (reply_text, is_error)."""
+    ) -> tuple[str, bool, list[dict[str, str]]]:
+        """Return (reply_text, is_error, history_used)."""
         headers = {
             "Content-Type": "application/json",
             "X-Channel-Id": f"discord-{channel_id}",
@@ -537,35 +687,45 @@ def run_bot(cfg: dict[str, object]) -> None:
             headers["Authorization"] = f"Bearer {api_key}"
         if speaker_name:
             headers["X-Speaker-Name"] = quote(speaker_name, safe="")
-        payload = {
-            "model": model_name,
-            "user": f"discord-{user_id}",
-            "max_tokens": max_tokens,
-            "messages": messages,
-        }
         timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-        try:
+
+        async def _send_once(messages: list[dict[str, str]]) -> tuple[int, str, str | None]:
+            payload = {
+                "model": model_name,
+                "user": f"discord-{user_id}",
+                "max_tokens": max_tokens,
+                "messages": messages,
+            }
             async with session.post(api_url, headers=headers, json=payload, timeout=timeout) as resp:
                 if resp.status != 200:
                     err_text = await resp.text()
                     logger.error("i-cag API error %s: %s", resp.status, err_text[:300])
-                    return f"[i-cag error: HTTP {resp.status}]", True
+                    return resp.status, err_text, None
                 data = await resp.json()
                 choices = data.get("choices", [])
                 if choices and "message" in choices[0]:
-                    return choices[0]["message"].get("content", "").strip(), False
+                    return 200, "", choices[0]["message"].get("content", "").strip()
                 logger.warning("Unexpected i-cag response format: %s", str(data)[:300])
-                return ERROR_FALLBACK_MSG, True
+                return 200, "", None
+
+        try:
+            return await post_with_context_retry(
+                _send_once,
+                history,
+                current_content,
+                max_chars=history_max_chars,
+                max_tokens=history_max_tokens,
+            )
         except (TimeoutError, aiohttp.ServerTimeoutError):
             logger.warning(
                 "i-cag request timed out after %ss for user %s",
                 timeout_seconds,
                 user_id,
             )
-            return TIMEOUT_FALLBACK_MSG, True
+            return TIMEOUT_FALLBACK_MSG, True, list(history)
         except Exception as exc:
             logger.error("i-cag request failed: %s", exc, exc_info=True)
-            return ERROR_FALLBACK_MSG, True
+            return ERROR_FALLBACK_MSG, True, list(history)
 
     @client.event
     async def on_ready() -> None:
@@ -620,7 +780,7 @@ def run_bot(cfg: dict[str, object]) -> None:
 
         if action == "record_lore":
             lore_raw = message.clean_content if hasattr(message, "clean_content") else message.content
-            lore_text = cap_lore_record(lore_raw or "", DEFAULT_LORE_RECORD_MAX_CHARS)
+            lore_text = cap_lore_record(lore_raw or "", lore_record_max_chars)
             if lore_text:
                 channel_histories[message.channel.id].append({"role": "user", "content": f"Lore: {lore_text}"})
                 logger.info(
@@ -657,24 +817,34 @@ def run_bot(cfg: dict[str, object]) -> None:
                     message.channel.id,
                 )
             async with channel_lock:
-                messages_payload = build_messages_payload(channel_history, content)
+                trimmed_preview = trim_history_to_budget(
+                    channel_history,
+                    max_chars=history_max_chars,
+                    max_tokens=history_max_tokens,
+                    current_content=content,
+                )
                 logger.info(
-                    "Relaying message from %s (%s) ch=%s [history_msgs=%s, total_msgs=%s, mentioned=%s]: %s",
+                    "Relaying message from %s (%s) ch=%s [history_msgs=%s, trimmed_msgs=%s, total_msgs=%s, mentioned=%s]: %s",
                     author_name,
                     message.author.id,
                     message.channel.id,
                     len(channel_history),
-                    len(messages_payload),
+                    len(trimmed_preview),
+                    len(trimmed_preview) + 1,
                     mentioned_sara,
                     content[:40],
                 )
-                reply_text, is_error = await query_icag(
+                reply_text, is_error, history_used = await query_icag(
                     session,
                     message.channel.id,
                     message.author.id,
-                    messages_payload,
+                    channel_history,
+                    content,
                     speaker_name=author_name,
                 )
+                if len(history_used) < len(channel_history):
+                    channel_history.clear()
+                    channel_history.extend(history_used)
                 if not reply_text:
                     return
                 try:
