@@ -542,13 +542,13 @@ class TestLoreDeepMode(unittest.TestCase):
             for rchunk in res["reply_chunks"]:
                 self.assertLessEqual(len(rchunk), 1900)
             self.assertIn("kv-cache", res["reply"])
-            self.assertIsNotNone(res["attachment"])
-            self.assertTrue(res["attachment"]["filename"].endswith(".md"))
-            self.assertIn("```mermaid", res["attachment"]["content"])
-            self.assertTrue(res["thread_title"].startswith("📚"))
-            self.assertGreaterEqual(len(res["thread_chunks"]), 1)
-            for chunk in res["thread_chunks"]:
-                self.assertLessEqual(len(chunk), 1900)
+            self.assertIn("**🏷️ 分野（", res["reply"])
+            self.assertIn("**📚 参照概念（", res["reply"])
+            self.assertNotIn("📎", res["reply"])
+            self.assertNotIn("⏱", res["reply"])
+            self.assertIsNone(res["attachment"])
+            self.assertEqual(res["thread_title"], "")
+            self.assertEqual(res["thread_chunks"], [])
             self.assertTrue(cfg["deep_trace_file"].is_file())
 
     def test_lore_engine_deep_multi_kb_and_low_similarity_gate(self) -> None:
@@ -709,6 +709,80 @@ class TestLoreDeepMode(unittest.TestCase):
             # !concepts without configured KB returns not_configured
             engine.deep_kb_roots = []
             self.assertEqual(engine.handle_query("!concepts Center Hub", "Alice", 1, 10, True)["mode"], "concepts_not_configured")
+
+    def test_deepall_map_suffix_and_thread_top_query_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            kb = root / "kb-test"
+            concepts = kb / "concepts"
+            concepts.mkdir(parents=True)
+            links = "\n".join(f"- [node-{i:02d}](node-{i:02d}.md)" for i in range(15))
+            (concepts / "center.md").write_text(
+                "---\ntitle: Center Hub\ndescription: Center full description.\ntags: [strand/s-core]\n---\n\n"
+                f"## 主張\n主張。\n\n## 関連概念\n{links}\n",
+                encoding="utf-8",
+            )
+            for i in range(15):
+                (concepts / f"node-{i:02d}.md").write_text(
+                    f"---\ntitle: Periph {i:02d}\ndescription: Secret detail {i:02d}.\ntags: [strand/s-{i:02d}]\n---\n\n## 主張\n主張。\n",
+                    encoding="utf-8",
+                )
+            engine, _cfg = self._create_synthetic_kb_and_engine(tmpdir, with_deep_kb=True, deep_mode="map")
+            engine.deep_kb_roots = [kb]
+            engine._deep_toolkits = None
+
+            # Parsers
+            self.assertEqual(lore_bot.parse_deep_command_with_all("!deep Center Hub"), (True, "Center Hub", False, False))
+            self.assertEqual(lore_bot.parse_deep_command_with_all("!deepall Center Hub"), (True, "Center Hub", False, True))
+            self.assertEqual(lore_bot.parse_deep_command_with_all("!deepall --debug Center Hub"), (True, "Center Hub", True, True))
+            self.assertEqual(lore_bot.parse_deep_command_with_all("!deeply Center Hub"), (False, "!deeply Center Hub", False, False))
+
+            self.assertEqual(lore_bot.parse_map_command_with_limit("!map Center Hub"), (True, "Center Hub", 10))
+            self.assertEqual(lore_bot.parse_map_command_with_limit("!map20 Center Hub"), (True, "Center Hub", 20))
+            self.assertEqual(lore_bot.parse_map_command_with_limit("!map100 Center Hub"), (True, "Center Hub", 100))
+            self.assertEqual(lore_bot.parse_map_command_with_limit("!mapall Center Hub"), (True, "Center Hub", None))
+            self.assertEqual(lore_bot.parse_map_command_with_limit("!map0 Center Hub"), (True, "Center Hub", 10))
+            self.assertEqual(lore_bot.parse_map_command_with_limit("!mapper Center Hub"), (False, "!mapper Center Hub", 10))
+
+            # normalize_replied_query strips !deepall / !map20 / !mapall prefixes
+            self.assertEqual(lore_bot.normalize_replied_query("!deepall Center Hub"), "Center Hub")
+            self.assertEqual(lore_bot.normalize_replied_query("!map20 Center Hub"), "Center Hub")
+            self.assertEqual(lore_bot.normalize_replied_query("!mapall Center Hub"), "Center Hub")
+
+            # !deep has center, periphery Top10, fields Top10, refs Top10, nothing after (no attachment/thread/timer)
+            r_deep = engine.handle_query("!deep Center Hub", "Alice", 1, 10, True)
+            self.assertIn("**🌐 周辺概念（上位 10 / 15 件）**", r_deep["reply"])
+            self.assertIn("**🏷️ 分野（上位 10 / 16 件", r_deep["reply"])
+            self.assertIn("**📚 参照概念（上位 10 / 16 件）**", r_deep["reply"])
+            self.assertNotIn("📎", r_deep["reply"])
+            self.assertNotIn("⏱", r_deep["reply"])
+            self.assertIsNone(r_deep["attachment"])
+            self.assertEqual(r_deep["thread_title"], "")
+            self.assertEqual(r_deep["thread_chunks"], [])
+
+            # !deepall shows all periphery, fields, refs, nothing after
+            r_deepall = engine.handle_query("!deepall Center Hub", "Alice", 1, 10, True)
+            self.assertIn("**🌐 周辺概念（全 15 / 15 件）**", r_deepall["reply"])
+            self.assertIn("Periph 14", r_deepall["reply"])
+            self.assertNotIn("（ほか", r_deepall["reply"])
+            self.assertNotIn("📎", r_deepall["reply"])
+            self.assertNotIn("⏱", r_deepall["reply"])
+
+            # !map20 / !mapall
+            r_map20 = engine.handle_query("!map20 Center Hub", "Alice", 1, 10, True)
+            self.assertIn("**🔗 関係（上位 15 / 15 ペア）**", r_map20["reply"])
+            r_mapall = engine.handle_query("!mapall Center Hub", "Alice", 1, 10, True)
+            self.assertIn("**🔗 関係（全 15 / 15 ペア）**", r_mapall["reply"])
+
+            # Thread-top query fallback (command-only in thread)
+            r_thread = engine.handle_query("!map", "Alice", 1, 10, True, thread_query="Center Hub")
+            self.assertEqual(r_thread["mode"], "relation_map")
+            self.assertIn("Center Hub", r_thread["reply"])
+
+            # Explicit replied_query takes precedence over thread_query
+            r_pref = engine.handle_query("!map", "Alice", 1, 10, True, replied_query="Center Hub", thread_query="nonexistent xyz")
+            self.assertEqual(r_pref["mode"], "relation_map")
+            self.assertIn("Center Hub", r_pref["reply"])
 
 
 if __name__ == "__main__":

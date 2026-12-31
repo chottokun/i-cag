@@ -16,6 +16,8 @@ from .tools import OkfKbToolkit, _clamp_int
 COMPACT_CARD_MAX_CHARS = 1900
 COMPACT_CARD_MAX_MESSAGES = 2
 COMPACT_CARD_MAX_PERIPHERY = 10
+COMPACT_CARD_MAX_FIELDS = 10
+COMPACT_CARD_MAX_REFS = 10
 COMPACT_CARD_MAX_RELATIONS = 10
 THREAD_CHUNK_MAX_CHARS = 1900
 DEFAULT_MIN_SEED_SCORE = 6.0
@@ -38,7 +40,10 @@ class GraphMapConfig:
     compact_max_chars: int = COMPACT_CARD_MAX_CHARS
     compact_max_bridges: int = 6
     compact_max_periphery: int = COMPACT_CARD_MAX_PERIPHERY
-    compact_max_relations: int = COMPACT_CARD_MAX_RELATIONS
+    compact_max_fields: int = COMPACT_CARD_MAX_FIELDS
+    compact_max_refs: int = COMPACT_CARD_MAX_REFS
+    compact_max_relations: int | None = COMPACT_CARD_MAX_RELATIONS
+    compact_show_all: bool = False
     min_seed_score: float = 0.0
     min_seed_coverage: float = 0.0
 
@@ -602,37 +607,35 @@ def format_compact_card(
     max_chars: int = COMPACT_CARD_MAX_CHARS,
     max_bridges: int = 6,
     max_periphery: int = COMPACT_CARD_MAX_PERIPHERY,
-    max_relations: int = COMPACT_CARD_MAX_RELATIONS,
+    max_fields: int = COMPACT_CARD_MAX_FIELDS,
+    max_refs: int = COMPACT_CARD_MAX_REFS,
+    max_relations: int | None = COMPACT_CARD_MAX_RELATIONS,
     concepts: dict[str, dict[str, Any]] | None = None,
     center_descriptions: dict[str, str] | None = None,
+    citations: Sequence[str] | None = None,
+    show_all: bool = False,
     max_messages: int = COMPACT_CARD_MAX_MESSAGES,
     kb_name: str = "",
 ) -> str:
-    """Format the main-channel Discord compact card for ``!deep`` (no relation map).
+    """Format the main-channel Discord compact card for ``!deep`` / ``!deepall``.
 
-    - Center concepts keep their full untruncated description.
-    - Periphery concepts show Top ``max_periphery`` (default 10) names compactly
-      (bridges prioritized first, then deterministic BFS order); the rest as a count only.
-    - Relations are omitted from ``!deep``; use :func:`format_relation_map_card` (``!map``).
-    - Stays in a single message when ``<= max_chars``; otherwise split cleanly at section
-      boundaries into at most ``max_messages`` messages via :func:`split_card_messages`.
+    Shows strictly in order:
+    1. Center concepts with full untruncated description.
+    2. Periphery concepts Top ``max_periphery`` (default 10; all when ``show_all=True``).
+    3. Fields (``strand/*``) Top ``max_fields`` (default 10; all when ``show_all=True``).
+    4. Refs (``参照概念``) Top ``max_refs`` (default 10; all when ``show_all=True``).
+    Nothing after (no relation map, no attachment line, no timing footer).
     """
-    _ = max_bridges  # Retained for backwards compatibility with callers.
-    _ = max_relations  # Relations moved to separate !map card.
-    _ = merged_edges  # Relations moved to separate !map card.
+    _ = (max_bridges, max_relations, merged_edges, total_edges_found, unique_edges_found, elapsed_ms, attachment_filename, max_messages)
+    _ = concepts
     title_q = _clip_text(question, 60)
     shown_nodes = len(center_nodes) + len(periphery_nodes)
     bridge_groups, _unique_by_seed, _other = _classify_periphery(periphery_nodes, seed_ids, node_seed_neighbors)
     all_bridges = [n for _cnt, grp in bridge_groups for n in grp]
     bridge_total = len(all_bridges)
 
-    kb_suffix = f" / kb={kb_name}" if kb_name else ""
-    footer = (
-        f"⏱ `graph_map`{kb_suffix} / nodes={shown_nodes}/{total_nodes_found}"
-        f" / edges={unique_edges_found} unique ({total_edges_found} found) / {elapsed_ms:.1f}ms"
-    )
     if not center_nodes:
-        empty_card = f"**🗺️ 知識マップ: `{title_q}`**\n該当する中心概念は見つかりませんでした。\n{footer}"
+        empty_card = f"**🗺️ 知識マップ: `{title_q}`**\n該当する中心概念は見つかりませんでした。"
         return _clip_text(empty_card, max_chars)
 
     # Build deterministic periphery order: bridges first (highest seed touch), then remaining periphery.
@@ -644,10 +647,11 @@ def format_compact_card(
             ordered_periphery.append(n)
 
     total_periphery_all = max(len(ordered_periphery), max(0, total_nodes_found - len(center_nodes)))
-    shown_periphery = ordered_periphery[: max(0, max_periphery)]
+    if show_all:
+        shown_periphery = ordered_periphery
+    else:
+        shown_periphery = ordered_periphery[: max(0, max_periphery)]
     rem_periphery = max(0, total_periphery_all - len(shown_periphery))
-
-    strand_counts_text = " · ".join(f"`{name}` {count}" for name, count in strand_counts) if strand_counts else "（なし）"
 
     lines: list[str] = [f"**🗺️ 知識マップ: `{title_q}`**", ""]
     lines.append(f"**🎯 中心概念（{len(center_nodes)} 件）**")
@@ -659,11 +663,17 @@ def format_compact_card(
         else:
             lines.append(f"- **{short}** (`{node.concept_id}`)")
 
-    if ordered_periphery and max_periphery > 0:
+    if ordered_periphery and (show_all or max_periphery > 0):
         lines.append("")
-        header = f"**🌐 周辺概念（上位 {len(shown_periphery)} / {total_periphery_all} 件）**"
+        if show_all:
+            header = f"**🌐 周辺概念（全 {len(shown_periphery)} / {total_periphery_all} 件）**"
+        else:
+            header = f"**🌐 周辺概念（上位 {len(shown_periphery)} / {total_periphery_all} 件）**"
         if bridge_total:
-            header = f"**🌐 周辺概念（上位 {len(shown_periphery)} / {total_periphery_all} 件・橋渡し {bridge_total} 件）**"
+            if show_all:
+                header = f"**🌐 周辺概念（全 {len(shown_periphery)} / {total_periphery_all} 件・橋渡し {bridge_total} 件）**"
+            else:
+                header = f"**🌐 周辺概念（上位 {len(shown_periphery)} / {total_periphery_all} 件・橋渡し {bridge_total} 件）**"
         names_compact = " · ".join(_short_title(n.title) for n in shown_periphery)
         if rem_periphery > 0:
             names_compact += f"（ほか {rem_periphery} 概念）"
@@ -673,12 +683,35 @@ def format_compact_card(
         lines.append("")
         lines.append(f"**🌐 周辺概念**: {total_periphery_all} 件")
 
+    # Fields (strand/*)
+    total_fields = len(strand_counts)
+    shown_fields = strand_counts if show_all else strand_counts[: max(0, max_fields)]
+    rem_fields = max(0, total_fields - len(shown_fields))
+    strand_counts_text = " · ".join(f"`{name}` {count}" for name, count in shown_fields) if shown_fields else "（なし）"
+    if rem_fields > 0:
+        strand_counts_text += f"（ほか {rem_fields} 分野）"
+    kb_tag = f" / kb={kb_name}" if kb_name else ""
     lines.append("")
-    lines.append(f"**🏷️ 分野（{shown_nodes} / {total_nodes_found} 概念）**: {strand_counts_text}")
+    if show_all or total_fields <= len(shown_fields):
+        lines.append(f"**🏷️ 分野（{shown_nodes} / {total_nodes_found} 概念{kb_tag}）**: {strand_counts_text}")
+    else:
+        lines.append(f"**🏷️ 分野（上位 {len(shown_fields)} / {total_fields} 件{kb_tag}）**: {strand_counts_text}")
 
-    if attachment_filename:
-        lines.append(f"📎 全文・Mermaid: `{attachment_filename}`")
-    lines.append(footer)
+    # Refs (参照概念)
+    all_refs = list(citations) if citations is not None else [n.concept_id for n in (*center_nodes, *ordered_periphery)]
+    total_refs = len(all_refs)
+    shown_refs = all_refs if show_all else all_refs[: max(0, max_refs)]
+    rem_refs = max(0, total_refs - len(shown_refs))
+    if shown_refs:
+        refs_text = ", ".join(f"`{cid}`" for cid in shown_refs)
+        if rem_refs > 0:
+            refs_text += f"（ほか {rem_refs} 件）"
+        lines.append("")
+        if show_all or total_refs <= len(shown_refs):
+            lines.append(f"**📚 参照概念（{len(shown_refs)} 件）**: {refs_text}")
+        else:
+            lines.append(f"**📚 参照概念（上位 {len(shown_refs)} / {total_refs} 件）**: {refs_text}")
+
     return "\n".join(lines)
 
 
@@ -693,11 +726,11 @@ def format_relation_map_card(
     unique_edges_found: int,
     elapsed_ms: float,
     max_chars: int = COMPACT_CARD_MAX_CHARS,
-    max_relations: int = COMPACT_CARD_MAX_RELATIONS,
+    max_relations: int | None = COMPACT_CARD_MAX_RELATIONS,
     concepts: dict[str, dict[str, Any]] | None = None,
     kb_name: str = "",
 ) -> str:
-    """Format a relations-only Discord card for ``!map`` (Top ``max_relations`` edges)."""
+    """Format a relations-only Discord card for ``!map`` / ``!map<N>`` / ``!mapall``."""
     title_q = _clip_text(question, 60)
     shown_nodes = len(center_nodes) + len(periphery_nodes)
     kb_suffix = f" / kb={kb_name}" if kb_name else ""
@@ -707,7 +740,7 @@ def format_relation_map_card(
     )
     if not center_nodes:
         empty_card = f"**🔗 関係マップ: `{title_q}`**\n該当する関係は見つかりませんでした。\n{footer}"
-        return _clip_text(empty_card, max_chars)
+        return _clip_text(empty_card, max_chars) if max_chars > 0 else empty_card
 
     name_map: dict[str, str] = {}
     for n in (*center_nodes, *periphery_nodes):
@@ -717,12 +750,16 @@ def format_relation_map_card(
             if cid not in name_map:
                 name_map[cid] = _short_title(str(cdata.get("title") or cid))
 
-    shown_relations = merged_edges[: max(0, max_relations)]
+    show_all = max_relations is None
+    shown_relations = merged_edges if show_all else merged_edges[: max(0, max_relations)]
     rem_relations = max(0, unique_edges_found - len(shown_relations))
 
     lines: list[str] = [f"**🔗 関係マップ: `{title_q}`**", ""]
     if shown_relations:
-        lines.append(f"**🔗 関係（上位 {len(shown_relations)} / {unique_edges_found} ペア）**")
+        if show_all:
+            lines.append(f"**🔗 関係（全 {len(shown_relations)} / {unique_edges_found} ペア）**")
+        else:
+            lines.append(f"**🔗 関係（上位 {len(shown_relations)} / {unique_edges_found} ペア）**")
         for edge in shown_relations:
             src_name = name_map.get(edge.src, edge.src)
             dst_name = name_map.get(edge.dst, edge.dst)
@@ -735,7 +772,7 @@ def format_relation_map_card(
     lines.append("")
     lines.append(footer)
     text = "\n".join(lines)
-    if len(text) <= max_chars:
+    if max_chars <= 0 or len(text) <= max_chars:
         return text
     body_lines = lines[:-2]
     suffix = f"\n\n{footer}"
@@ -1161,12 +1198,19 @@ def _build_graph_map_from_seeds(
     """Expand pre-selected seeds inside ``toolkit`` and format all graph-map outputs."""
     max_hops = _clamp_int(cfg.hops, default=2, minimum=1, maximum=2)
     max_nodes = _clamp_int(cfg.max_nodes, default=40, minimum=1, maximum=200)
-    max_edges = _clamp_int(cfg.max_edges, default=60, minimum=1, maximum=300)
+    max_edges = _clamp_int(cfg.max_edges, default=60, minimum=1, maximum=2000)
     summary_chars = _clamp_int(cfg.summary_max_chars, default=120, minimum=20, maximum=400)
     compact_max_chars = _clamp_int(cfg.compact_max_chars, default=COMPACT_CARD_MAX_CHARS, minimum=200, maximum=1900)
     compact_max_bridges = _clamp_int(cfg.compact_max_bridges, default=6, minimum=0, maximum=12)
-    compact_max_periphery = _clamp_int(cfg.compact_max_periphery, default=COMPACT_CARD_MAX_PERIPHERY, minimum=0, maximum=50)
-    compact_max_relations = _clamp_int(cfg.compact_max_relations, default=COMPACT_CARD_MAX_RELATIONS, minimum=0, maximum=50)
+    compact_max_periphery = _clamp_int(cfg.compact_max_periphery, default=COMPACT_CARD_MAX_PERIPHERY, minimum=0, maximum=200)
+    compact_max_fields = _clamp_int(cfg.compact_max_fields, default=COMPACT_CARD_MAX_FIELDS, minimum=0, maximum=200)
+    compact_max_refs = _clamp_int(cfg.compact_max_refs, default=COMPACT_CARD_MAX_REFS, minimum=0, maximum=200)
+    compact_max_relations: int | None = (
+        None
+        if cfg.compact_max_relations is None
+        else _clamp_int(cfg.compact_max_relations, default=COMPACT_CARD_MAX_RELATIONS, minimum=0, maximum=2000)
+    )
+    compact_show_all = bool(cfg.compact_show_all)
 
     resolved_kb_name = kb_name or toolkit.kb_root.name
     concept_count = kb_concept_count if kb_concept_count is not None else toolkit.concept_count
@@ -1315,10 +1359,17 @@ def _build_graph_map_from_seeds(
         max_chars=compact_max_chars,
         max_bridges=compact_max_bridges,
         max_periphery=compact_max_periphery,
+        max_fields=compact_max_fields,
+        max_refs=compact_max_refs,
         max_relations=compact_max_relations,
         concepts=toolkit.concepts,
         center_descriptions=center_descriptions,
+        citations=citations,
+        show_all=compact_show_all,
         kb_name=resolved_kb_name,
+    )
+    relation_card_max_chars = (
+        0 if (compact_max_relations is None or compact_max_relations > COMPACT_CARD_MAX_RELATIONS) else compact_max_chars
     )
     relation_card = format_relation_map_card(
         question=cleaned,
@@ -1329,7 +1380,7 @@ def _build_graph_map_from_seeds(
         total_edges_found=total_edges_found,
         unique_edges_found=unique_edges_found,
         elapsed_ms=elapsed_ms,
-        max_chars=compact_max_chars,
+        max_chars=relation_card_max_chars,
         max_relations=compact_max_relations,
         concepts=toolkit.concepts,
         kb_name=resolved_kb_name,
