@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import os
 import pathlib
@@ -150,14 +151,123 @@ class TestSaraHelpers(unittest.TestCase):
             if prev is not None:
                 os.environ["ICAG_API_KEY"] = prev
 
-    def test_cap_lore_record_trims_to_800_chars(self) -> None:
+    def test_cap_lore_record_trims_to_300_chars(self) -> None:
         short = "hello world"
         self.assertEqual(sara_bot.cap_lore_record(short), short)
         long_text = "A" * 1200
         capped = sara_bot.cap_lore_record(long_text)
-        self.assertEqual(len(capped), 800)
+        self.assertEqual(len(capped), 300)
         self.assertTrue(capped.endswith("…"))
         self.assertEqual(sara_bot.cap_lore_record("   "), "")
+
+    def test_load_config_includes_history_budgets(self) -> None:
+        cfg = sara_bot.load_config(
+            {
+                "SARA_CHANNEL_IDS": "11",
+                "SARA_HISTORY_MAX_CHARS": "2000",
+                "SARA_HISTORY_MAX_TOKENS": "1200",
+                "SARA_LORE_RECORD_MAX_CHARS": "250",
+            }
+        )
+        self.assertEqual(cfg["history_max_chars"], 2000)
+        self.assertEqual(cfg["history_max_tokens"], 1200)
+        self.assertEqual(cfg["lore_record_max_chars"], 250)
+
+    def test_estimate_tokens_mixed_text(self) -> None:
+        self.assertEqual(sara_bot.estimate_tokens(""), 0)
+        self.assertGreater(sara_bot.estimate_tokens("こんにちは世界"), sara_bot.estimate_tokens("hello!"))
+
+    def test_trim_history_to_budget_drops_oldest(self) -> None:
+        history = [
+            {"role": "user", "content": "Lore: " + "あ" * 300},
+            {"role": "user", "content": "Lore: " + "い" * 300},
+            {"role": "user", "content": "Alice: recent"},
+            {"role": "assistant", "content": "Sara: hi!"},
+        ]
+        trimmed = sara_bot.trim_history_to_budget(history, max_chars=400, max_tokens=1500, current_content="now")
+        self.assertEqual(trimmed, history[-3:])
+
+        trimmed_tok = sara_bot.trim_history_to_budget(history, max_chars=5000, max_tokens=60, current_content="now")
+        self.assertEqual(trimmed_tok, history[-2:])
+
+        self.assertEqual(
+            sara_bot.trim_history_to_budget(history, max_chars=0, max_tokens=100, current_content="now"),
+            [],
+        )
+
+    def test_build_messages_payload_caps_total_history(self) -> None:
+        history = [{"role": "user", "content": f"Lore: {i}-" + "あ" * 790} for i in range(12)]
+        payload = sara_bot.build_messages_payload(history, "KVキャッシュとは？")
+        self.assertLess(len(payload) - 1, len(history))
+        self.assertEqual(payload[-1], {"role": "user", "content": "KVキャッシュとは？"})
+        history_chars = sum(len(m["content"]) for m in payload[:-1])
+        self.assertLessEqual(history_chars, sara_bot.DEFAULT_HISTORY_MAX_CHARS)
+
+    def test_is_context_overflow_error(self) -> None:
+        self.assertTrue(sara_bot.is_context_overflow_error(400, "bad request"))
+        self.assertTrue(
+            sara_bot.is_context_overflow_error(
+                502,
+                '{"error":{"message":"Upstream llama-server request failed: Client error \'400 Bad Request\'"}}',
+            )
+        )
+        self.assertTrue(
+            sara_bot.is_context_overflow_error(
+                502,
+                "request (4986 tokens) exceeds the available context size (4096 tokens)",
+            )
+        )
+        self.assertFalse(sara_bot.is_context_overflow_error(502, "bad gateway connection refused"))
+        self.assertFalse(sara_bot.is_context_overflow_error(500, "internal server error"))
+        self.assertFalse(sara_bot.is_context_overflow_error(401, "unauthorized"))
+
+    def test_next_trimmed_history(self) -> None:
+        items = [{"role": "user", "content": f"m{i}"} for i in range(5)]
+        self.assertEqual(sara_bot.next_trimmed_history(items), items[-2:])
+        self.assertEqual(sara_bot.next_trimmed_history(items[-1:]), [])
+        self.assertEqual(sara_bot.next_trimmed_history([]), [])
+
+    def test_post_with_context_retry_recovers_on_wrapped_400(self) -> None:
+        seen_lens: list[int] = []
+
+        async def fake_send(messages: list[dict[str, str]]) -> tuple[int, str, str | None]:
+            seen_lens.append(len(messages))
+            if len(messages) > 3:
+                return (
+                    502,
+                    "Upstream llama-server request failed: Client error '400 Bad Request'",
+                    None,
+                )
+            return 200, "", "お返事できたよ！"
+
+        history = [{"role": "user", "content": f"m{i}"} for i in range(6)]
+        reply, is_error, used = asyncio.run(
+            sara_bot.post_with_context_retry(
+                fake_send,
+                history,
+                "質問です",
+                max_chars=5000,
+                max_tokens=5000,
+            )
+        )
+        self.assertFalse(is_error)
+        self.assertEqual(reply, "お返事できたよ！")
+        self.assertEqual(seen_lens, [7, 4, 2])
+        self.assertEqual(len(used), 1)
+
+    def test_post_with_context_retry_does_not_retry_non_overflow(self) -> None:
+        calls = 0
+
+        async def fake_send(messages: list[dict[str, str]]) -> tuple[int, str, str | None]:
+            nonlocal calls
+            calls += 1
+            return 500, "internal error", None
+
+        history = [{"role": "user", "content": f"m{i}"} for i in range(4)]
+        reply, is_error, _used = asyncio.run(sara_bot.post_with_context_retry(fake_send, history, "質問です"))
+        self.assertTrue(is_error)
+        self.assertEqual(reply, "[i-cag error: HTTP 500]")
+        self.assertEqual(calls, 1)
 
 
 class TestLoreHelpers(unittest.TestCase):
