@@ -3,13 +3,32 @@
 from __future__ import annotations
 
 import collections
+import importlib.util
 import json
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ._kb_loader import load_knowledge_shelf_modules
+
+
+def _load_evidence_context_module() -> Any:
+    """Lazy-load sibling evidence_context.py by file path without mutating loader lists."""
+    pkg_name = __package__ or "react_agent"
+    mod_name = f"{pkg_name}.evidence_context"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    mod_path = Path(__file__).resolve().parent / "evidence_context.py"
+    spec = importlib.util.spec_from_file_location(mod_name, str(mod_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load {mod_name} from {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 @dataclass(frozen=True)
@@ -111,6 +130,7 @@ class OkfKbToolkit:
         self._embed_backend = embed_backend
         self._doc_ids: list[str] = []
         self._doc_vectors: list[list[float]] = []
+        self._evidence_index: Any | None = None
         if embed_backend is not None:
             ok, _reason = embed_backend.available()
             if ok:
@@ -250,6 +270,120 @@ class OkfKbToolkit:
         ranked, _ = self._search.rank_bm25(self.bm25_index, query)
         return [cid for cid, _, _ in ranked[:limit]]
 
+    def get_evidence_index(self) -> Any:
+        """Return lazily constructed EvidenceContextIndex for this toolkit."""
+        if self._evidence_index is None:
+            ev_mod = _load_evidence_context_module()
+            self._evidence_index = ev_mod.EvidenceContextIndex(
+                self.kb_root,
+                self.concepts,
+                self.edges,
+                exclude_fto=self.exclude_fto,
+                fto_checker=self._okf.is_fto_or_patent_concept,
+            )
+        return self._evidence_index
+
+    def _build_provenance_meta(self, ev_res: Any) -> dict[str, Any]:
+        if not ev_res.found or ev_res.provenance is None:
+            return {}
+        prov = ev_res.provenance
+        return {
+            "basis": prov.basis,
+            "generated_at": prov.generated_at.raw if prov.generated_at else None,
+            "generated_by": prov.generated_by,
+            "verified_at": prov.verified_at.raw if prov.verified_at else None,
+            "verified_by": prov.verified_by,
+            "recorded_at": prov.recorded_at.raw if prov.recorded_at else None,
+            "event_at": prov.event_at.raw if prov.event_at else None,
+            "event_precision": prov.event_at.precision if prov.event_at else None,
+            "sources_count": len(prov.sources),
+            "source_ids": [s.source_id for s in prov.sources],
+            "explicit_relations_count": len(ev_res.explicit_relations) + ev_res.omitted_explicit,
+            "stub_count": len(ev_res.stub_references),
+        }
+
+    def evidence_context(
+        self,
+        concept_id: str,
+        *,
+        as_of: str | None = None,
+        event_as_of: str | None = None,
+        relation_filter: str | None = None,
+        include_inferred: bool = True,
+        include_stubs: bool = False,
+        max_depth: int = 2,
+        max_relations: int = 20,
+    ) -> ToolResult:
+        """Return temporal, provenance, explicit/inferred relations, and body links for ``concept_id``."""
+        cid = str(concept_id or "").strip()
+        if cid.endswith(".md"):
+            cid = cid[:-3]
+        depth_limit = _clamp_int(max_depth, default=2, minimum=1, maximum=3)
+        rel_limit = _clamp_int(max_relations, default=20, minimum=1, maximum=50)
+
+        if not cid or cid not in self.concepts:
+            suggestions = self._suggest_similar_ids(cid)
+            hint = f" 近い候補: {', '.join(suggestions)}" if suggestions else ""
+            return ToolResult(
+                content=f"概念 '{cid}' は見つかりませんでした（または除外対象）。{hint}",
+                summary=f"未発見: {cid or '(empty)'}",
+                meta={
+                    "concept_id": cid,
+                    "found": False,
+                    "discovered_ids": [],
+                    "suggestions": suggestions,
+                },
+            )
+
+        ev_mod = _load_evidence_context_module()
+        ev_idx = self.get_evidence_index()
+        res = ev_idx.query(
+            cid,
+            as_of=as_of,
+            event_as_of=event_as_of,
+            relation_filter=relation_filter,
+            include_inferred=bool(include_inferred),
+            include_stubs=bool(include_stubs),
+            max_depth=depth_limit,
+            max_relations=rel_limit,
+        )
+        text = ev_mod.format_evidence_context_text(
+            res,
+            self.concepts,
+            max_sources=ev_mod.DEFAULT_MAX_SOURCES,
+            include_stubs=bool(include_stubs),
+        )
+        discovered_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for rel in (*res.explicit_relations, *res.inferred_relations, *res.body_links):
+            if rel.dst_is_stub:
+                continue
+            if rel.dst in self.concepts and rel.dst not in seen_ids:
+                seen_ids.add(rel.dst)
+                discovered_ids.append(rel.dst)
+
+        exp_total = len(res.explicit_relations) + res.omitted_explicit
+        inf_total = len(res.inferred_relations) + res.omitted_inferred
+        body_total = len(res.body_links) + res.omitted_body_links
+        summary = f"根拠確認: {self.concepts[cid]['title']} ({cid}) [明示{exp_total}/推論{inf_total}/本文{body_total}]"
+        return ToolResult(
+            content=text,
+            summary=summary,
+            meta={
+                "concept_id": cid,
+                "found": True,
+                "discovered_ids": discovered_ids,
+                "explicit_count": exp_total,
+                "inferred_count": inf_total,
+                "body_link_count": body_total,
+                "stub_count": len(res.stub_references),
+                "as_of": as_of,
+                "event_as_of": event_as_of,
+                "rule_warnings": list(res.rule_warnings),
+                "provenance": self._build_provenance_meta(res),
+            },
+        )
+
     def get_concept(self, concept_id: str, mode: str = "compact") -> ToolResult:
         cid = str(concept_id or "").strip()
         if cid.endswith(".md"):
@@ -275,12 +409,26 @@ class OkfKbToolkit:
         else:
             link_summary = ""
 
+        ev_mod = _load_evidence_context_module()
+        ev_idx = self.get_evidence_index()
+        ev_res = ev_idx.query(
+            cid,
+            include_inferred=False,
+            include_stubs=False,
+            max_depth=1,
+            max_relations=5,
+        )
+        prov_block = ev_mod.format_concept_provenance_block(ev_res, max_sources=3, max_relations=5)
+        prov_meta = self._build_provenance_meta(ev_res)
+
         if resolved_mode == "compact":
             text = self._select.format_concept_block(
                 concept,
                 card_format="compact",
                 neighbor_ids=None,
             )
+            if prov_block:
+                text += "\n\n" + prov_block
             if link_lines:
                 text += "\n\n### 関連リンク\n" + "\n".join(link_lines)
             return ToolResult(
@@ -294,6 +442,7 @@ class OkfKbToolkit:
                     "links_total": total_links,
                     "links_shown": shown_links,
                     "links_omitted": omitted_links,
+                    "provenance": prov_meta,
                 },
             )
 
@@ -333,6 +482,8 @@ class OkfKbToolkit:
             body_text = body_text[: self.max_concept_chars].rstrip() + "\n…（以下省略）"
             truncated = True
 
+        if prov_block:
+            body_text += "\n\n" + prov_block
         if link_lines:
             body_text += "\n\n### 関連リンク\n" + "\n".join(link_lines)
 
@@ -348,6 +499,7 @@ class OkfKbToolkit:
                 "links_total": total_links,
                 "links_shown": shown_links,
                 "links_omitted": omitted_links,
+                "provenance": prov_meta,
             },
         )
 
@@ -628,6 +780,43 @@ class OkfKbToolkit:
                     args.get("edge_types") if isinstance(args.get("edge_types"), list) else None,
                     args.get("hops", 1),
                     args.get("limit", 15),
+                ),
+            )
+        )
+        registry.register(
+            ToolSpec(
+                name="evidence_context",
+                description=(
+                    "指定した概念 ID の時間軸（記録時刻・出来事時刻）、出典・根拠区分、"
+                    "明示関係、規則による推論関係（逆関係・対称・推移・経路付き）、本文リンクを返します。"
+                    "不明な出来事時刻は不明と明記し、未作成概念（stub）は実体と区別します。"
+                ),
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "concept_id": {"type": "string", "description": "対象となる概念 ID"},
+                        "as_of": {"type": "string", "description": "記録時刻の上限フィルタ（YYYY / YYYY-MM / YYYY-MM-DD / ISO8601）"},
+                        "event_as_of": {
+                            "type": "string",
+                            "description": "出来事時刻の上限フィルタ（YYYY / YYYY-MM / YYYY-MM-DD / ISO8601）",
+                        },
+                        "relation_filter": {"type": "string", "description": "絞り込む関係名（別名・親関係指定可）"},
+                        "include_inferred": {"type": "boolean", "description": "規則による推論関係を含めるか（既定 true）"},
+                        "include_stubs": {"type": "boolean", "description": "未作成の牽引先候補（stub）を表示するか（既定 false）"},
+                        "max_depth": {"type": "integer", "description": "推移展開の最大深さ（1〜3、既定 2）"},
+                        "max_relations": {"type": "integer", "description": "種別ごとの最大表示件数（1〜50、既定 20）"},
+                    },
+                    "required": ["concept_id"],
+                },
+                handler=lambda args: self.evidence_context(
+                    str(args.get("concept_id") or ""),
+                    as_of=str(args["as_of"]) if args.get("as_of") else None,
+                    event_as_of=str(args["event_as_of"]) if args.get("event_as_of") else None,
+                    relation_filter=str(args["relation_filter"]) if args.get("relation_filter") else None,
+                    include_inferred=bool(args.get("include_inferred", True)),
+                    include_stubs=bool(args.get("include_stubs", False)),
+                    max_depth=args.get("max_depth", 2),
+                    max_relations=args.get("max_relations", 20),
                 ),
             )
         )

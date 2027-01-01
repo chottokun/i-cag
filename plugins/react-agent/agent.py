@@ -28,6 +28,7 @@ DEFAULT_AGENT_SYSTEM_INSTRUCTIONS = """あなたは知識ベース（OKF-KB）�
 ルール:
 - すでに実行した同じツール・同じ引数の呼び出しは繰り返さないこと。
 - 既定では `get_concept(mode="compact")` と `follow_links` / `expand_links` を優先し、関連概念を広く・軽量に収集すること。本文詳細が本当に必要な場合のみ `get_concept(mode="full")` を明示すること。
+- 時間軸・出典・明示関係／推論関係の区別を確認したい場合は `evidence_context` を使うこと。
 - 出力上限や省略表示が出た場合は、同じ全文を再取得せず、`edge_types` / `limit` / `top_k` を絞って不足箇所だけ補うこと。
 - 回答は日本語で以下のサーベイ（見取り図）形式にまとめ、参照した concept ID を括弧付き（例: `(kv-cache)`）で明記すること:
   ## 中心概念
@@ -819,7 +820,9 @@ class ReactAgent:
                 truncated = True
 
             _record_visited(visited_concepts, tool_res.meta)
-            if action in ("follow_links", "expand_links") or (action == "get_concept" and tool_res.meta.get("mode") == "full"):
+            if action in ("follow_links", "expand_links", "evidence_context") or (
+                action == "get_concept" and tool_res.meta.get("mode") == "full"
+            ):
                 relation_checked = True
 
             yield StepEvent(
