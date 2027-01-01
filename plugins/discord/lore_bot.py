@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 import types
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -53,6 +54,9 @@ DEFAULT_GATEWAY_SNAPSHOT_DIR = "/snapshots"
 DEFAULT_DOCKER_PYTHON = "python3"
 DEFAULT_MAX_TOKENS = 220
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
+DEFAULT_SHELF_SLOT = 0
+DEFAULT_STAGING_MODE = "auto"
+VALID_STAGING_MODES: frozenset[str] = frozenset({"auto", "direct", "persistent", "ephemeral"})
 DEFAULT_DEEP_LLAMA_URL = "http://127.0.0.1:8086"
 DEFAULT_DEEP_LLAMA_SLOT = 1
 DEFAULT_DEEP_MAX_STEPS = 4
@@ -372,6 +376,35 @@ def _load_react_agent_package() -> dict[str, types.ModuleType]:
     return module_map
 
 
+def _load_knowledge_shelf_package() -> dict[str, types.ModuleType]:
+    """Load sibling ``plugins/knowledge-shelf`` bake/shelf modules via importlib without mutating sys.path."""
+    pkg_dir = ROOT.parent / "knowledge-shelf"
+    pkg_name = "knowledge_shelf"
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(pkg_dir)]  # type: ignore[attr-defined]
+        sys.modules[pkg_name] = pkg
+
+    module_map: dict[str, types.ModuleType] = {}
+    for mod_name, filename in (
+        (f"{pkg_name}.bake", "bake.py"),
+        (f"{pkg_name}.shelf", "shelf.py"),
+    ):
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            module_map[mod_name] = existing
+            continue
+        mod_path = pkg_dir / filename
+        spec = importlib.util.spec_from_file_location(mod_name, str(mod_path))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Failed to load {mod_name} from {mod_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        module_map[mod_name] = mod
+    return module_map
+
+
 class DeepDisplaySession:
     """Convert ReACT StepEvents into Discord display operations.
 
@@ -519,6 +552,19 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
     deep_trace_raw = source.get("LORE_DEEP_TRACE_FILE", "").strip()
     deep_trace_file = pathlib.Path(deep_trace_raw).expanduser() if deep_trace_raw else None
 
+    llama_url = source.get("LORE_LLAMA_URL", "").strip().rstrip("/")
+    snapshot_dir_raw = source.get("LORE_SNAPSHOT_DIR", "").strip()
+    snapshot_dir = pathlib.Path(snapshot_dir_raw).expanduser() if snapshot_dir_raw else None
+    contract_raw = source.get("LORE_CONTRACT_FILE", "").strip()
+    contract_file = pathlib.Path(contract_raw).expanduser() if contract_raw else None
+    staging_mode = source.get("LORE_STAGING_MODE", "").strip().lower() or DEFAULT_STAGING_MODE
+    if staging_mode not in VALID_STAGING_MODES:
+        raise ValueError(f"Invalid LORE_STAGING_MODE={staging_mode!r}; expected one of {sorted(VALID_STAGING_MODES)}")
+    shelf_slot = parse_non_negative_int(source.get("LORE_SHELF_SLOT", ""), DEFAULT_SHELF_SLOT, "LORE_SHELF_SLOT")
+    shelf_dedicated_slot = parse_bool_env(source.get("LORE_SHELF_DEDICATED_SLOT"), default=False)
+    if shelf_dedicated_slot and shelf_slot == 0:
+        raise ValueError("LORE_SHELF_DEDICATED_SLOT=1 cannot be used with LORE_SHELF_SLOT=0 (shared chat slot)")
+
     return {
         "token_file": pathlib.Path(token_file_raw).expanduser(),
         "dedicated_channel_id": parse_optional_channel_id(source.get("LORE_CHANNEL_ID", "")),
@@ -532,6 +578,12 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
         "gateway_container": source.get("LORE_GATEWAY_CONTAINER", DEFAULT_GATEWAY_CONTAINER).strip() or DEFAULT_GATEWAY_CONTAINER,
         "gateway_snapshot_dir": source.get("LORE_GATEWAY_SNAPSHOT_DIR", DEFAULT_GATEWAY_SNAPSHOT_DIR).strip()
         or DEFAULT_GATEWAY_SNAPSHOT_DIR,
+        "llama_url": llama_url,
+        "snapshot_dir": snapshot_dir,
+        "contract_file": contract_file,
+        "staging_mode": staging_mode,
+        "shelf_slot": shelf_slot,
+        "shelf_dedicated_slot": shelf_dedicated_slot,
         "max_tokens": parse_positive_int(source.get("LORE_MAX_TOKENS", ""), DEFAULT_MAX_TOKENS, "LORE_MAX_TOKENS"),
         "timeout_seconds": parse_positive_int(
             source.get("LORE_REQUEST_TIMEOUT_SECONDS", ""),
@@ -738,6 +790,60 @@ def _write_pidfile(pid_file: pathlib.Path) -> None:
     atexit.register(_remove)
 
 
+def _resolve_contained_shelf_path(
+    base_dir: pathlib.Path,
+    rel_path: str | pathlib.Path,
+    *,
+    label: str,
+) -> pathlib.Path:
+    rel_str = str(rel_path).strip()
+    if not rel_str:
+        raise ValueError(f"{label} must not be empty")
+    raw_path = pathlib.Path(rel_str)
+    if raw_path.is_absolute():
+        raise ValueError(f"{label} must be relative to shelf_dir: {rel_path!r}")
+    resolved_base = base_dir.expanduser().resolve()
+    candidate = (resolved_base / raw_path).resolve()
+    if not candidate.is_relative_to(resolved_base):
+        raise ValueError(f"{label} escapes shelf_dir: {rel_path!r}")
+    return candidate
+
+
+def ask_librarian_direct(
+    item: dict[str, Any],
+    question: str,
+    persona_text: str,
+    contract_text: str,
+    *,
+    shelf_dir: pathlib.Path,
+    llama_url: str,
+    snapshot_dir: pathlib.Path,
+    slot: int,
+    staging_mode: str,
+    dedicated_slot: bool,
+    max_tokens: int,
+    timeout: int,
+) -> dict[str, Any]:
+    """Restore shelf snapshot and query llama-server directly via knowledge_shelf.shelf."""
+    mods = _load_knowledge_shelf_package()
+    shelf_mod = mods["knowledge_shelf.shelf"]
+    return shelf_mod.restore_and_query(
+        item,
+        question,
+        persona_text,
+        contract_text,
+        shelf_dir=shelf_dir,
+        llama_url=llama_url,
+        snapshot_dir=snapshot_dir,
+        slot=slot,
+        max_tokens=max_tokens,
+        timeout=timeout,
+        staging_mode=staging_mode,
+        erase_after=not dedicated_slot,
+        skip_restore_if_loaded=dedicated_slot,
+    )
+
+
 def ask_librarian_standalone(
     delegate_mod: Any,
     item: dict[str, Any],
@@ -750,12 +856,12 @@ def ask_librarian_standalone(
     max_tokens: int,
 ) -> dict[str, Any]:
     """Restore shelf snapshot, query librarian using local persona, erase slot & delete temp snap."""
-    docker_bin = _resolve_docker_bin()
     topic = item["topic"]
     safe_topic = sanitize_topic_token(str(topic))
-    snap_src = shelf_dir / item["snapshot_file"]
-    excerpt_path = shelf_dir / item["excerpt_file"]
-    tmp_snap = f"lore_bot_{safe_topic}_{os.getpid()}.bin"
+    snap_src = _resolve_contained_shelf_path(shelf_dir, item["snapshot_file"], label="snapshot_file")
+    excerpt_path = _resolve_contained_shelf_path(shelf_dir, item["excerpt_file"], label="excerpt_file")
+    docker_bin = _resolve_docker_bin()
+    tmp_snap = f"lore_bot_{safe_topic}_{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:8]}.bin"
     dest_path = f"{gateway_snapshot_dir.rstrip('/')}/{tmp_snap}"
 
     t0 = time.perf_counter()
@@ -841,6 +947,21 @@ class LoreEngine:
         self.slot_lock_file: pathlib.Path = cfg["slot_lock_file"]
         self.gateway_container: str = cfg["gateway_container"]
         self.gateway_snapshot_dir: str = cfg["gateway_snapshot_dir"]
+        self.direct_llama_url: str = str(cfg.get("llama_url") or "").strip().rstrip("/")
+        raw_snap_dir = cfg.get("snapshot_dir")
+        self.direct_snapshot_dir: pathlib.Path | None = pathlib.Path(raw_snap_dir).expanduser() if raw_snap_dir is not None else None
+        raw_contract_file = cfg.get("contract_file")
+        if raw_contract_file is not None:
+            self.contract_text = pathlib.Path(raw_contract_file).expanduser().read_text(encoding="utf-8").strip()
+        else:
+            self.contract_text = str(getattr(self.delegate_mod, "SHARED_CONTRACT", "") or "").strip()
+        self.staging_mode: str = str(cfg.get("staging_mode") or DEFAULT_STAGING_MODE).strip().lower()
+        if self.staging_mode not in VALID_STAGING_MODES:
+            raise ValueError(f"Invalid staging_mode={self.staging_mode!r}; expected one of {sorted(VALID_STAGING_MODES)}")
+        self.shelf_slot: int = int(cfg.get("shelf_slot", DEFAULT_SHELF_SLOT))
+        self.shelf_dedicated_slot: bool = bool(cfg.get("shelf_dedicated_slot", False))
+        if self.shelf_dedicated_slot and self.shelf_slot == 0:
+            raise ValueError("LORE_SHELF_DEDICATED_SLOT=1 cannot be used with LORE_SHELF_SLOT=0 (shared chat slot)")
         self.max_tokens: int = cfg["max_tokens"]
         self.timeout_seconds: int = int(cfg.get("timeout_seconds", DEFAULT_REQUEST_TIMEOUT_SECONDS))
         self.deep_kb_root: pathlib.Path | None = cfg.get("deep_kb_root")
@@ -872,16 +993,25 @@ class LoreEngine:
         self.deep_map_auto_thread: bool = bool(cfg.get("deep_map_auto_thread", True))
         deep_trace_raw = cfg.get("deep_trace_file")
         self.deep_trace_file: pathlib.Path | None = pathlib.Path(deep_trace_raw).expanduser() if deep_trace_raw else None
+        if self.shelf_dedicated_slot and self.shelf_slot == self.deep_llama_slot and self.deep_kb_roots and self.deep_mode == "react":
+            logger.warning(
+                "LORE_SHELF_DEDICATED_SLOT=1 with LORE_SHELF_SLOT=%s conflicts with !deep ReACT slot=%s",
+                self.shelf_slot,
+                self.deep_llama_slot,
+            )
         self._deep_toolkit: Any = None
         self._deep_toolkits: dict[str, Any] | None = None
         self._deep_registry: Any = None
         self._deep_lock = threading.Lock()
         self._lock = threading.Lock()
         logger.info(
-            "LoreEngine initialized: %s shelf topics from %s (shelf_dir=%s, deep_kbs=%s, deep_slot=%s)",
+            "LoreEngine initialized: %s shelf topics from %s (shelf_dir=%s, shelf_mode=%s, shelf_slot=%s, dedicated=%s, deep_kbs=%s, deep_slot=%s)",
             len(self.items_by_topic),
             self.manifest_path,
             self.shelf_dir,
+            "direct" if (self.direct_llama_url and self.direct_snapshot_dir is not None) else "docker",
+            self.shelf_slot,
+            self.shelf_dedicated_slot,
             [p.name for p in self.deep_kb_roots] or "-",
             self.deep_llama_slot,
         )
@@ -1454,13 +1584,15 @@ class LoreEngine:
             )
 
         with self._lock:
-            self.slot_lock_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.slot_lock_file, "a+", encoding="utf-8") as lock_fh:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-                try:
-                    return self._handle_query_locked(cleaned, author, author_id, channel_id, mentioned)
-                finally:
-                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            if self.shelf_slot == 0:
+                self.slot_lock_file.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.slot_lock_file, "a+", encoding="utf-8") as lock_fh:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                    try:
+                        return self._handle_query_locked(cleaned, author, author_id, channel_id, mentioned)
+                    finally:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            return self._handle_query_locked(cleaned, author, author_id, channel_id, mentioned)
 
     def _handle_query_locked(
         self,
@@ -1507,21 +1639,39 @@ class LoreEngine:
 
         if route == "delegate" and topic is not None and topic in self.items_by_topic:
             item = self.items_by_topic[topic]
-            lib = ask_librarian_standalone(
-                self.delegate_mod,
-                item,
-                content,
-                self.persona_text,
-                shelf_dir=self.shelf_dir,
-                gateway_container=self.gateway_container,
-                gateway_snapshot_dir=self.gateway_snapshot_dir,
-                max_tokens=self.max_tokens,
-            )
+            if self.direct_llama_url and self.direct_snapshot_dir is not None:
+                lib = ask_librarian_direct(
+                    item,
+                    content,
+                    self.persona_text,
+                    self.contract_text,
+                    shelf_dir=self.shelf_dir,
+                    llama_url=self.direct_llama_url,
+                    snapshot_dir=self.direct_snapshot_dir,
+                    slot=self.shelf_slot,
+                    staging_mode=self.staging_mode,
+                    dedicated_slot=self.shelf_dedicated_slot,
+                    max_tokens=self.max_tokens,
+                    timeout=self.timeout_seconds,
+                )
+            else:
+                lib = ask_librarian_standalone(
+                    self.delegate_mod,
+                    item,
+                    content,
+                    self.persona_text,
+                    shelf_dir=self.shelf_dir,
+                    gateway_container=self.gateway_container,
+                    gateway_snapshot_dir=self.gateway_snapshot_dir,
+                    max_tokens=self.max_tokens,
+                )
             answer = lib["answer"].strip() or OUT_OF_KNOWLEDGE_REPLY
             cids = self.delegate_mod.extract_concept_ids(answer)
             logger.info(
-                "Shelf reply: topic=%s restore=%.1fms cache_n=%s gen=%.2fs total=%.2fs erased=%s deleted=%s citations=%s",
+                "Shelf reply: topic=%s stage=%s restore_skipped=%s restore=%.1fms cache_n=%s gen=%.2fs total=%.2fs erased=%s deleted=%s citations=%s",
                 topic,
+                lib.get("stage_mode", "docker"),
+                lib.get("restore_skipped", False),
                 lib.get("restore_ms", 0.0),
                 lib.get("cache_n", 0),
                 lib.get("gen_s", 0.0),

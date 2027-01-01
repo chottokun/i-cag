@@ -11,8 +11,29 @@ Core `pyproject.toml` dependencies are unchanged.
 | [`search.py`](search.py) | Mixed JP/EN BM25 tokenization & scoring, pluggable embedding backend interface (optional local `ruri-v3-30m-lite` INT8 ONNX via `SHELF_EMBED_MODEL_DIR`), RRF fusion, hybrid strand scoring, and delegation gate (`extract_concept_ids` included). |
 | [`select.py`](select.py) | Deterministic anchor selection (IDF/raw), 0–2 hop BFS subgraph expansion, `compact`/`full` concept card rendering, and strict token-budget excerpt packing with manifest accounting. |
 | [`bake.py`](bake.py) | Assembles `persona + shared contract + knowledge excerpt` system prompts and compiles them into `llama.cpp` slot KV snapshots (`/v1/chat/completions` + `/slots/<slot>?action=save`). Always erases the slot in a `finally` block. |
-| [`shelf.py`](shelf.py) | Manifest loading/saving/indexing, SHA-256 verification, judge-block stripping, and `restore_and_query()` (copies snapshot, restores slot, queries, erases slot, removes temp snapshot). |
+| [`shelf.py`](shelf.py) | Manifest loading/saving/indexing, path containment checks, stat-cached SHA-256 verification, 4-stage atomic snapshot staging (`direct`/`hardlink`/`cached_copy`/`ephemeral`), optional dedicated-slot reuse, staged snapshot GC, judge-block stripping, and `restore_and_query()`. |
 | [`adapters/okf.py`](adapters/okf.py) | OKF Markdown KB reader (`<kb_root>/concepts/*.md` + optional `synonyms.json`). Excludes all FTO (Freedom-to-Operate) and Patent concepts by default (`exclude_fto=True`). |
+
+## Snapshot Staging, Hash Cache, GC, and Dedicated Slots
+
+`shelf.restore_and_query()` uses `stage_snapshot()` with four modes (`staging_mode`):
+
+| Mode | Behavior | Reuse I/O |
+| --- | --- | --- |
+| `auto` (default) | Uses `direct` when `snap_src.parent == snapshot_dir`, otherwise `hardlink` falling back to `cached_copy` on `EXDEV`/`EPERM`/`EACCES`/`EOPNOTSUPP`/`ENOTSUP`/`EMLINK`. | 0 B |
+| `direct` | Requires `snap_src.parent == snapshot_dir` (raises `ValueError` otherwise); passes original filename to `llama.cpp`. | 0 B |
+| `persistent` | Always stages as `shelf_staged_<token>_<version_tag>.bin` using `hardlink` → `cached_copy` fallback. | 0 B |
+| `ephemeral` | Legacy copy-and-delete mode using a PID/thread/nonce-unique filename deleted in `finally`. | full copy |
+
+- **Streaming & stat-cached SHA-256**: `bake.sha256_file()` uses `hashlib.file_digest()`, and `verify_snapshot_hash()` caches digests in a bounded thread-safe LRU dict (256 entries) keyed by `(resolved_path, st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`. Hashing runs outside the cache lock.
+- **Path containment**: both `item["snapshot_file"]` and `item["excerpt_file"]` must be relative paths resolving inside `shelf_dir` (absolute paths, `..`, and external symlinks raise `ValueError`).
+- **Staged file naming & POSIX safety**: `version_tag` uses the first 16 hex chars of `snapshot_sha256` when provided, or a SHA-256 over resolved path + `stat` metadata (avoiding collisions for Japanese-only topics). Copies use `shutil.copyfile()` so `mtime` reflects copy time for true LRU eviction, and hardlinks never call `os.utime()`. Every `os.replace()` cleans up its `.tmp` in `finally` to avoid POSIX same-inode hardlink leftovers.
+- **Return fields**: preserves all 13 original keys and adds `stage_mode`, `stage_ms`, `stage_reused`, and `restore_skipped`. With default `staging_mode="auto"`, staged files persist so `temp_snap_deleted` is `False` (it is `True` only in `ephemeral` mode). `total_s` includes `stage_ms / 1000 + restore_s + gen_s`.
+- **GC helpers**: `collect_staged_snapshot_names(items)` computes active `shelf_staged_*.bin` filenames across manifests; `prune_staged_snapshots(snapshot_dir, keep_names, max_bytes=..., orphan_tmp_max_age_s=3600.0)` removes only obsolete `shelf_staged_*.bin` and aged `.shelf_staged_*.tmp` files (never touching `user_*`, `chctx_*`, `doc_*`, `base_prefix_*`, `dream_prefix_*`, `shelf_*.bin`, or `lore_bot_*`). `max_bytes` LRU eviction applies only to standalone `cached_copy` files (`st_nlink == 1`), never hardlinks.
+- **Dedicated-slot reuse (`erase_after=False, skip_restore_if_loaded=True`)**:
+  - `skip_restore_if_loaded=True` with `erase_after=True` raises `ValueError`.
+  - In-process slot tracking stores `(filename, version_tag, st_dev, st_ino, st_size, st_mtime_ns)` per `(llama_url, slot)` and is serialized with a per-slot `threading.Lock`, preventing false skips after in-place `direct` re-bakes and clearing on errors or `erase`.
+  - **Operational warning**: the default [`docker-compose.yml`](../../docker-compose.yml) runs `-np 2` with `CAG_CHAT_SLOT=0` and `CAG_EXTRACT_SLOT=1` (also `!deep`'s default slot), so **both `slot=0` and `slot=1` are shared**. Only enable `erase_after=False, skip_restore_if_loaded=True` when running a dedicated shelf slot (for example, `-np 3` with `-c` scaled proportionally, `--swa-full` enabled, and `slot=2` owned exclusively by a single process).
 
 ## Hybrid Routing & Gate
 

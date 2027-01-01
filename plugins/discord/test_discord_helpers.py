@@ -806,5 +806,195 @@ class TestLoreDeepMode(unittest.TestCase):
                 self.assertIn(token, r["reply"])
 
 
+class TestLoreDirectShelfIntegration(unittest.TestCase):
+    """Tests for lore_bot path containment and opt-in direct knowledge-shelf integration."""
+
+    def test_ask_librarian_standalone_rejects_path_traversal_before_docker(self) -> None:
+        import types
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            shelf = root / "shelf"
+            shelf.mkdir()
+            outside = root / "outside.bin"
+            outside.write_bytes(b"SECRET")
+            (shelf / "ok.bin").write_bytes(b"OK")
+            (shelf / "ok.txt").write_text("excerpt", encoding="utf-8")
+            (shelf / "link.bin").symlink_to(outside)
+            (shelf / "link.txt").symlink_to(outside)
+
+            fake_delegate = types.SimpleNamespace(LIBRARIAN_INNER_SCRIPT="")
+            bad_items = [
+                {"topic": "agents", "snapshot_file": "../outside.bin", "excerpt_file": "ok.txt"},
+                {"topic": "agents", "snapshot_file": "/etc/passwd", "excerpt_file": "ok.txt"},
+                {"topic": "agents", "snapshot_file": "link.bin", "excerpt_file": "ok.txt"},
+                {"topic": "agents", "snapshot_file": "ok.bin", "excerpt_file": "../outside.bin"},
+                {"topic": "agents", "snapshot_file": "ok.bin", "excerpt_file": "/etc/passwd"},
+                {"topic": "agents", "snapshot_file": "ok.bin", "excerpt_file": "link.txt"},
+            ]
+            with mock.patch.object(lore_bot, "_resolve_docker_bin", side_effect=AssertionError("docker must not be called")):
+                for item in bad_items:
+                    with self.subTest(item=item):
+                        with self.assertRaises(ValueError):
+                            lore_bot.ask_librarian_standalone(
+                                fake_delegate,
+                                item,
+                                "q?",
+                                "persona",
+                                shelf_dir=shelf,
+                                gateway_container="cag",
+                                gateway_snapshot_dir="/snapshots",
+                                max_tokens=100,
+                            )
+
+    def test_load_config_direct_shelf_options_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            snap_dir = root / "snapshots"
+            contract = root / "contract.txt"
+            cfg = lore_bot.load_config(
+                {
+                    "LORE_LLAMA_URL": "http://127.0.0.1:8086/",
+                    "LORE_SNAPSHOT_DIR": str(snap_dir),
+                    "LORE_CONTRACT_FILE": str(contract),
+                    "LORE_STAGING_MODE": "persistent",
+                    "LORE_SHELF_SLOT": "2",
+                    "LORE_SHELF_DEDICATED_SLOT": "1",
+                }
+            )
+            self.assertEqual(cfg["llama_url"], "http://127.0.0.1:8086")
+            self.assertEqual(cfg["snapshot_dir"], snap_dir)
+            self.assertEqual(cfg["contract_file"], contract)
+            self.assertEqual(cfg["staging_mode"], "persistent")
+            self.assertEqual(cfg["shelf_slot"], 2)
+            self.assertTrue(cfg["shelf_dedicated_slot"])
+
+            with self.assertRaises(ValueError):
+                lore_bot.load_config({"LORE_SHELF_SLOT": "0", "LORE_SHELF_DEDICATED_SLOT": "1"})
+
+            with self.assertRaises(ValueError):
+                lore_bot.load_config({"LORE_STAGING_MODE": "bogus"})
+
+    def test_lore_engine_direct_shelf_delegation_shared_and_dedicated(self) -> None:
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            shelf_dir = root / "shelf"
+            snap_dir = root / "snapshots"
+            shelf_dir.mkdir()
+            snap_dir.mkdir()
+            (shelf_dir / "shelf_agents.bin").write_bytes(b"SNAP")
+            (shelf_dir / "agents.txt").write_text("excerpt", encoding="utf-8")
+            manifest = shelf_dir / "manifest.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "topic": "agents",
+                                "snapshot_file": "shelf_agents.bin",
+                                "excerpt_file": "agents.txt",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            persona = root / "persona.txt"
+            persona.write_text("司書です。", encoding="utf-8")
+            contract = root / "contract.txt"
+            contract.write_text("出典を明記。", encoding="utf-8")
+            delegate = root / "delegate.py"
+            delegate.write_text(
+                "def score_utterances(manifest, texts):\n"
+                "    return {'results': [{'route': 'delegate', 'selected_topic': 'agents', "
+                "'best_hybrid_score': 0.9, 'best_bm25_max': 15.0, 'best_emb_max': 0.9, "
+                "'best_candidate': 'agents', 'score_ms': 0.1}]}\n"
+                "def extract_concept_ids(text):\n"
+                "    return ['agent-memory']\n",
+                encoding="utf-8",
+            )
+
+            mods = lore_bot._load_knowledge_shelf_package()
+            shelf_mod = mods["knowledge_shelf.shelf"]
+            fake_result = {
+                "topic": "agents",
+                "answer": "記憶機構です (agent-memory)。",
+                "restore_ms": 4.2,
+                "cache_n": 200,
+                "gen_s": 0.1,
+                "total_s": 0.11,
+                "slot_erased": True,
+                "temp_snap_deleted": False,
+                "stage_mode": "hardlink",
+                "restore_skipped": False,
+            }
+
+            # Case 1: slot=0 shared -> erase_after=True, skip_restore_if_loaded=False, uses flock.
+            lock_file_0 = root / "slot0.lock"
+            cfg_shared = lore_bot.load_config(
+                {
+                    "LORE_SHELF_DIR": str(shelf_dir),
+                    "LORE_MANIFEST_PATH": str(manifest),
+                    "LORE_DELEGATE_SCRIPT": str(delegate),
+                    "LORE_PERSONA_FILE": str(persona),
+                    "LORE_CONTRACT_FILE": str(contract),
+                    "LORE_SLOT_LOCK_FILE": str(lock_file_0),
+                    "LORE_LLAMA_URL": "http://127.0.0.1:8086",
+                    "LORE_SNAPSHOT_DIR": str(snap_dir),
+                    "LORE_STAGING_MODE": "persistent",
+                    "LORE_SHELF_SLOT": "0",
+                }
+            )
+            engine_shared = lore_bot.LoreEngine(cfg_shared)
+            with (
+                mock.patch.object(shelf_mod, "restore_and_query", return_value=fake_result) as spy_rq,
+                mock.patch.object(lore_bot, "ask_librarian_standalone", side_effect=AssertionError("docker path must not run")),
+            ):
+                res0 = engine_shared.handle_query("エージェント記憶について", "Alice", 1, 10, True)
+            self.assertEqual(res0["mode"], "shelf_answer")
+            self.assertEqual(res0["topic"], "agents")
+            self.assertEqual(res0["citations"], ["agent-memory"])
+            self.assertTrue(lock_file_0.exists())
+            kwargs0 = spy_rq.call_args.kwargs
+            self.assertEqual(kwargs0["slot"], 0)
+            self.assertEqual(kwargs0["staging_mode"], "persistent")
+            self.assertTrue(kwargs0["erase_after"])
+            self.assertFalse(kwargs0["skip_restore_if_loaded"])
+            self.assertEqual(spy_rq.call_args.args[3], "出典を明記。")
+
+            # Case 2: slot=2 dedicated -> erase_after=False, skip_restore_if_loaded=True, skips slot0 flock.
+            lock_file_2 = root / "slot0_unused.lock"
+            cfg_ded = lore_bot.load_config(
+                {
+                    "LORE_SHELF_DIR": str(shelf_dir),
+                    "LORE_MANIFEST_PATH": str(manifest),
+                    "LORE_DELEGATE_SCRIPT": str(delegate),
+                    "LORE_PERSONA_FILE": str(persona),
+                    "LORE_CONTRACT_FILE": str(contract),
+                    "LORE_SLOT_LOCK_FILE": str(lock_file_2),
+                    "LORE_LLAMA_URL": "http://127.0.0.1:8086",
+                    "LORE_SNAPSHOT_DIR": str(snap_dir),
+                    "LORE_SHELF_SLOT": "2",
+                    "LORE_SHELF_DEDICATED_SLOT": "1",
+                }
+            )
+            engine_ded = lore_bot.LoreEngine(cfg_ded)
+            with (
+                mock.patch.object(shelf_mod, "restore_and_query", return_value=dict(fake_result, slot_erased=False)) as spy_rq2,
+                mock.patch.object(lore_bot, "ask_librarian_standalone", side_effect=AssertionError("docker path must not run")),
+            ):
+                res2 = engine_ded.handle_query("エージェント記憶について", "Alice", 1, 10, True)
+            self.assertEqual(res2["mode"], "shelf_answer")
+            self.assertFalse(lock_file_2.exists())
+            kwargs2 = spy_rq2.call_args.kwargs
+            self.assertEqual(kwargs2["slot"], 2)
+            self.assertFalse(kwargs2["erase_after"])
+            self.assertTrue(kwargs2["skip_restore_if_loaded"])
+
+
 if __name__ == "__main__":
     unittest.main()
