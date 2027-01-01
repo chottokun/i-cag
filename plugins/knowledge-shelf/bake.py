@@ -39,7 +39,8 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def sha256_file(path: pathlib.Path) -> str:
-    return sha256_bytes(path.read_bytes())
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def sanitize_topic_token(topic: str) -> str:
