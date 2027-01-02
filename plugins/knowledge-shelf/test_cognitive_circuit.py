@@ -565,5 +565,277 @@ class TestFourAxisRegressionSuite(unittest.TestCase):
         )
 
 
+class TestRuntimeWiring(unittest.TestCase):
+    def _load_extra_module(self, mod_name: str, rel_path: str) -> Any:
+        full_name = f"knowledge_shelf.{mod_name}"
+        existing = sys.modules.get(full_name)
+        if existing is not None:
+            return existing
+        spec = importlib.util.spec_from_file_location(full_name, str(PLUGIN_DIR / rel_path))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[full_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_bake_select_search_shelf_and_failures_cli(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        bake_mod = self._load_extra_module("bake", "bake.py")
+        select_mod = self._load_extra_module("select", "select.py")
+        search_mod = self._load_extra_module("search", "search.py")
+        shelf_mod = self._load_extra_module("shelf", "shelf.py")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            snap_dir = root / "snapshots"
+            snap_dir.mkdir()
+            snap_file = snap_dir / "shelf_alloy.bin"
+            snap_file.write_bytes(b"SNAPDATA")
+
+            # 1. bake_topics emits baked_at + optional kb_version / flags
+            with (
+                mock.patch.object(bake_mod, "_get_json", return_value={"model_path": "m", "total_slots": 2}),
+                mock.patch.object(bake_mod, "tokenize_count", return_value=10),
+                mock.patch.object(
+                    bake_mod,
+                    "compile_prefix",
+                    return_value={"prompt_n": 10, "prompt_ms": 1.0, "prompt_per_second": 100.0, "wall_s": 0.01},
+                ),
+                mock.patch.object(bake_mod, "slot_action", return_value=({}, 0.005)),
+            ):
+                baked_out = bake_mod.bake_topics(
+                    "persona",
+                    "contract",
+                    [
+                        {
+                            "topic": "alloy",
+                            "excerpt_text": "hello",
+                            "snapshot_name": "shelf_alloy.bin",
+                            "kb_version": "kb-v3",
+                            "needs_reaudit": True,
+                            "flag_domain_conflict": True,
+                        }
+                    ],
+                    llama_url="http://127.0.0.1:8086",
+                    snapshot_dir=snap_dir,
+                )
+            baked_item = baked_out["baked"][0]
+            self.assertIn("baked_at", baked_item)
+            self.assertEqual(baked_item["kb_version"], "kb-v3")
+            self.assertTrue(baked_item["needs_reaudit"])
+            self.assertTrue(baked_item["flag_domain_conflict"])
+
+            # 2. select.build_excerpt_and_manifest with order_mode="broker"
+            concepts = {
+                "draft-item": {
+                    "id": "draft-item",
+                    "title": "Draft",
+                    "claim": "Draft note",
+                    "description": "Draft note",
+                    "path": "concepts/draft-item.md",
+                    "epistemic_tier": 2,
+                    "needs_reaudit": False,
+                    "flag_domain_conflict": False,
+                },
+                "log-item": {
+                    "id": "log-item",
+                    "title": "Log",
+                    "claim": "Unverified note",
+                    "description": "Unverified note",
+                    "path": "concepts/log-item.md",
+                    "epistemic_tier": 1,
+                    "needs_reaudit": False,
+                    "flag_domain_conflict": False,
+                },
+                "primary-item": {
+                    "id": "primary-item",
+                    "title": "Primary",
+                    "claim": "Verified note",
+                    "description": "Verified note",
+                    "path": "concepts/primary-item.md",
+                    "epistemic_tier": 0,
+                    "needs_reaudit": True,
+                    "flag_domain_conflict": True,
+                },
+            }
+            excerpt, manifest = select_mod.build_excerpt_and_manifest(
+                topic="alloy",
+                terms=["alloy"],
+                kb_root=root,
+                concepts=concepts,
+                hop_map={"draft-item": 0, "log-item": 0, "primary-item": 1},
+                all_subgraph_edges=[],
+                anchors_info=[],
+                term_idf={},
+                allowed_types=[],
+                max_hops=1,
+                token_budget=1200,
+                tokens_per_char=0.7,
+                order_mode="broker",
+            )
+            self.assertEqual(manifest["parameters"]["order_mode"], "broker")
+            self.assertTrue(manifest["needs_reaudit"])
+            self.assertTrue(manifest["flag_domain_conflict"])
+            self.assertEqual(manifest["cognitive_flags"]["reaudit_ids"], ["primary-item"])
+            self.assertEqual(manifest["cognitive_flags"]["conflict_ids"], ["primary-item"])
+            included_ids = [it["id"] for it in manifest["included_concepts"]]
+            self.assertEqual(included_ids, ["primary-item", "log-item", "draft-item"])
+            self.assertEqual(manifest["included_concepts"][0]["epistemic_tier"], 0)
+            self.assertIn("## [権威1] 一次証跡・検証済み正本", excerpt)
+            self.assertIn("## [権威2] 未検証ログ", excerpt)
+            self.assertIn("## [権威3] Dreaming派生物", excerpt)
+            self.assertLess(excerpt.index("primary-item"), excerpt.index("draft-item"))
+            with self.assertRaises(ValueError):
+                select_mod.build_excerpt_and_manifest(
+                    topic="alloy",
+                    terms=["alloy"],
+                    kb_root=root,
+                    concepts=concepts,
+                    hop_map={"primary-item": 0},
+                    all_subgraph_edges=[],
+                    anchors_info=[],
+                    term_idf={},
+                    allowed_types=[],
+                    max_hops=1,
+                    token_budget=1200,
+                    tokens_per_char=0.7,
+                    order_mode="invalid",
+                )
+
+            # 3. search.score_utterance Wait Switch gating
+            search_concepts = {
+                "finemet": {
+                    "id": "finemet",
+                    "title": "FINEMET ナノ結晶軟磁性合金",
+                    "description": "Fe-Si-B-Nb-Cu 軟磁性合金 FINEMET",
+                    "claim": "FINEMET は Fe-Si-B-Nb-Cu 系ナノ結晶軟磁性合金材料",
+                    "tags": ["strand/materials"],
+                    "needs_reaudit": False,
+                },
+                "flagged": {
+                    "id": "flagged",
+                    "title": "Flagged Alloy",
+                    "description": "Reaudit alloy spec",
+                    "claim": "Needs reaudit",
+                    "tags": ["strand/materials"],
+                    "needs_reaudit": True,
+                },
+                **{
+                    f"filler-{i}": {
+                        "id": f"filler-{i}",
+                        "title": f"Unrelated Topic {i}",
+                        "description": f"General memo about cooking recipe step {i}",
+                        "claim": f"Sample unrelated content {i}",
+                        "tags": ["strand/other"],
+                    }
+                    for i in range(6)
+                },
+            }
+            bm25_idx = search_mod.build_bm25_index(search_concepts)
+            kb_indices = {"kb1": {"bm25_index": bm25_idx, "doc_ids": [], "doc_vectors": []}}
+            strands = [
+                {"kb": "kb1", "topic": "materials", "concept_ids": ["finemet"]},
+                {"kb": "kb1", "topic": "flagged_topic", "concept_ids": ["flagged"]},
+            ]
+            clean_res = search_mod.score_utterance(
+                "FINEMET 軟磁性合金",
+                kb_indices,
+                strands,
+                default_kb="kb1",
+                wait_switch_enabled=True,
+                manifest_items_by_topic={"materials": {"kb_version": "kb-v3", "baked_at": "2027-01-01T00:00:00Z"}},
+                kb_concepts={"kb1": search_concepts},
+                expected_kb_version="kb-v3",
+                shelf_ttl_sec=3600.0,
+                now_epoch=1798761600.0 + 30.0,
+            )
+            self.assertEqual(clean_res["route"], "delegate")
+            self.assertFalse(clean_res["wait_switch"]["should_wait"])
+
+            neg_res = search_mod.score_utterance(
+                "Coフリーの FINEMET 軟磁性合金",
+                kb_indices,
+                strands,
+                default_kb="kb1",
+                wait_switch_enabled=True,
+                kb_concepts={"kb1": search_concepts},
+            )
+            self.assertEqual(neg_res["route"], "thinking")
+            self.assertTrue(neg_res["bypass_reflex"])
+            self.assertIn("deterministic_calc_or_negation", neg_res["wait_switch"]["reasons"])
+
+            reaudit_res = search_mod.score_utterance(
+                "Flagged Alloy",
+                kb_indices,
+                strands,
+                default_kb="kb1",
+                wait_switch_enabled=True,
+                kb_concepts={"kb1": search_concepts},
+            )
+            self.assertEqual(reaudit_res["route"], "thinking")
+            self.assertIn("reaudit_or_conflict", reaudit_res["wait_switch"]["reasons"])
+
+            stale_res = search_mod.score_utterance(
+                "FINEMET 軟磁性合金",
+                kb_indices,
+                strands,
+                default_kb="kb1",
+                wait_switch_enabled=True,
+                manifest_items_by_topic={"materials": {"kb_version": "kb-v1", "baked_at": "2026-01-01T00:00:00Z"}},
+                kb_concepts={"kb1": search_concepts},
+                expected_kb_version="kb-v3",
+            )
+            self.assertEqual(stale_res["route"], "thinking")
+            self.assertIn("stale_shelf", stale_res["wait_switch"]["reasons"])
+
+            # 4. shelf.restore_and_query rejects stale snapshots before staging or touching slots
+            (root / "alloy.txt").write_text("excerpt", encoding="utf-8")
+            (root / "shelf_alloy.bin").write_bytes(b"SNAPDATA")
+            with (
+                mock.patch.object(shelf_mod, "stage_snapshot", side_effect=AssertionError("must not stage stale snapshot")),
+                mock.patch.object(shelf_mod, "slot_action", side_effect=AssertionError("must not touch llama slots")),
+            ):
+                with self.assertRaises(ValueError):
+                    shelf_mod.restore_and_query(
+                        {
+                            "topic": "alloy",
+                            "snapshot_file": "shelf_alloy.bin",
+                            "excerpt_file": "alloy.txt",
+                            "kb_version": "old-v1",
+                        },
+                        "質問",
+                        "persona",
+                        "contract",
+                        shelf_dir=root,
+                        llama_url="http://127.0.0.1:8086",
+                        snapshot_dir=snap_dir,
+                        expected_kb_version="new-v2",
+                    )
+
+            # 5. failures.py CLI: record -> triage --json -> promote
+            log_path = root / "failures.jsonl"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc1 = failures.main(
+                    ["record", "--file", str(log_path), "--query", "q1", "--got", "reflex", "--expected", "thinking", "--cause", "trigger"]
+                )
+            self.assertEqual(rc1, 0)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc2 = failures.main(["triage", "--file", str(log_path), "--json"])
+            self.assertEqual(rc2, 0)
+            triaged = json.loads(buf.getvalue())
+            self.assertEqual(len(triaged["control"]), 1)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc3 = failures.main(["promote", "--file", str(log_path), "--indices", "0"])
+            self.assertEqual(rc3, 0)
+            self.assertEqual(json.loads(buf.getvalue())["marked"], 1)
+            self.assertEqual(failures.load_failures(log_path, include_promoted=False), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -389,6 +389,9 @@ def _load_knowledge_shelf_package() -> dict[str, types.ModuleType]:
     for mod_name, filename in (
         (f"{pkg_name}.bake", "bake.py"),
         (f"{pkg_name}.shelf", "shelf.py"),
+        (f"{pkg_name}.wait_switch", "wait_switch.py"),
+        (f"{pkg_name}.broker", "broker.py"),
+        (f"{pkg_name}.failures", "failures.py"),
     ):
         existing = sys.modules.get(mod_name)
         if existing is not None:
@@ -625,6 +628,18 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
         ),
         "deep_map_auto_thread": parse_bool_env(source.get("LORE_DEEP_MAP_AUTO_THREAD"), default=True),
         "deep_trace_file": deep_trace_file,
+        "wait_switch_enabled": parse_bool_env(source.get("LORE_WAIT_SWITCH"), default=True),
+        "shelf_ttl_sec": (
+            parse_non_negative_float(source.get("LORE_SHELF_TTL_SECONDS", ""), 0.0, "LORE_SHELF_TTL_SECONDS")
+            if source.get("LORE_SHELF_TTL_SECONDS", "").strip()
+            else None
+        ),
+        "expected_kb_version": source.get("LORE_EXPECTED_KB_VERSION", "").strip() or None,
+        "failures_file": (
+            pathlib.Path(source.get("LORE_FAILURES_FILE", "").strip()).expanduser()
+            if source.get("LORE_FAILURES_FILE", "").strip()
+            else None
+        ),
     }
 
 
@@ -823,6 +838,8 @@ def ask_librarian_direct(
     dedicated_slot: bool,
     max_tokens: int,
     timeout: int,
+    expected_kb_version: str | None = None,
+    ttl_sec: float | None = None,
 ) -> dict[str, Any]:
     """Restore shelf snapshot and query llama-server directly via knowledge_shelf.shelf."""
     mods = _load_knowledge_shelf_package()
@@ -841,6 +858,8 @@ def ask_librarian_direct(
         staging_mode=staging_mode,
         erase_after=not dedicated_slot,
         skip_restore_if_loaded=dedicated_slot,
+        expected_kb_version=expected_kb_version,
+        ttl_sec=ttl_sec,
     )
 
 
@@ -993,6 +1012,13 @@ class LoreEngine:
         self.deep_map_auto_thread: bool = bool(cfg.get("deep_map_auto_thread", True))
         deep_trace_raw = cfg.get("deep_trace_file")
         self.deep_trace_file: pathlib.Path | None = pathlib.Path(deep_trace_raw).expanduser() if deep_trace_raw else None
+        self.wait_switch_enabled: bool = bool(cfg.get("wait_switch_enabled", True))
+        shelf_ttl_raw = cfg.get("shelf_ttl_sec")
+        self.shelf_ttl_sec: float | None = float(shelf_ttl_raw) if shelf_ttl_raw is not None else None
+        exp_ver_raw = str(cfg.get("expected_kb_version") or "").strip()
+        self.expected_kb_version: str | None = exp_ver_raw or None
+        failures_raw = cfg.get("failures_file")
+        self.failures_file: pathlib.Path | None = pathlib.Path(failures_raw).expanduser() if failures_raw else None
         if self.shelf_dedicated_slot and self.shelf_slot == self.deep_llama_slot and self.deep_kb_roots and self.deep_mode == "react":
             logger.warning(
                 "LORE_SHELF_DEDICATED_SLOT=1 with LORE_SHELF_SLOT=%s conflicts with !deep ReACT slot=%s",
@@ -1135,6 +1161,8 @@ class LoreEngine:
             "attachment": None,
             "thread_title": "",
             "thread_chunks": [],
+            "evidence_summary": dict(getattr(gm_result, "evidence_summary", None) or {}),
+            "broker_context": str(getattr(gm_result, "broker_context", "") or ""),
         }
 
     def _run_deep_agent_unlocked(
@@ -1166,6 +1194,7 @@ class LoreEngine:
                 persona_text=self.persona_text,
             ),
             kb_concept_count=toolkit.concept_count,
+            concepts=toolkit.concepts,
         )
         display = DeepDisplaySession(post_per_step=self.deep_post_per_step, debug=debug_enabled)
         delivered = False
@@ -1208,6 +1237,10 @@ class LoreEngine:
             "progress_delivered": delivered,
             "slot_erased": None,
             "latency_s": round(time.perf_counter() - t0, 3),
+            "wait_switch": dict(getattr(result, "wait_switch", None) or {}),
+            "broker_conflicts": list(getattr(result, "broker_conflicts", None) or []),
+            "needs_reaudit_ids": list(getattr(result, "needs_reaudit_ids", None) or []),
+            "domain_conflict_ids": list(getattr(result, "domain_conflict_ids", None) or []),
         }
 
     def _run_map_unlocked(self, query: str, *, map_limit: int | None = 10) -> dict[str, Any]:
@@ -1589,10 +1622,165 @@ class LoreEngine:
                 with open(self.slot_lock_file, "a+", encoding="utf-8") as lock_fh:
                     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
                     try:
-                        return self._handle_query_locked(cleaned, author, author_id, channel_id, mentioned)
+                        res = self._handle_query_locked(cleaned, author, author_id, channel_id, mentioned)
                     finally:
                         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-            return self._handle_query_locked(cleaned, author, author_id, channel_id, mentioned)
+            else:
+                res = self._handle_query_locked(cleaned, author, author_id, channel_id, mentioned)
+        if res.get("_escalate_thinking"):
+            return self._handle_wait_switch_escalation(
+                cleaned,
+                topic=str(res.get("topic") or ""),
+                ws_info=dict(res.get("wait_switch") or {}),
+                t0=float(res.get("t0") or time.perf_counter()),
+                author=author,
+                author_id=author_id,
+                channel_id=channel_id,
+                on_progress=on_progress,
+            )
+        return res
+
+    def record_failure(self, *, query: str, got: str, expected: str, cause: str) -> dict[str, Any]:
+        """Append one minimal failure record to ``self.failures_file``."""
+        if self.failures_file is None:
+            raise ValueError("LORE_FAILURES_FILE is not configured")
+        mods = _load_knowledge_shelf_package()
+        failures_mod = mods["knowledge_shelf.failures"]
+        return failures_mod.record_failure(
+            self.failures_file,
+            query=query,
+            got=got,
+            expected=expected,
+            cause=cause,
+        )
+
+    def _evaluate_shelf_wait_switch(
+        self,
+        content: str,
+        topic: str,
+        item: dict[str, Any],
+        sres: dict[str, Any],
+    ) -> dict[str, Any]:
+        mods = _load_knowledge_shelf_package()
+        ws_mod = mods["knowledge_shelf.wait_switch"]
+        retrieved_items: list[dict[str, Any]] = []
+        cog_flags = item.get("cognitive_flags") if isinstance(item.get("cognitive_flags"), dict) else {}
+        if (
+            bool(item.get("needs_reaudit"))
+            or bool(item.get("flag_domain_conflict"))
+            or bool(cog_flags.get("needs_reaudit"))
+            or bool(cog_flags.get("flag_domain_conflict"))
+        ):
+            retrieved_items.append(
+                {
+                    "concept_id": str(topic),
+                    "needs_reaudit": bool(item.get("needs_reaudit") or cog_flags.get("needs_reaudit")),
+                    "flag_domain_conflict": bool(item.get("flag_domain_conflict") or cog_flags.get("flag_domain_conflict")),
+                }
+            )
+        for key in ("concepts", "included_concepts"):
+            embedded = item.get(key)
+            if isinstance(embedded, list):
+                for entry in embedded:
+                    if isinstance(entry, dict):
+                        retrieved_items.append(entry)
+        if self.deep_kb_roots:
+            # Do not acquire _deep_lock while _lock is held (avoids AB-BA inversion when deep_llama_slot == 0).
+            try:
+                toolkits = self._ensure_deep_toolkits()
+            except Exception as exc:
+                logger.warning("Failed to load deep toolkits during Wait Switch check: %s", exc)
+                toolkits = {}
+            raw_cids = item.get("concept_ids")
+            explicit_cids = [str(c) for c in raw_cids if c] if isinstance(raw_cids, list) else []
+            for tk in toolkits.values():
+                if explicit_cids:
+                    for cid in explicit_cids:
+                        concept = tk.concepts.get(cid)
+                        if isinstance(concept, dict):
+                            retrieved_items.append(concept)
+                else:
+                    try:
+                        ranked, _ = tk._search.rank_bm25(tk.bm25_index, content)
+                    except Exception:
+                        ranked = []
+                    for cid, _score, _matched in ranked[:3]:
+                        concept = tk.concepts.get(cid)
+                        if isinstance(concept, dict):
+                            retrieved_items.append(concept)
+        stale = False
+        if self.expected_kb_version is not None or self.shelf_ttl_sec is not None:
+            stale = bool(
+                ws_mod.is_shelf_stale(
+                    item,
+                    expected_kb_version=self.expected_kb_version,
+                    ttl_sec=self.shelf_ttl_sec,
+                )
+            )
+        ws_res = ws_mod.evaluate_wait_switch(
+            ws_mod.WaitSwitchInput(
+                query=content,
+                retrieved_items=retrieved_items,
+                shelf_version_stale=stale,
+            )
+        )
+        return ws_mod.apply_wait_switch_to_route(sres, ws_res)
+
+    def _handle_wait_switch_escalation(
+        self,
+        query: str,
+        *,
+        topic: str,
+        ws_info: dict[str, Any],
+        t0: float,
+        author: str,
+        author_id: int,
+        channel_id: int,
+        on_progress: Callable[[dict[str, str]], None] | None,
+    ) -> dict[str, Any]:
+        reasons = [str(r) for r in (ws_info.get("reasons") or []) if r]
+        reasons_txt = ", ".join(reasons) if reasons else "policy"
+        if self.deep_kb_roots:
+            deep_res = self._handle_deep_query(
+                query,
+                author=author,
+                author_id=author_id,
+                channel_id=channel_id,
+                debug_override=False,
+                show_all=False,
+                on_progress=on_progress,
+            )
+            deep_res["escalated_from"] = "shelf"
+            deep_res["escalated_topic"] = topic or None
+            deep_res["bypass_reflex"] = True
+            deep_res["wait_switch"] = ws_info
+            if deep_res.get("mode") == "deep_graph_map" and deep_res.get("stop_reason") != "below_threshold":
+                banner = f"⚡ Wait Switch ({reasons_txt}) により一次根拠・熟考経路へ切り替えました"
+                reply_body = str(deep_res.get("reply") or "").strip()
+                combined = f"{banner}\n\n{reply_body}" if reply_body else banner
+                mods = _load_react_agent_package()
+                gm_mod = mods["react_agent.graph_map"]
+                deep_res["reply"] = combined
+                deep_res["reply_chunks"] = gm_mod.split_card_messages(combined, max_chars=1900, max_messages=3)
+            return deep_res
+
+        banner = (
+            f"⚡ Wait Switch ({reasons_txt}) により Compiled Shelf の即時応答を停止しました。"
+            "一次根拠・熟考経路（LORE_DEEP_KB_ROOT）が未設定のため、未検証または古い可能性があるスナップショットでは回答しません。"
+        )
+        return {
+            "mode": "thinking_required",
+            "topic": topic or None,
+            "escalated_from": "shelf",
+            "escalated_topic": topic or None,
+            "bypass_reflex": True,
+            "wait_switch": ws_info,
+            "reply": banner,
+            "reply_chunks": split_discord_message(banner, limit=1900),
+            "citations": [],
+            "slot_erased": None,
+            "latency_s": round(time.perf_counter() - t0, 3),
+        }
 
     def _handle_query_locked(
         self,
@@ -1639,6 +1827,22 @@ class LoreEngine:
 
         if route == "delegate" and topic is not None and topic in self.items_by_topic:
             item = self.items_by_topic[topic]
+            ws_info: dict[str, Any] = {"should_wait": False, "mode": "reflex", "reasons": []}
+            if self.wait_switch_enabled:
+                routed = self._evaluate_shelf_wait_switch(content, topic, item, sres)
+                ws_info = dict(routed.get("wait_switch") or ws_info)
+                if ws_info.get("should_wait"):
+                    logger.info(
+                        "Wait Switch escalating shelf turn: topic=%s reasons=%s",
+                        topic,
+                        ws_info.get("reasons"),
+                    )
+                    return {
+                        "_escalate_thinking": True,
+                        "topic": topic,
+                        "wait_switch": ws_info,
+                        "t0": t0,
+                    }
             if self.direct_llama_url and self.direct_snapshot_dir is not None:
                 lib = ask_librarian_direct(
                     item,
@@ -1653,6 +1857,8 @@ class LoreEngine:
                     dedicated_slot=self.shelf_dedicated_slot,
                     max_tokens=self.max_tokens,
                     timeout=self.timeout_seconds,
+                    expected_kb_version=self.expected_kb_version,
+                    ttl_sec=self.shelf_ttl_sec,
                 )
             else:
                 lib = ask_librarian_standalone(
@@ -1690,6 +1896,7 @@ class LoreEngine:
                 "slot_erased": lib.get("slot_erased"),
                 "temp_snap_deleted": lib.get("temp_snap_deleted"),
                 "latency_s": round(time.perf_counter() - t0, 3),
+                "wait_switch": ws_info,
             }
 
         if is_greeting(content):

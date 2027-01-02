@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from ._kb_loader import load_knowledge_shelf_modules
+from ._kb_loader import load_cognitive_circuit_modules, load_knowledge_shelf_modules
 from .events import StepEvent
 from .llm import LLMClient, LLMResponse, build_react_step_response_format
 from .tools import ToolRegistry, ToolResult
@@ -97,6 +97,11 @@ class AgentRunResult:
     total_steps: int
     total_ms: float
     events: list[StepEvent] = field(default_factory=list)
+    wait_switch: dict[str, Any] = field(default_factory=dict)
+    broker_context: str = ""
+    broker_conflicts: list[dict[str, Any]] = field(default_factory=list)
+    needs_reaudit_ids: list[str] = field(default_factory=list)
+    domain_conflict_ids: list[str] = field(default_factory=list)
 
 
 def _strip_code_fence(text: str) -> str:
@@ -370,13 +375,74 @@ class ReactAgent:
         config: AgentConfig | None = None,
         *,
         kb_concept_count: int = 0,
+        concepts: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         self.llm = llm
         self.registry = registry
         self.config = config or AgentConfig()
         self.kb_concept_count = kb_concept_count
+        self._concepts = concepts
         _okf, search_mod, _select = load_knowledge_shelf_modules()
         self._extract_concept_ids = search_mod.extract_concept_ids
+        self._wait_switch, self._broker, self._failures = load_cognitive_circuit_modules()
+
+    def _evaluate_cognitive_state(
+        self,
+        question: str,
+        visited_concepts: list[str],
+        extra_items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        broker_context = ""
+        broker_conflicts: list[dict[str, Any]] = []
+        needs_reaudit_ids: set[str] = set()
+        domain_conflict_ids: set[str] = set()
+        retrieved_items: list[dict[str, Any]] = list(extra_items)
+
+        for entry in extra_items:
+            cid = str(entry.get("concept_id") or "").strip()
+            if cid and bool(entry.get("needs_reaudit")):
+                needs_reaudit_ids.add(cid)
+            if cid and bool(entry.get("flag_domain_conflict")):
+                domain_conflict_ids.add(cid)
+
+        if self._concepts and visited_concepts:
+            mem_items = self._broker.memory_items_from_okf_concepts(self._concepts, visited_concepts)
+            ordered = self._broker.order_for_presentation(mem_items)
+            broker_context = self._broker.format_broker_context(ordered)
+            broker_conflicts = [c for c in self._broker.detect_subject_conflicts(ordered) if c["kind"] == "conflict"]
+            for it in ordered:
+                if it.needs_reaudit:
+                    needs_reaudit_ids.add(it.item_id)
+                if it.flag_domain_conflict:
+                    domain_conflict_ids.add(it.item_id)
+                retrieved_items.append(
+                    {
+                        "concept_id": it.item_id,
+                        "subject": it.subject,
+                        "value": it.value,
+                        "needs_reaudit": it.needs_reaudit,
+                        "flag_domain_conflict": it.flag_domain_conflict,
+                        "source_layer": it.source_layer,
+                    }
+                )
+
+        ws_res = self._wait_switch.evaluate_wait_switch(
+            self._wait_switch.WaitSwitchInput(
+                query=question,
+                retrieved_items=retrieved_items,
+            )
+        )
+        return {
+            "wait_switch": {
+                "should_wait": ws_res.should_wait,
+                "mode": ws_res.mode,
+                "reasons": list(ws_res.reasons),
+            },
+            "broker_context": broker_context,
+            "broker_conflicts": broker_conflicts,
+            "needs_reaudit_ids": sorted(needs_reaudit_ids),
+            "domain_conflict_ids": sorted(domain_conflict_ids),
+        }
 
     def _effective_step_max_tokens(self) -> int:
         if getattr(self.llm, "enable_thinking", False):
@@ -422,8 +488,11 @@ class ReactAgent:
         scratchpad: list[dict[str, Any]],
         stop_reason: str,
         conversation: list[dict[str, Any]] | None = None,
+        *,
+        broker_context: str = "",
     ) -> str:
         final_max_tokens = self._effective_final_max_tokens()
+        broker_block = f"### 権威順・時系列順の根拠（MemoryBroker）\n{broker_context.strip()}\n\n" if broker_context.strip() else ""
         if conversation and len(conversation) >= 2:
             # Append onto the existing prefix so slot-1 KV cache is reused for synthesis.
             synth_messages = [
@@ -432,6 +501,7 @@ class ReactAgent:
                     "role": "user",
                     "content": (
                         f"調査は打ち切り（理由: {stop_reason}）になりました。\n"
+                        f"{broker_block}"
                         f"{SYNTHESIS_SYSTEM_INSTRUCTIONS}\n\n"
                         "JSON 形式ではなく、通常の日本語テキストで最終回答のみを出力してください。"
                     ),
@@ -450,6 +520,7 @@ class ReactAgent:
             user_msg = (
                 f"質問: {question}\n"
                 f"打ち切り理由: {stop_reason}\n\n"
+                f"{broker_block}"
                 f"### これまでに収集した観測結果\n{compact_text}\n\n"
                 "上記の観測結果のみを根拠に、質問への最終回答を日本語でまとめてください。"
             )
@@ -568,6 +639,7 @@ class ReactAgent:
         scratchpad: list[dict[str, Any]] = []
         seen_calls: set[tuple[str, str]] = set()
         visited_concepts: list[str] = []
+        observed_flag_items: list[dict[str, Any]] = []
         relation_checked = False
         steps_executed = 0
         stop_reason = "max_steps_reached"
@@ -820,6 +892,24 @@ class ReactAgent:
                 truncated = True
 
             _record_visited(visited_concepts, tool_res.meta)
+            prov_meta = tool_res.meta.get("provenance")
+            if isinstance(prov_meta, Mapping):
+                prov_cid = str(prov_meta.get("concept_id") or tool_res.meta.get("concept_id") or "").strip()
+                if prov_cid and (bool(prov_meta.get("needs_reaudit")) or bool(prov_meta.get("flag_domain_conflict"))):
+                    observed_flag_items.append(
+                        {
+                            "concept_id": prov_cid,
+                            "needs_reaudit": bool(prov_meta.get("needs_reaudit")),
+                            "flag_domain_conflict": bool(prov_meta.get("flag_domain_conflict")),
+                        }
+                    )
+            for flagged_cid in tool_res.meta.get("needs_reaudit_ids") or ():
+                if flagged_cid:
+                    observed_flag_items.append({"concept_id": str(flagged_cid), "needs_reaudit": True})
+            for conflict_cid in tool_res.meta.get("conflict_ids") or ():
+                if conflict_cid:
+                    observed_flag_items.append({"concept_id": str(conflict_cid), "flag_domain_conflict": True})
+
             if action in ("follow_links", "expand_links", "evidence_context") or (
                 action == "get_concept" and tool_res.meta.get("mode") == "full"
             ):
@@ -861,8 +951,15 @@ class ReactAgent:
                 }
             )
 
+        cog = self._evaluate_cognitive_state(question, visited_concepts, observed_flag_items)
         if final_answer_text is None:
-            final_answer_text = self._synthesize_final_answer(question, scratchpad, stop_reason, conversation=conversation)
+            final_answer_text = self._synthesize_final_answer(
+                question,
+                scratchpad,
+                stop_reason,
+                conversation=conversation,
+                broker_context=cog["broker_context"],
+            )
 
         citations = self._extract_citations(final_answer_text, visited_concepts)
         total_ms = (time.perf_counter() - t_start) * 1000.0
@@ -877,6 +974,11 @@ class ReactAgent:
                 "stop_reason": stop_reason,
                 "total_steps": steps_executed,
                 "total_ms": round(total_ms, 2),
+                "wait_switch": cog["wait_switch"],
+                "broker_context": cog["broker_context"],
+                "broker_conflicts": cog["broker_conflicts"],
+                "needs_reaudit_ids": cog["needs_reaudit_ids"],
+                "domain_conflict_ids": cog["domain_conflict_ids"],
             },
         )
 
@@ -906,4 +1008,9 @@ class ReactAgent:
             total_steps=int(data.get("total_steps") or 0),
             total_ms=float(data.get("total_ms") or 0.0),
             events=events,
+            wait_switch=dict(data.get("wait_switch") or {}),
+            broker_context=str(data.get("broker_context") or ""),
+            broker_conflicts=list(data.get("broker_conflicts") or []),
+            needs_reaudit_ids=list(data.get("needs_reaudit_ids") or []),
+            domain_conflict_ids=list(data.get("domain_conflict_ids") or []),
         )

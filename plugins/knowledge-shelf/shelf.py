@@ -16,12 +16,14 @@ import dataclasses
 import datetime
 import errno
 import hashlib
+import importlib.util
 import json
 import logging
 import os
 import pathlib
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -40,6 +42,24 @@ from .bake import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _load_wait_switch_module() -> Any:
+    """Lazy-load sibling ``wait_switch.py`` without breaking standalone importlib loaders."""
+    pkg_name = __package__ or "knowledge_shelf"
+    mod_name = f"{pkg_name}.wait_switch"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    mod_path = pathlib.Path(__file__).resolve().parent / "wait_switch.py"
+    spec = importlib.util.spec_from_file_location(mod_name, str(mod_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load module {mod_name} from {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
 
 JUDGE_MARKER = "<<<JUDGE>>>"
 StagingMode = Literal["auto", "direct", "persistent", "ephemeral"]
@@ -502,6 +522,9 @@ def restore_and_query(
     staging_mode: StagingMode = "auto",
     erase_after: bool = True,
     skip_restore_if_loaded: bool = False,
+    expected_kb_version: str | None = None,
+    ttl_sec: float | None = None,
+    now_epoch: float | None = None,
 ) -> dict[str, Any]:
     """Stage snapshot into ``snapshot_dir``, restore into ``slot``, query, and optionally erase/cleanup."""
     if skip_restore_if_loaded and erase_after:
@@ -514,6 +537,16 @@ def restore_and_query(
 
     if not verify_snapshot_hash(snap_src, item.get("snapshot_sha256")):
         raise ValueError(f"Snapshot SHA-256 mismatch for topic '{topic}': {snap_src}")
+
+    if expected_kb_version is not None or ttl_sec is not None:
+        ws_mod = _load_wait_switch_module()
+        if ws_mod.is_shelf_stale(
+            item,
+            expected_kb_version=expected_kb_version,
+            ttl_sec=ttl_sec,
+            now_epoch=now_epoch,
+        ):
+            raise ValueError(f"Compiled shelf snapshot for topic '{topic}' is stale (kb_version mismatch or TTL expired)")
 
     excerpt_text = excerpt_path.read_text(encoding="utf-8").strip()
     sys_prompt = build_system_prompt(persona_text, contract_text, topic, excerpt_text)

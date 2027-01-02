@@ -25,8 +25,27 @@ import re
 import sys
 import time
 import unicodedata
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+
+def _load_wait_switch_module() -> Any:
+    """Lazy-load sibling ``wait_switch.py`` without breaking standalone importlib loaders."""
+    pkg_name = __package__ or "knowledge_shelf"
+    mod_name = f"{pkg_name}.wait_switch"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    mod_path = Path(__file__).resolve().parent / "wait_switch.py"
+    spec = importlib.util.spec_from_file_location(mod_name, str(mod_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load module {mod_name} from {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
 
 DEFAULT_BM25_K1 = 1.5
 DEFAULT_BM25_B = 0.75
@@ -626,6 +645,13 @@ def score_utterance(
     bm25_min: float = BM25_MIN_FOR_GATE,
     emb_override: float = EMB_HIGH_OVERRIDE,
     rrf_top_k: int = 20,
+    wait_switch_enabled: bool = False,
+    manifest_items_by_topic: Mapping[str, Mapping[str, Any]] | None = None,
+    kb_concepts: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
+    expected_kb_version: str | None = None,
+    shelf_ttl_sec: float | None = None,
+    is_irreversible_action: bool = False,
+    now_epoch: float | None = None,
 ) -> dict[str, Any]:
     """Score a single utterance across one or more indexed KBs and return routing decision."""
     t0 = time.perf_counter()
@@ -667,4 +693,43 @@ def score_utterance(
     decision["utterance"] = utterance
     decision["q_tokens"] = q_tokens_all
     decision["score_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    if wait_switch_enabled:
+        ws_mod = _load_wait_switch_module()
+        retrieved_items: list[Mapping[str, Any]] = []
+        selected_topic = decision.get("selected_topic")
+        selected_kb = decision.get("selected_kb") or default_kb
+        manifest_item = manifest_items_by_topic.get(selected_topic) if (manifest_items_by_topic and selected_topic) else None
+        if selected_topic:
+            if manifest_item is not None:
+                retrieved_items.append(manifest_item)
+            if kb_concepts is not None:
+                concept_map = kb_concepts.get(selected_kb, {})
+                for strand in strands:
+                    if str(strand.get("topic")) == selected_topic and str(strand.get("kb") or default_kb) == selected_kb:
+                        for cid in strand.get("concept_ids", []):
+                            cdict = concept_map.get(cid)
+                            if isinstance(cdict, Mapping):
+                                retrieved_items.append(cdict)
+                        break
+
+        shelf_stale = False
+        if manifest_item is not None and (expected_kb_version is not None or shelf_ttl_sec is not None):
+            shelf_stale = ws_mod.is_shelf_stale(
+                manifest_item,
+                expected_kb_version=expected_kb_version,
+                ttl_sec=shelf_ttl_sec,
+                now_epoch=now_epoch,
+            )
+
+        ws_res = ws_mod.evaluate_wait_switch(
+            ws_mod.WaitSwitchInput(
+                query=utterance,
+                retrieved_items=retrieved_items,
+                is_irreversible_action=is_irreversible_action,
+                shelf_version_stale=shelf_stale,
+            )
+        )
+        decision = ws_mod.apply_wait_switch_to_route(decision, ws_res)
+
     return decision

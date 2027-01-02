@@ -243,6 +243,7 @@ def main(argv: list[str] | None = None) -> int:
         registry,
         AgentConfig(**cfg_kwargs),
         kb_concept_count=toolkit.concept_count,
+        concepts=toolkit.concepts,
     )
     renderer = ConsoleEventRenderer(debug=args.debug)
 

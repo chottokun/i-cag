@@ -8,6 +8,7 @@ Separates control-rule maintenance from runtime knowledge updates:
 
 from __future__ import annotations
 
+import argparse
 import collections
 import json
 import os
@@ -127,3 +128,71 @@ def mark_failures_promoted(
         Path(tmp_name).unlink(missing_ok=True)
         raise
     return marked
+
+
+def _parse_indices(raw_items: Sequence[str]) -> list[int]:
+    indices: list[int] = []
+    for raw in raw_items:
+        for part in str(raw).split(","):
+            tok = part.strip()
+            if not tok:
+                continue
+            indices.append(int(tok))
+    return indices
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the operator CLI parser for ``failures.jsonl``."""
+    parser = argparse.ArgumentParser(
+        description="Append-only failures.jsonl logger and read-only triage helper (never edits control rules).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_rec = sub.add_parser("record", help="Append one failure record")
+    p_rec.add_argument("--file", required=True, help="Path to failures.jsonl")
+    p_rec.add_argument("--query", required=True, help="Original query text")
+    p_rec.add_argument("--got", required=True, help="Observed output or route")
+    p_rec.add_argument("--expected", required=True, help="Expected output or route")
+    p_rec.add_argument("--cause", required=True, choices=list(VALID_CAUSES), help="Failure cause category")
+
+    p_tri = sub.add_parser("triage", help="Group recorded failures 1-to-1 by owning layer")
+    p_tri.add_argument("--file", required=True, help="Path to failures.jsonl")
+    p_tri.add_argument("--include-promoted", action="store_true", help="Include already-promoted entries")
+    p_tri.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_pro = sub.add_parser("promote", help="Mark 0-based JSONL line indices as promoted=true")
+    p_pro.add_argument("--file", required=True, help="Path to failures.jsonl")
+    p_pro.add_argument("--indices", action="append", required=True, help="0-based indices (repeatable or comma-separated)")
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the ``failures.jsonl`` operator CLI."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "record":
+        rec = record_failure(args.file, query=args.query, got=args.got, expected=args.expected, cause=args.cause)
+        print(json.dumps(rec, ensure_ascii=False))
+        return 0
+    if args.command == "triage":
+        records = load_failures(args.file, include_promoted=bool(args.include_promoted))
+        grouped = triage_failures(records)
+        if args.json:
+            print(json.dumps(grouped, ensure_ascii=False, indent=2))
+        else:
+            for layer in sorted(grouped):
+                print(f"[{layer}] ({len(grouped[layer])})")
+                for item in grouped[layer]:
+                    print(f"  - ({item['cause']}) {item['query']} | got={item['got']} expected={item['expected']}")
+        return 0
+    if args.command == "promote":
+        indices = _parse_indices(args.indices)
+        marked = mark_failures_promoted(args.file, indices)
+        print(json.dumps({"marked": marked, "indices": indices}, ensure_ascii=False))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

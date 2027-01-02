@@ -6,12 +6,12 @@ import collections
 import importlib.util
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ._kb_loader import load_knowledge_shelf_modules
+from ._kb_loader import load_cognitive_circuit_modules, load_knowledge_shelf_modules
 
 
 def _load_evidence_context_module() -> Any:
@@ -243,12 +243,22 @@ class OkfKbToolkit:
 
         lines = [f"検索クエリ '{cleaned}' の上位 {len(score_rows)} 件（mode={ranking_mode}）:"]
         hit_ids: list[str] = []
+        needs_reaudit_ids: list[str] = []
+        conflict_ids: list[str] = []
         for rank, (cid, score, matched) in enumerate(score_rows, start=1):
             concept = self.concepts[cid]
             hit_ids.append(cid)
+            badges: list[str] = []
+            if bool(concept.get("needs_reaudit")):
+                needs_reaudit_ids.append(cid)
+                badges.append("[NEEDS_REAUDIT]")
+            if bool(concept.get("flag_domain_conflict")):
+                conflict_ids.append(cid)
+                badges.append("[DOMAIN_CONFLICT]")
+            badge_txt = f" {' '.join(badges)}" if badges else ""
             summary_line = self._one_sentence_summary(concept)
             matched_txt = f" / 一致語: {', '.join(matched)}" if matched else ""
-            lines.append(f"{rank}. {concept['title']} ({cid}) [score={score:.4f}{matched_txt}]")
+            lines.append(f"{rank}. {concept['title']} ({cid}) [score={score:.4f}{matched_txt}]{badge_txt}")
             if summary_line:
                 lines.append(f"   {summary_line}")
 
@@ -260,6 +270,8 @@ class OkfKbToolkit:
                 "hit_count": len(hit_ids),
                 "mode": ranking_mode,
                 "q_tokens": q_tokens,
+                "needs_reaudit_ids": needs_reaudit_ids,
+                "conflict_ids": conflict_ids,
             },
         )
 
@@ -269,6 +281,21 @@ class OkfKbToolkit:
             return []
         ranked, _ = self._search.rank_bm25(self.bm25_index, query)
         return [cid for cid, _, _ in ranked[:limit]]
+
+    def build_broker_context(self, concept_ids: Sequence[str] | None = None) -> dict[str, Any]:
+        """Order concepts by epistemic authority + chronology and surface conflicts/flags."""
+        _ws_mod, broker_mod, _fail_mod = load_cognitive_circuit_modules()
+        items = broker_mod.memory_items_from_okf_concepts(self.concepts, concept_ids)
+        ordered = broker_mod.order_for_presentation(items)
+        conflicts = broker_mod.detect_subject_conflicts(ordered)
+        formatted = broker_mod.format_broker_context(ordered)
+        return {
+            "ordered_ids": [it.item_id for it in ordered],
+            "conflicts": conflicts,
+            "needs_reaudit_ids": sorted({it.item_id for it in ordered if it.needs_reaudit}),
+            "domain_conflict_ids": sorted({it.item_id for it in ordered if it.flag_domain_conflict}),
+            "formatted": formatted,
+        }
 
     def get_evidence_index(self) -> Any:
         """Return lazily constructed EvidenceContextIndex for this toolkit."""
@@ -300,6 +327,8 @@ class OkfKbToolkit:
             "source_ids": [s.source_id for s in prov.sources],
             "explicit_relations_count": len(ev_res.explicit_relations) + ev_res.omitted_explicit,
             "stub_count": len(ev_res.stub_references),
+            "needs_reaudit": bool(prov.needs_reaudit),
+            "flag_domain_conflict": bool(prov.flag_domain_conflict),
         }
 
     def evidence_context(

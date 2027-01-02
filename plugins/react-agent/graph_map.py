@@ -117,6 +117,7 @@ class GraphMapResult:
     top_seed_coverage: float = 0.0
     below_threshold: bool = False
     evidence_summary: dict[str, Any] = field(default_factory=dict)
+    broker_context: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the graph map result to a JSON-compatible dictionary."""
@@ -183,6 +184,7 @@ class GraphMapResult:
             "citations": self.citations,
             "narration": self.narration,
             "evidence_summary": self.evidence_summary,
+            "broker_context": self.broker_context,
         }
 
 
@@ -734,6 +736,8 @@ def _summarize_evidence_results(evidence_results: Sequence[Any] | None) -> dict[
         for w in getattr(r, "rule_warnings", ()):
             if w not in warnings:
                 warnings.append(w)
+    reaudit_ids = sorted({r.concept_id for r in found_res if bool(getattr(r.provenance, "needs_reaudit", False))})
+    conflict_ids = sorted({r.concept_id for r in found_res if bool(getattr(r.provenance, "flag_domain_conflict", False))})
     return {
         "center_count": len(found_res),
         "sources_total": total_sources,
@@ -743,6 +747,8 @@ def _summarize_evidence_results(evidence_results: Sequence[Any] | None) -> dict[
         "recorded_dates": recorded_dates,
         "event_dates": event_dates,
         "rule_warnings": warnings,
+        "needs_reaudit_ids": reaudit_ids,
+        "domain_conflict_ids": conflict_ids,
     }
 
 
@@ -756,6 +762,14 @@ def _format_relation_card_evidence_lines(
     found_res = [r for r in evidence_results if getattr(r, "found", False) and getattr(r, "provenance", None) is not None]
     if not found_res:
         return []
+    summary = _summarize_evidence_results(found_res)
+    flag_parts: list[str] = []
+    if summary.get("needs_reaudit_ids"):
+        flag_parts.append(f"NEEDS_REAUDIT: {', '.join(summary['needs_reaudit_ids'])}")
+    if summary.get("domain_conflict_ids"):
+        flag_parts.append(f"DOMAIN_CONFLICT: {', '.join(summary['domain_conflict_ids'])}")
+    flag_line = f"⚠ 状態フラグ: {' / '.join(flag_parts)}" if flag_parts else ""
+
     combined: list[Any] = []
     for r in found_res:
         combined.extend(r.explicit_relations)
@@ -763,6 +777,8 @@ def _format_relation_card_evidence_lines(
     if combined:
         shown = combined[:max_items]
         lines = ["", "**🧭 明示・推論関係（frontmatter）**"]
+        if flag_line:
+            lines.append(flag_line)
         for rel in shown:
             if rel.origin == "inferred":
                 label = "推論"
@@ -776,13 +792,15 @@ def _format_relation_card_evidence_lines(
             lines.append(f"（ほか {rem} 件）")
         return lines
 
-    summary = _summarize_evidence_results(found_res)
     rec_txt = summary["recorded_dates"][-1] if summary.get("recorded_dates") else "不明"
     ev_txt = ", ".join(summary["event_dates"]) if summary.get("event_dates") else "不明"
-    return [
+    out = [
         "",
         f"🗂️ 根拠メタ: 中心 {summary['center_count']} 概念（記録日 {rec_txt} / 出来事時刻: {ev_txt} / 出典計 {summary['sources_total']} 件）",
     ]
+    if flag_line:
+        out.append(flag_line)
+    return out
 
 
 def format_relation_map_card(
@@ -1070,6 +1088,7 @@ def format_full_markdown_with_mermaid(
     strand_counts: tuple[tuple[str, int], ...],
     elapsed_ms: float,
     evidence_results: Sequence[Any] | None = None,
+    broker_context: str = "",
 ) -> str:
     """Format the complete Markdown attachment report including a Mermaid diagram."""
     sections: list[str] = [
@@ -1149,6 +1168,9 @@ def format_full_markdown_with_mermaid(
         )
         if ev_block.strip():
             sections.append("## 根拠・時間軸・関係詳細\n\n" + ev_block)
+
+    if broker_context.strip():
+        sections.append("## 権威順・時系列コンテキスト (MemoryBroker)\n\n" + broker_context.strip())
 
     cit_lines = ["## 参照概念", ", ".join(citations) if citations else "（なし）"]
     sections.append("\n".join(cit_lines))
@@ -1486,6 +1508,32 @@ def _build_graph_map_from_seeds(
                 )
             )
     evidence_summary = _summarize_evidence_results(evidence_results)
+    broker_bundle = toolkit.build_broker_context(citations)
+    evidence_summary["authority_ordered_ids"] = list(broker_bundle["ordered_ids"])
+    evidence_summary["subject_conflicts"] = list(broker_bundle["conflicts"])
+    evidence_summary["needs_reaudit_ids"] = sorted(
+        set(evidence_summary.get("needs_reaudit_ids") or ()) | set(broker_bundle["needs_reaudit_ids"])
+    )
+    evidence_summary["domain_conflict_ids"] = sorted(
+        set(evidence_summary.get("domain_conflict_ids") or ()) | set(broker_bundle["domain_conflict_ids"])
+    )
+    warn_parts: list[str] = []
+    if evidence_summary["needs_reaudit_ids"]:
+        warn_parts.append(f"NEEDS_REAUDIT={len(evidence_summary['needs_reaudit_ids'])}")
+    if evidence_summary["domain_conflict_ids"]:
+        warn_parts.append(f"DOMAIN_CONFLICT={len(evidence_summary['domain_conflict_ids'])}")
+    subject_conflict_count = sum(1 for c in broker_bundle["conflicts"] if c.get("kind") == "conflict")
+    if subject_conflict_count:
+        warn_parts.append(f"CONFLICT={subject_conflict_count}")
+    if warn_parts:
+        warn_line = "⚠️ 要確認: " + " / ".join(warn_parts)
+        candidate_card = f"{compact_card}\n{warn_line}" if compact_card else warn_line
+        if compact_max_chars > 0 and len(candidate_card) > compact_max_chars:
+            keep_len = max(0, compact_max_chars - len(warn_line) - 2)
+            trimmed_card = compact_card[:keep_len].rstrip()
+            compact_card = f"{trimmed_card}…\n{warn_line}" if trimmed_card else warn_line[:compact_max_chars]
+        else:
+            compact_card = candidate_card
 
     relation_card_max_chars = (
         0 if (compact_max_relations is None or compact_max_relations > COMPACT_CARD_MAX_RELATIONS) else compact_max_chars
@@ -1542,6 +1590,7 @@ def _build_graph_map_from_seeds(
         strand_counts=strand_counts,
         elapsed_ms=elapsed_ms,
         evidence_results=evidence_results,
+        broker_context=broker_bundle["formatted"],
     )
 
     return GraphMapResult(
@@ -1575,6 +1624,7 @@ def _build_graph_map_from_seeds(
         top_seed_coverage=top_seed_coverage,
         below_threshold=False,
         evidence_summary=evidence_summary,
+        broker_context=broker_bundle["formatted"],
     )
 
 
