@@ -144,6 +144,10 @@ def decide_sara_action(
     mention_only: bool = True,
     lore_bot_id: int | None = None,
     allowed_bot_ids: tuple[int, ...] | set[int] | frozenset[int] = (),
+    is_thread: bool = False,
+    parent_channel_id: int | None = None,
+    thread_support: bool = False,
+    replied_to_sara: bool = False,
 ) -> SaraAction:
     """
     Pure routing decision for an incoming Discord message.
@@ -153,7 +157,9 @@ def decide_sara_action(
       - "record_lore": append message to channel history as Lore context without replying
       - "reply": send message to the i-cag gateway and reply
     """
-    if channel_id not in allowed_channel_ids:
+    in_allowed_channel = channel_id in allowed_channel_ids
+    in_allowed_thread = bool(thread_support and is_thread and parent_channel_id is not None and parent_channel_id in allowed_channel_ids)
+    if not in_allowed_channel and not in_allowed_thread:
         return "ignore"
 
     if author_id == bot_id:
@@ -168,11 +174,20 @@ def decide_sara_action(
     mentioned_sara = message_mentions_id(content, mention_ids, bot_id)
     mentioned_lore = message_mentions_id(content, mention_ids, lore_bot_id)
 
-    # Stay silent when a message targets Lore unless Sara is also mentioned.
-    if mentioned_lore and not mentioned_sara:
+    # A reply to Sara counts as a mention-equivalent trigger. Callers only set
+    # replied_to_sara when the corresponding opt-in is enabled.
+    triggered = mentioned_sara or replied_to_sara
+
+    # Stay silent when a message targets Lore unless Sara is also addressed.
+    if mentioned_lore and not triggered:
         return "ignore"
 
-    if mention_only and not mentioned_sara:
+    # Inside a supported thread Sara only speaks when addressed, even when
+    # the parent channel would otherwise be always-on.
+    if thread_support and is_thread and not triggered:
+        return "ignore"
+
+    if mention_only and not triggered:
         return "ignore"
 
     return "reply"
@@ -316,6 +331,54 @@ def split_discord_message(text: str, limit: int = 1900) -> list[str]:
     return [text[i : i + limit] for i in range(0, len(text), limit)]
 
 
+async def resolve_referenced_message(message: object) -> object | None:
+    """Resolve a message's reply reference, fetching it when not cached.
+
+    Returns None when there is no reference, it points at another channel,
+    or it cannot be fetched (for example it was deleted).
+    """
+    reference = getattr(message, "reference", None)
+    if reference is None:
+        return None
+    resolved = getattr(reference, "resolved", None)
+    if resolved is not None and hasattr(resolved, "author"):
+        return resolved
+    referenced_id = getattr(reference, "message_id", None)
+    if not referenced_id:
+        return None
+    referenced_channel_id = getattr(reference, "channel_id", None)
+    channel = getattr(message, "channel", None)
+    channel_id = getattr(channel, "id", None)
+    if referenced_channel_id is not None and channel_id is not None and referenced_channel_id != channel_id:
+        return None
+    fetch_message = getattr(channel, "fetch_message", None)
+    if fetch_message is None:
+        return None
+    try:
+        return await fetch_message(referenced_id)
+    except Exception as exc:  # noqa: BLE001 - a missing reference is not fatal
+        logger.warning("Failed to resolve referenced message %s in ch=%s: %s", referenced_id, channel_id, exc)
+        return None
+
+
+async def send_reply_chunks(message: object, text: str, *, use_reply: bool) -> None:
+    """Send a possibly long reply, splitting at Discord's message limit.
+
+    When use_reply is set the first chunk is sent as a reply to the trigger
+    message (without pinging its author); remaining chunks are plain sends.
+    If the reply send fails, that chunk falls back to a plain channel send.
+    """
+    channel = getattr(message, "channel", None)
+    for index, chunk in enumerate(split_discord_message(text)):
+        if use_reply and index == 0:
+            try:
+                await message.reply(chunk, mention_author=False)  # type: ignore[attr-defined]
+                continue
+            except Exception as exc:  # noqa: BLE001 - fall back to a plain send
+                logger.warning("Reply send failed, falling back to channel send: %s", exc)
+        await channel.send(chunk)  # type: ignore[union-attr]
+
+
 def cap_lore_record(text: str, max_chars: int = DEFAULT_LORE_RECORD_MAX_CHARS) -> str:
     """Trim a recorded Lore message so it cannot overflow Sara's context window."""
     cleaned = (text or "").strip()
@@ -365,6 +428,8 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
             "SARA_REQUEST_TIMEOUT_SECONDS",
         ),
         "mention_only": parse_bool_env(source.get("SARA_MENTION_ONLY"), default=True),
+        "thread_support": parse_bool_env(source.get("SARA_THREAD_SUPPORT"), default=False),
+        "reply_trigger": parse_bool_env(source.get("SARA_REPLY_TRIGGER"), default=False),
         "pid_file": source.get("SARA_PID_FILE", default_pid).strip() or default_pid,
         "token_file": token_file,
         "api_key_file": api_key_file,
@@ -587,6 +652,8 @@ def _exec_in_container(cfg: dict[str, object]) -> int:
         "SARA_LORE_RECORD_MAX_CHARS": str(cfg["lore_record_max_chars"]),
         "SARA_REQUEST_TIMEOUT_SECONDS": str(cfg["timeout_seconds"]),
         "SARA_MENTION_ONLY": "1" if cfg["mention_only"] else "0",
+        "SARA_THREAD_SUPPORT": "1" if cfg.get("thread_support") else "0",
+        "SARA_REPLY_TRIGGER": "1" if cfg.get("reply_trigger") else "0",
         "PYTHONUNBUFFERED": "1",
     }
     if api_key:
@@ -636,6 +703,8 @@ def run_bot(cfg: dict[str, object]) -> None:
     lore_record_max_chars: int = int(cfg["lore_record_max_chars"])  # type: ignore[arg-type]
     timeout_seconds: int = int(cfg["timeout_seconds"])  # type: ignore[arg-type]
     mention_only: bool = bool(cfg["mention_only"])
+    thread_support: bool = bool(cfg.get("thread_support", False))
+    reply_trigger: bool = bool(cfg.get("reply_trigger", False))
     pid_file: str = str(cfg["pid_file"])
 
     if not channel_ids:
@@ -739,11 +808,13 @@ def run_bot(cfg: dict[str, object]) -> None:
         else:
             logger.info("Sara bot logged in as %s (ID: %s)", client.user, client.user.id)
         logger.info(
-            "Listening in channels=%s | history_turns=%s | timeout=%ss | mention_only=%s | allowed_bot_ids=%s | lore_bot_id=%s",
+            "Listening in channels=%s | history_turns=%s | timeout=%ss | mention_only=%s | thread_support=%s | reply_trigger=%s | allowed_bot_ids=%s | lore_bot_id=%s",
             list(channel_ids),
             history_turns,
             timeout_seconds,
             mention_only,
+            thread_support,
+            reply_trigger,
             list(allowed_bot_ids),
             lore_bot_id,
         )
@@ -757,9 +828,39 @@ def run_bot(cfg: dict[str, object]) -> None:
             await sess.close()
 
     @client.event
+    async def on_thread_create(thread: discord.Thread) -> None:
+        if not thread_support:
+            return
+        parent_id = getattr(thread, "parent_id", None)
+        if parent_id not in channel_ids:
+            return
+        try:
+            await thread.join()
+            logger.info("Joined thread %s under allowed channel %s", thread.id, parent_id)
+        except Exception as exc:  # noqa: BLE001 - joining is best-effort
+            logger.warning("Failed to join thread %s: %s", getattr(thread, "id", None), exc)
+
+    @client.event
     async def on_message(message: discord.Message) -> None:
         if client.user is None:
             return
+
+        is_thread = isinstance(message.channel, discord.Thread)
+        parent_channel_id = getattr(message.channel, "parent_id", None) if is_thread else None
+        in_scope = message.channel.id in channel_ids or (thread_support and is_thread and parent_channel_id in channel_ids)
+        # Replies to Sara trigger her in normal channels only when opted in;
+        # inside a supported thread a reply always counts as addressing her.
+        replied_to_sara = False
+        if (
+            in_scope
+            and (reply_trigger or (thread_support and is_thread))
+            and message.author.id != client.user.id
+            and message.author.id != lore_bot_id
+            and (not message.author.bot or message.author.id in allowed_bot_ids)
+            and getattr(message, "reference", None) is not None
+        ):
+            referenced = await resolve_referenced_message(message)
+            replied_to_sara = getattr(getattr(referenced, "author", None), "id", None) == client.user.id
 
         mention_ids = {u.id for u in message.mentions}
         action = decide_sara_action(
@@ -773,6 +874,10 @@ def run_bot(cfg: dict[str, object]) -> None:
             mention_only=mention_only,
             lore_bot_id=lore_bot_id,
             allowed_bot_ids=allowed_bot_ids,
+            is_thread=is_thread,
+            parent_channel_id=parent_channel_id,
+            thread_support=thread_support,
+            replied_to_sara=replied_to_sara,
         )
 
         if action == "ignore":
@@ -782,11 +887,12 @@ def run_bot(cfg: dict[str, object]) -> None:
             lore_raw = message.clean_content if hasattr(message, "clean_content") else message.content
             lore_text = cap_lore_record(lore_raw or "", lore_record_max_chars)
             if lore_text:
-                channel_histories[message.channel.id].append({"role": "user", "content": f"Lore: {lore_text}"})
+                lore_history = channel_histories.setdefault(message.channel.id, deque(maxlen=history_turns * 2))
+                lore_history.append({"role": "user", "content": f"Lore: {lore_text}"})
                 logger.info(
                     "Recorded Lore message in history ch=%s [history_msgs=%s, chars=%s]: %s",
                     message.channel.id,
-                    len(channel_histories[message.channel.id]),
+                    len(lore_history),
                     len(lore_text),
                     lore_text[:40],
                 )
@@ -807,7 +913,7 @@ def run_bot(cfg: dict[str, object]) -> None:
             session = aiohttp.ClientSession()
             http_session_holder["session"] = session
 
-        channel_history = channel_histories[message.channel.id]
+        channel_history = channel_histories.setdefault(message.channel.id, deque(maxlen=history_turns * 2))
         async with message.channel.typing():
             if channel_lock.locked():
                 logger.info(
@@ -848,8 +954,8 @@ def run_bot(cfg: dict[str, object]) -> None:
                 if not reply_text:
                     return
                 try:
-                    for chunk in split_discord_message(reply_text):
-                        await message.channel.send(chunk)
+                    use_reply = replied_to_sara or (thread_support and is_thread)
+                    await send_reply_chunks(message, reply_text, use_reply=use_reply)
                     if not is_error:
                         channel_history.append({"role": "user", "content": f"{author_name}: {content}"})
                         channel_history.append({"role": "assistant", "content": reply_text})
