@@ -1227,3 +1227,210 @@ class TestLoreCognitiveCircuitWiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLoreResidentUnification(unittest.TestCase):
+    """Resident-only Lora features ported upstream as opt-in env config."""
+
+    def test_build_thread_context_tail_caps(self) -> None:
+        history = [{"speaker": f"U{i}", "content": "x" * 400} for i in range(10)]
+        ctx = lore_bot.build_thread_context(history)
+        lines = ctx.splitlines()
+        self.assertLessEqual(len(lines), 6)
+        self.assertLessEqual(len(ctx), 1500)
+        self.assertIn("U9", ctx)
+        self.assertEqual(lore_bot.build_thread_context(None), "")
+        self.assertEqual(lore_bot.build_thread_context([]), "")
+
+    def test_format_question_with_context(self) -> None:
+        self.assertEqual(lore_bot.format_question_with_context("q", ""), "q")
+        out = lore_bot.format_question_with_context("q", "A: hi")
+        self.assertIn("【直近の会話】", out)
+        self.assertTrue(out.endswith("q"))
+
+    def test_qa_log_entry_and_append(self) -> None:
+        entry = lore_bot.build_qa_log_entry(
+            guild_id=1,
+            channel_id=2,
+            thread_id=3,
+            question="q",
+            route="delegate",
+            kb="kb-a",
+            topic="t",
+            hybrid=0.5,
+            citations=["c1"],
+            reply="answer [c1]",
+            latency_s=1.23456,
+            ts="2027-01-02T00:00:00+09:00",
+        )
+        self.assertTrue(entry["answered"])
+        self.assertEqual(entry["latency_s"], 1.235)
+        unknown = lore_bot.build_qa_log_entry(
+            guild_id=None,
+            channel_id=None,
+            thread_id=None,
+            question="q",
+            route="direct",
+            kb=None,
+            topic=None,
+            hybrid=None,
+            citations=["c1"],
+            reply=lore_bot.OUT_OF_KNOWLEDGE_REPLY,
+            latency_s=0.1,
+        )
+        self.assertFalse(unknown["answered"])
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "sub" / "qa.jsonl"
+            lore_bot.append_qa_log(entry, path)
+            lore_bot.append_qa_log(entry, None)  # disabled: no-op
+            lines = path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertIn('"route": "delegate"', lines[0])
+
+    def test_should_lore_respond_reply_and_thread(self) -> None:
+        base = dict(author_id=10, author_is_bot=False, bot_id=99, channel_id=5, content="hi", mention_ids=set())
+        self.assertFalse(lore_bot.should_lore_respond(**base))
+        self.assertTrue(lore_bot.should_lore_respond(**base, replied_to_bot=True))
+        self.assertTrue(lore_bot.should_lore_respond(**base, in_lore_thread=True))
+        bot_base = dict(base, author_is_bot=True)
+        self.assertFalse(lore_bot.should_lore_respond(**bot_base, in_lore_thread=True))
+
+    def test_load_config_resident_unification_envs(self) -> None:
+        cfg = lore_bot.load_config(
+            {
+                "LORE_EXTRA_MANIFEST_PATHS": os.pathsep.join(["/opt/example/a/manifest.json", "/opt/example/b/manifest.json"]),
+                "LORE_KB_SPECS_FILE": "/opt/example/kb_specs.json",
+                "LORE_EXTRACT_PY": "/opt/example/extract.py",
+                "LORE_EMBED_PYTHON": "/opt/example/venv/bin/python",
+                "LORE_QA_LOG_FILE": "/opt/example/qa.jsonl",
+                "LORE_DEEP_LLAMA_CONTAINER": "llama-box",
+                "LORE_DEEP_LLAMA_PORT": "9000",
+            }
+        )
+        self.assertEqual(len(cfg["extra_manifest_paths"]), 2)
+        self.assertEqual(str(cfg["kb_specs_file"]), "/opt/example/kb_specs.json")
+        self.assertEqual(str(cfg["qa_log_file"]), "/opt/example/qa.jsonl")
+        self.assertEqual(cfg["deep_llama_container"], "llama-box")
+        self.assertEqual(cfg["deep_llama_port"], 9000)
+        self.assertFalse(cfg["deep_llama_url_explicit"])
+        cfg2 = lore_bot.load_config({"LORE_DEEP_LLAMA_URL": "http://example:1"})
+        self.assertTrue(cfg2["deep_llama_url_explicit"])
+        self.assertEqual(cfg2["extra_manifest_paths"], [])
+        self.assertIsNone(cfg2["qa_log_file"])
+
+    def test_load_kb_specs_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "specs.json"
+            path.write_text('[{"kb": "kb-a", "kb_dir": "/opt/example/a", "embed_cache": "/opt/example/a.json"}]', encoding="utf-8")
+            specs = lore_bot.load_kb_specs(path)
+            self.assertEqual(specs[0]["kb"], "kb-a")
+            path.write_text('[{"kb": "kb-a"}]', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                lore_bot.load_kb_specs(path)
+            path.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                lore_bot.load_kb_specs(path)
+
+    def test_discover_llama_url_fallback(self) -> None:
+        orig = lore_bot.subprocess.run
+
+        class _Proc:
+            returncode = 1
+            stdout = ""
+            stderr = "nope"
+
+        lore_bot.subprocess.run = lambda *a, **k: _Proc()
+        try:
+            self.assertEqual(lore_bot._discover_llama_url("no-such-box", 8123), "http://127.0.0.1:8123")
+        finally:
+            lore_bot.subprocess.run = orig
+
+    def test_worker_code_compiles_and_has_history_helpers(self) -> None:
+        compile(lore_bot.CONTAINER_WORKER_CODE, "<lore_worker>", "exec")
+        for name in ("fetch_thread_history", "is_lore_participating_thread", "should_trigger", "send_reply"):
+            self.assertIn(f"def {name}", lore_bot.CONTAINER_WORKER_CODE)
+
+    def test_engine_extra_manifest_and_multi_kb_scoring(self) -> None:
+        import json
+        import stat
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            shelf1 = root / "shelf"
+            shelf1.mkdir()
+            shelf2 = root / "shelf2"
+            shelf2.mkdir()
+            item1 = {"topic": "topic-a", "kb": "kb-a", "snapshot_file": "a.bin", "excerpt_file": "a.md"}
+            item2 = {"topic": "topic-b", "kb": "kb-b", "snapshot_file": "b.bin", "excerpt_file": "b.md"}
+            (shelf1 / "manifest.json").write_text(json.dumps({"items": [item1]}), encoding="utf-8")
+            (shelf2 / "manifest.json").write_text(json.dumps({"items": [item2]}), encoding="utf-8")
+            persona = root / "persona.txt"
+            persona.write_text("司書", encoding="utf-8")
+            delegate = root / "delegate.py"
+            delegate.write_text(
+                "ROUTE_SCORE_THRESHOLD = 0.5\nBM25_MIN_FOR_GATE = 1.0\nEMB_HIGH_OVERRIDE = 0.9\n"
+                "def score_utterances(manifest, texts):\n    raise AssertionError('multi-kb path expected')\n"
+                "def extract_concept_ids(text):\n    return []\n",
+                encoding="utf-8",
+            )
+            specs = root / "kb_specs.json"
+            specs.write_text(
+                json.dumps(
+                    [
+                        {"kb": "kb-a", "kb_dir": str(root / "kba"), "embed_cache": str(root / "a.json")},
+                        {"kb": "kb-b", "kb_dir": str(root / "kbb"), "embed_cache": str(root / "b.json")},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            fake_embed = root / "fake_embed.sh"
+            result = {
+                "results": [
+                    {
+                        "route": "direct",
+                        "selected_topic": None,
+                        "selected_kb": None,
+                        "best_kb": "kb-b",
+                        "best_hybrid_score": 0.11,
+                        "best_bm25_max": 0.2,
+                        "best_emb_max": 0.3,
+                        "best_candidate": "topic-b",
+                        "score_ms": 1.0,
+                    }
+                ]
+            }
+            fake_embed.write_text(
+                "#!/bin/sh\ncat > /dev/null\necho '__DELEGATE_JSON__" + json.dumps(result) + "'\n",
+                encoding="utf-8",
+            )
+            fake_embed.chmod(fake_embed.stat().st_mode | stat.S_IEXEC)
+            cfg = lore_bot.load_config(
+                {
+                    "LORE_SHELF_DIR": str(shelf1),
+                    "LORE_DELEGATE_SCRIPT": str(delegate),
+                    "LORE_PERSONA_FILE": str(persona),
+                    "LORE_SLOT_LOCK_FILE": str(root / "slot.lock"),
+                    "LORE_EXTRA_MANIFEST_PATHS": str(shelf2 / "manifest.json"),
+                    "LORE_KB_SPECS_FILE": str(specs),
+                    "LORE_EXTRACT_PY": str(root / "extract.py"),
+                    "LORE_EMBED_PYTHON": str(fake_embed),
+                    "LORE_QA_LOG_FILE": str(root / "qa.jsonl"),
+                    "LORE_WAIT_SWITCH": "0",
+                }
+            )
+            engine = lore_bot.LoreEngine(cfg)
+            self.assertEqual(len(engine.all_items), 2)
+            self.assertEqual(engine.kb_counts, {"kb-a": 1, "kb-b": 1})
+            self.assertEqual(engine.items_by_topic["topic-b"]["_shelf_dir"], str(shelf2))
+            res = engine.handle_query(
+                "知らない質問です",
+                "User",
+                10,
+                5,
+                True,
+                history=[{"speaker": "User", "content": "前の質問"}],
+            )
+            self.assertEqual(res["mode"], "out_of_knowledge")
+            self.assertEqual(res["route"], "direct")
+            self.assertEqual(res["kb"], "kb-b")
+            self.assertEqual(res["hybrid"], 0.11)

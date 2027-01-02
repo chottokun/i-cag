@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import datetime
 import fcntl
 import importlib.util
 import json
@@ -67,6 +68,18 @@ DEFAULT_DEEP_MAP_MAX_NODES = 40
 DEFAULT_DEEP_MAP_MAX_EDGES = 60
 DEFAULT_DEEP_MAP_MIN_SCORE = 6.0
 DEFAULT_DEEP_MAP_MIN_COVERAGE = 0.30
+DEFAULT_DEEP_LLAMA_CONTAINER = ""
+DEFAULT_DEEP_LLAMA_PORT = 8086
+THREAD_HISTORY_MAX_MESSAGES = 6
+THREAD_HISTORY_MAX_CHARS = 1500
+UNKNOWN_DECLARED_PATTERNS = (
+    "所蔵資料には記載がございません",
+    "記載がございません",
+    "確認できませんでした",
+    "記載がありません",
+    "確認できません",
+)
+_QA_LOG_LOCK = threading.Lock()
 
 GREETING_PATTERNS = [
     r"^(こんにちは|こんばんは|おはよう|おはようございます|はじめまして|お疲れ様|おつかれさま|よろしく)",
@@ -86,6 +99,145 @@ COMMAND_HELP_FOOTER = (
     "\n\n---\n💡 表示切替（このメッセージへの返信 or キーワード指定）: "
     "`!deep`（上位10・`!deepall`で全件） / `!map`（関係上位10・`!map20`/`!mapall`） / `!concepts`（概念名のみ） / `!help`"
 )
+MULTI_KB_SCORER_SCRIPT = r"""
+import importlib.util
+import json
+import pathlib
+import sys
+import time
+
+PAYLOAD = json.loads(sys.stdin.read())
+EXTRACT_PY = pathlib.Path(PAYLOAD["extract_py"])
+KB_SPECS = PAYLOAD["kb_specs"]
+STRANDS = PAYLOAD["strands"]
+UTTERANCES = PAYLOAD["utterances"]
+SCORE_THRESHOLD = float(PAYLOAD["score_threshold"])
+BM25_MIN = float(PAYLOAD["bm25_min"])
+EMB_OVERRIDE = float(PAYLOAD["emb_override"])
+
+spec = importlib.util.spec_from_file_location("extract_v4", str(EXTRACT_PY))
+extract = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(extract)
+
+t_init0 = time.perf_counter()
+backend = extract.make_embedding_backend()
+ok, reason = backend.available()
+if not ok:
+    raise RuntimeError(f"Embedding backend unavailable: {reason}")
+
+kb_indices = {}
+for ks in KB_SPECS:
+    kb_name = ks["kb"]
+    kb_dir = pathlib.Path(ks["kb_dir"])
+    cache_path = pathlib.Path(ks["embed_cache"])
+    if not kb_dir.exists():
+        continue
+    concepts, _edges = extract.load_kb(kb_dir)
+    bm25_index = extract.build_bm25_index(concepts)
+    doc_ids, doc_vectors, emb_meta = extract.load_or_build_concept_embeddings(
+        concepts, backend, cache_path=cache_path
+    )
+    kb_indices[kb_name] = {
+        "concepts": concepts,
+        "bm25_index": bm25_index,
+        "doc_ids": doc_ids,
+        "doc_vectors": doc_vectors,
+        "emb_cache_hit": emb_meta.get("cache_hit"),
+    }
+
+init_ms = (time.perf_counter() - t_init0) * 1000.0
+strand_concepts = {s["topic"]: set(s["concept_ids"]) for s in STRANDS}
+
+def score_utterance(utt):
+    t0 = time.perf_counter()
+    # Embed utterance once if backend supports fast per-KB dot products, else use extract.rank_embeddings per KB
+    per_kb_scores = {}
+    q_tokens_all = []
+    for kb_name, idx in kb_indices.items():
+        bm25_ranked, q_tokens = extract.rank_bm25(idx["bm25_index"], utt)
+        if not q_tokens_all:
+            q_tokens_all = q_tokens
+        bm25_map = {cid: sc for cid, sc, _ in bm25_ranked}
+        bm25_matched_map = {cid: toks for cid, _, toks in bm25_ranked}
+        emb_ranked, _ = extract.rank_embeddings(idx["doc_ids"], idx["doc_vectors"], backend, utt)
+        emb_map = {cid: sc for cid, sc in emb_ranked}
+        rrf = extract.reciprocal_rank_fusion({
+            "bm25": [cid for cid, _, _ in bm25_ranked[:20]],
+            "embed": [cid for cid, _ in emb_ranked[:20]],
+        })
+        rrf_map = {cid: sc for cid, sc, _ in rrf}
+        per_kb_scores[kb_name] = (bm25_map, bm25_matched_map, emb_map, rrf_map)
+
+    strand_scores = []
+    for s in STRANDS:
+        kb_name = s.get("kb") or (KB_SPECS[0]["kb"] if KB_SPECS else "")
+        if kb_name not in per_kb_scores:
+            continue
+        topic = s["topic"]
+        members = strand_concepts[topic]
+        if not members:
+            continue
+        bm25_map, bm25_matched_map, emb_map, rrf_map = per_kb_scores[kb_name]
+        b_vals = [(bm25_map.get(cid, 0.0), cid) for cid in members]
+        b_vals.sort(key=lambda x: (-x[0], x[1]))
+        bm25_max, bm25_top_cid = b_vals[0]
+
+        e_vals = [(emb_map.get(cid, 0.0), cid) for cid in members]
+        e_vals.sort(key=lambda x: (-x[0], x[1]))
+        emb_max, emb_top_cid = e_vals[0]
+
+        r_vals = [rrf_map.get(cid, 0.0) for cid in members]
+        rrf_max = max(r_vals) if r_vals else 0.0
+
+        bm25_norm = min(1.0, bm25_max / 10.0)
+        emb_norm = max(0.0, min(1.0, (emb_max - 0.70) / 0.25))
+        hybrid = 0.65 * bm25_norm + 0.35 * emb_norm
+
+        strand_scores.append({
+            "kb": kb_name,
+            "topic": topic,
+            "hybrid_score": round(hybrid, 4),
+            "bm25_max": round(bm25_max, 3),
+            "bm25_top_cid": bm25_top_cid if bm25_max > 0 else None,
+            "bm25_matched": bm25_matched_map.get(bm25_top_cid, []) if bm25_max > 0 else [],
+            "emb_max": round(emb_max, 4),
+            "emb_top_cid": emb_top_cid,
+            "rrf_max": round(rrf_max, 5),
+        })
+
+    strand_scores.sort(key=lambda x: (-x["hybrid_score"], -x["bm25_max"], -x["emb_max"], x["topic"]))
+    best = strand_scores[0]
+    gate_lexical = best["bm25_max"] >= BM25_MIN
+    gate_emb = best["emb_max"] >= EMB_OVERRIDE
+    delegate = (gate_lexical or gate_emb) and best["hybrid_score"] >= SCORE_THRESHOLD
+    score_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "utterance": utt,
+        "q_tokens": q_tokens_all,
+        "route": "delegate" if delegate else "sara-direct",
+        "selected_kb": best["kb"] if delegate else None,
+        "selected_topic": best["topic"] if delegate else None,
+        "best_kb": best["kb"],
+        "best_candidate": best["topic"],
+        "best_hybrid_score": best["hybrid_score"],
+        "best_bm25_max": best["bm25_max"],
+        "best_emb_max": best["emb_max"],
+        "gate_lexical_ok": gate_lexical,
+        "gate_emb_override": gate_emb,
+        "score_ms": round(score_ms, 2),
+        "strand_scores": strand_scores,
+    }
+
+out = {
+    "init_ms": round(init_ms, 2),
+    "emb_backend": backend.name,
+    "kbs_loaded": {k: len(v["concepts"]) for k, v in kb_indices.items()},
+    "results": [score_utterance(u) for u in UTTERANCES],
+}
+print("__DELEGATE_JSON__" + json.dumps(out, ensure_ascii=False))
+"""
+
+
 HELP_REPLY = (
     "**📖 Lora コマンド一覧**\n"
     "- `!deep <キーワード>` — 中心概念（全文）・周辺概念 Top 10・分野 Top 10・参照概念 Top 10\n"
@@ -493,6 +645,8 @@ def should_lore_respond(
     mention_ids: set[int] | frozenset[int],
     dedicated_channel_id: int | None = None,
     allowed_bot_ids: frozenset[int] | set[int] = frozenset(),
+    replied_to_bot: bool = False,
+    in_lore_thread: bool = False,
 ) -> bool:
     """
     Pure routing decision for Lore.
@@ -510,7 +664,7 @@ def should_lore_respond(
 
     mentioned = bot_id in mention_ids or f"<@{bot_id}>" in content or f"<@!{bot_id}>" in content
     in_dedicated = dedicated_channel_id is not None and channel_id == dedicated_channel_id
-    return mentioned or in_dedicated
+    return mentioned or in_dedicated or replied_to_bot or (in_lore_thread and not author_is_bot)
 
 
 def split_discord_message(text: str, limit: int = 1900) -> list[str]:
@@ -548,9 +702,17 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
     deep_kb_raw = source.get("LORE_DEEP_KB_ROOT", "").strip() or source.get("REACT_KB_ROOT", "").strip()
     deep_kb_roots = parse_kb_roots_env(deep_kb_roots_raw or deep_kb_raw)
     deep_kb_root = deep_kb_roots[0] if deep_kb_roots else None
-    deep_llama_url = (
-        source.get("LORE_DEEP_LLAMA_URL", "").strip() or source.get("REACT_LLAMA_URL", "").strip() or DEFAULT_DEEP_LLAMA_URL
-    ).rstrip("/")
+    deep_llama_url_explicit = source.get("LORE_DEEP_LLAMA_URL", "").strip() or source.get("REACT_LLAMA_URL", "").strip()
+    deep_llama_url = (deep_llama_url_explicit or DEFAULT_DEEP_LLAMA_URL).rstrip("/")
+    deep_llama_container = source.get("LORE_DEEP_LLAMA_CONTAINER", "").strip() or DEFAULT_DEEP_LLAMA_CONTAINER
+    deep_llama_port = parse_positive_int(source.get("LORE_DEEP_LLAMA_PORT", ""), DEFAULT_DEEP_LLAMA_PORT, "LORE_DEEP_LLAMA_PORT")
+    extra_manifest_paths = [
+        pathlib.Path(part.strip()).expanduser() for part in source.get("LORE_EXTRA_MANIFEST_PATHS", "").split(os.pathsep) if part.strip()
+    ]
+    kb_specs_raw = source.get("LORE_KB_SPECS_FILE", "").strip()
+    extract_raw = source.get("LORE_EXTRACT_PY", "").strip()
+    embed_raw = source.get("LORE_EMBED_PYTHON", "").strip()
+    qa_log_raw = source.get("LORE_QA_LOG_FILE", "").strip()
     deep_slot_raw = source.get("LORE_DEEP_LLAMA_SLOT", "").strip() or source.get("REACT_LLAMA_SLOT", "").strip()
     deep_trace_raw = source.get("LORE_DEEP_TRACE_FILE", "").strip()
     deep_trace_file = pathlib.Path(deep_trace_raw).expanduser() if deep_trace_raw else None
@@ -635,6 +797,14 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
             else None
         ),
         "expected_kb_version": source.get("LORE_EXPECTED_KB_VERSION", "").strip() or None,
+        "deep_llama_url_explicit": bool(deep_llama_url_explicit),
+        "deep_llama_container": deep_llama_container,
+        "deep_llama_port": deep_llama_port,
+        "extra_manifest_paths": extra_manifest_paths,
+        "kb_specs_file": pathlib.Path(kb_specs_raw).expanduser() if kb_specs_raw else None,
+        "extract_py": pathlib.Path(extract_raw).expanduser() if extract_raw else None,
+        "embed_python": pathlib.Path(embed_raw).expanduser() if embed_raw else None,
+        "qa_log_file": pathlib.Path(qa_log_raw).expanduser() if qa_log_raw else None,
         "failures_file": (
             pathlib.Path(source.get("LORE_FAILURES_FILE", "").strip()).expanduser()
             if source.get("LORE_FAILURES_FILE", "").strip()
@@ -933,6 +1103,201 @@ def ask_librarian_standalone(
     return data
 
 
+def _discover_llama_url(container: str, port: int = DEFAULT_DEEP_LLAMA_PORT) -> str:
+    """Discover llama-server container IP via docker inspect; fall back to localhost."""
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [_resolve_docker_bin(), "inspect", container, "--format", "{{json .NetworkSettings.Networks}}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            nets = json.loads(proc.stdout.strip())
+            for info in nets.values():
+                ip = (info or {}).get("IPAddress", "").strip()
+                if ip:
+                    return f"http://{ip}:{port}"
+    except Exception as exc:
+        logger.warning("Failed to discover %s IP via docker inspect: %s", container, exc)
+    return f"http://127.0.0.1:{port}"
+
+
+def _is_unknown_declared(reply: str) -> bool:
+    if not reply:
+        return True
+    return any(pat in reply for pat in UNKNOWN_DECLARED_PATTERNS)
+
+
+def build_qa_log_entry(
+    *,
+    guild_id: int | None,
+    channel_id: int | None,
+    thread_id: int | None,
+    question: str,
+    route: str,
+    kb: str | None,
+    topic: str | None,
+    hybrid: float | None,
+    citations: list[str] | None,
+    reply: str,
+    latency_s: float,
+    ts: str | None = None,
+) -> dict[str, Any]:
+    """Build a privacy-safe QA log record (no usernames, user ids, or PII)."""
+    cids = list(citations) if citations else []
+    reply_text = reply or ""
+    answered = bool(cids) and not _is_unknown_declared(reply_text)
+    return {
+        "ts": ts or datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "guild_id": guild_id,
+        "channel_id": channel_id,
+        "thread_id": thread_id,
+        "question": question,
+        "route": route,
+        "kb": kb,
+        "topic": topic,
+        "hybrid": hybrid,
+        "citations": cids,
+        "answered": answered,
+        "latency_s": round(float(latency_s), 3),
+        "reply_chars": len(reply_text),
+    }
+
+
+def append_qa_log(entry: dict[str, Any], log_path: pathlib.Path | None) -> None:
+    """Append a single JSONL record to the Lora QA log, creating parent dirs if needed."""
+    if log_path is None:
+        return
+    target = log_path
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with _QA_LOG_LOCK:
+            with open(target, "a", encoding="utf-8") as fh:
+                fh.write(line)
+    except Exception as exc:
+        logger.warning("Failed to append QA log to %s: %s", target, exc)
+
+
+def build_thread_context(
+    history: list[dict[str, Any]] | None,
+    max_messages: int = THREAD_HISTORY_MAX_MESSAGES,
+    max_chars: int = THREAD_HISTORY_MAX_CHARS,
+) -> str:
+    """Format tail-capped thread history (newest <= max_messages AND total <= max_chars).
+
+    Truncates oldest messages first so the newest context is always preserved.
+    """
+    if not history or max_messages <= 0 or max_chars <= 0:
+        return ""
+
+    formatted: list[str] = []
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        text = str(entry.get("content") or "").strip()
+        if not text:
+            continue
+        speaker = str(entry.get("speaker") or "ユーザー").strip() or "ユーザー"
+        formatted.append(f"{speaker}: {text}")
+
+    if not formatted:
+        return ""
+
+    tail = formatted[-max_messages:]
+    kept_rev: list[str] = []
+    total_len = 0
+    for line in reversed(tail):
+        sep = 1 if kept_rev else 0
+        if total_len + sep + len(line) <= max_chars:
+            kept_rev.append(line)
+            total_len += sep + len(line)
+            continue
+        if not kept_rev:
+            # Single newest message exceeds max_chars; keep speaker prefix + tail safely.
+            kept_rev.append(line[:max_chars])
+        break
+
+    kept_rev.reverse()
+    return "\n".join(kept_rev)
+
+
+def format_question_with_context(question: str, thread_context: str) -> str:
+    """Prepend labeled conversation context before the current question when available."""
+    if not thread_context:
+        return question
+    return f"【直近の会話】\n{thread_context}\n\n【今回の質問】\n{question}"
+
+
+def score_utterances_multi_kb(
+    delegate_mod: Any,
+    strands: list[dict[str, Any]],
+    utterances: list[str],
+    *,
+    extract_py: pathlib.Path,
+    kb_specs: list[dict[str, Any]],
+    embed_python: pathlib.Path,
+) -> dict[str, Any]:
+    """Score utterances across multiple KBs via an embedding subprocess (opt-in)."""
+    clean_strands = [
+        {
+            "kb": s.get("kb", ""),
+            "topic": s["topic"],
+            "concept_ids": s.get("concept_ids", []),
+            "anchors": s.get("anchors", []),
+        }
+        for s in strands
+    ]
+    payload = {
+        "extract_py": str(extract_py),
+        "kb_specs": [
+            {
+                "kb": ks["kb"],
+                "kb_dir": str(ks["kb_dir"]),
+                "embed_cache": str(ks["embed_cache"]),
+            }
+            for ks in kb_specs
+        ],
+        "strands": clean_strands,
+        "utterances": utterances,
+        "score_threshold": delegate_mod.ROUTE_SCORE_THRESHOLD,
+        "bm25_min": delegate_mod.BM25_MIN_FOR_GATE,
+        "emb_override": delegate_mod.EMB_HIGH_OVERRIDE,
+    }
+    proc = subprocess.run(  # noqa: S603
+        [str(embed_python), "-c", MULTI_KB_SCORER_SCRIPT],
+        input=json.dumps(payload, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Multi-KB scorer failed (rc={proc.returncode}):\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("__DELEGATE_JSON__"):
+            return json.loads(line[len("__DELEGATE_JSON__") :])
+    raise RuntimeError(f"Multi-KB scorer did not emit JSON sentinel.\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
+
+
+def load_kb_specs(path: pathlib.Path) -> list[dict[str, Any]]:
+    """Load multi-KB scorer specs from a JSON file: [{kb, kb_dir, embed_cache}]."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"KB specs file must contain a non-empty JSON list: {path}")
+    specs: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError(f"KB spec entry must be an object: {entry!r}")
+        kb = str(entry.get("kb") or "").strip()
+        kb_dir = str(entry.get("kb_dir") or "").strip()
+        embed_cache = str(entry.get("embed_cache") or "").strip()
+        if not kb or not kb_dir or not embed_cache:
+            raise ValueError(f"KB spec entry needs kb/kb_dir/embed_cache: {entry!r}")
+        specs.append({"kb": kb, "kb_dir": pathlib.Path(kb_dir).expanduser(), "embed_cache": pathlib.Path(embed_cache).expanduser()})
+    return specs
+
+
 class LoreEngine:
     """Thread-safe serialized topic scorer + compiled shelf librarian runner."""
 
@@ -962,7 +1327,30 @@ class LoreEngine:
         self.manifest_path = pathlib.Path(manifest_path).expanduser()
 
         self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-        self.items_by_topic = {item["topic"]: item for item in self.manifest["items"]}
+        self.all_items: list[dict[str, Any]] = []
+        kb_counts: dict[str, int] = {}
+        manifests: list[tuple[pathlib.Path, dict[str, Any]]] = [(self.manifest_path, self.manifest)]
+        for extra_path in cfg.get("extra_manifest_paths") or []:
+            extra = pathlib.Path(extra_path).expanduser()
+            manifests.append((extra, json.loads(extra.read_text(encoding="utf-8"))))
+        for manifest_path, manifest in manifests:
+            shelf = self.shelf_dir if manifest_path == self.manifest_path else manifest_path.parent
+            for raw_item in manifest.get("items", []):
+                item = dict(raw_item)
+                item.setdefault("kb", manifest.get("kb"))
+                item["_shelf_dir"] = str(shelf)
+                self.all_items.append(item)
+                kb_key = str(item.get("kb") or "-")
+                kb_counts[kb_key] = kb_counts.get(kb_key, 0) + 1
+        self.kb_counts = kb_counts
+        self.items_by_topic = {item["topic"]: item for item in self.all_items}
+        kb_specs_file = cfg.get("kb_specs_file")
+        self.kb_specs: list[dict[str, Any]] = load_kb_specs(pathlib.Path(kb_specs_file)) if kb_specs_file else []
+        self.extract_py: pathlib.Path | None = pathlib.Path(cfg["extract_py"]) if cfg.get("extract_py") else None
+        self.embed_python: pathlib.Path | None = pathlib.Path(cfg["embed_python"]) if cfg.get("embed_python") else None
+        if self.kb_specs and (self.extract_py is None or self.embed_python is None):
+            raise ValueError("LORE_KB_SPECS_FILE requires LORE_EXTRACT_PY and LORE_EMBED_PYTHON")
+        self.qa_log_file: pathlib.Path | None = pathlib.Path(cfg["qa_log_file"]) if cfg.get("qa_log_file") else None
         self.slot_lock_file: pathlib.Path = cfg["slot_lock_file"]
         self.gateway_container: str = cfg["gateway_container"]
         self.gateway_snapshot_dir: str = cfg["gateway_snapshot_dir"]
@@ -994,6 +1382,11 @@ class LoreEngine:
         if self.deep_kb_root is None and self.deep_kb_roots:
             self.deep_kb_root = self.deep_kb_roots[0]
         self.deep_llama_url: str = str(cfg.get("deep_llama_url") or DEFAULT_DEEP_LLAMA_URL).rstrip("/")
+        deep_container = str(cfg.get("deep_llama_container") or "").strip()
+        if deep_container and not cfg.get("deep_llama_url_explicit"):
+            self.deep_llama_url = _discover_llama_url(deep_container, int(cfg.get("deep_llama_port") or DEFAULT_DEEP_LLAMA_PORT)).rstrip(
+                "/"
+            )
         self.deep_llama_slot: int = int(cfg.get("deep_llama_slot", DEFAULT_DEEP_LLAMA_SLOT))
         self.deep_max_steps: int = int(cfg.get("deep_max_steps", DEFAULT_DEEP_MAX_STEPS))
         self.deep_enable_thinking: bool = bool(cfg.get("deep_enable_thinking", False))
@@ -1549,6 +1942,9 @@ class LoreEngine:
         mentioned: bool,
         replied_query: str = "",
         thread_query: str = "",
+        history: list[dict[str, Any]] | None = None,
+        replied_to_bot: bool = False,
+        in_lore_thread: bool = False,
         *,
         on_progress: Callable[[dict[str, str]], None] | None = None,
     ) -> dict[str, Any]:
@@ -1556,16 +1952,24 @@ class LoreEngine:
         if not cleaned:
             return {
                 "mode": "greeting",
+                "route": "greeting",
+                "kb": None,
                 "topic": None,
+                "hybrid": None,
                 "reply": GREETING_REPLY,
                 "citations": [],
                 "slot_erased": None,
+                "latency_s": 0.0,
             }
 
         if parse_help_command(cleaned):
             return {
                 "mode": "help",
+                "route": "help",
+                "kb": None,
                 "topic": None,
+                "hybrid": None,
+                "latency_s": 0.0,
                 "reply": HELP_REPLY,
                 "citations": [],
                 "slot_erased": None,
@@ -1622,11 +2026,29 @@ class LoreEngine:
                 with open(self.slot_lock_file, "a+", encoding="utf-8") as lock_fh:
                     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
                     try:
-                        res = self._handle_query_locked(cleaned, author, author_id, channel_id, mentioned)
+                        res = self._handle_query_locked(
+                            cleaned,
+                            author,
+                            author_id,
+                            channel_id,
+                            mentioned,
+                            history=history,
+                            replied_to_bot=replied_to_bot,
+                            in_lore_thread=in_lore_thread,
+                        )
                     finally:
                         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
             else:
-                res = self._handle_query_locked(cleaned, author, author_id, channel_id, mentioned)
+                res = self._handle_query_locked(
+                    cleaned,
+                    author,
+                    author_id,
+                    channel_id,
+                    mentioned,
+                    history=history,
+                    replied_to_bot=replied_to_bot,
+                    in_lore_thread=in_lore_thread,
+                )
         if res.get("_escalate_thinking"):
             return self._handle_wait_switch_escalation(
                 cleaned,
@@ -1789,14 +2211,21 @@ class LoreEngine:
         author_id: int,
         channel_id: int,
         mentioned: bool,
+        history: list[dict[str, Any]] | None = None,
+        replied_to_bot: bool = False,
+        in_lore_thread: bool = False,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
+        thread_context = build_thread_context(history)
         logger.info(
-            "Processing turn from %s (%s) ch=%s mentioned=%s: %s",
+            "Processing turn from %s (%s) ch=%s mentioned=%s replied=%s lore_thread=%s hist_chars=%s: %s",
             author,
             author_id,
             channel_id,
             mentioned,
+            replied_to_bot,
+            in_lore_thread,
+            len(thread_context),
             content[:80],
         )
 
@@ -1804,19 +2233,35 @@ class LoreEngine:
             logger.info("Fast greeting reply (%.1f ms)", (time.perf_counter() - t0) * 1000.0)
             return {
                 "mode": "greeting",
+                "route": "greeting",
+                "kb": None,
                 "topic": None,
+                "hybrid": None,
                 "reply": GREETING_REPLY,
                 "citations": [],
                 "slot_erased": None,
+                "latency_s": round(time.perf_counter() - t0, 3),
             }
 
-        scoring_out = self.delegate_mod.score_utterances(self.manifest, [content])
+        scoring_text = f"{thread_context}\n{content}" if thread_context else content
+        if self.kb_specs and self.extract_py is not None and self.embed_python is not None:
+            scoring_out = score_utterances_multi_kb(
+                self.delegate_mod,
+                self.all_items,
+                [scoring_text],
+                extract_py=self.extract_py,
+                kb_specs=self.kb_specs,
+                embed_python=self.embed_python,
+            )
+        else:
+            scoring_out = self.delegate_mod.score_utterances(self.manifest, [scoring_text])
         sres = scoring_out["results"][0]
         route = sres["route"]
         topic = sres["selected_topic"]
         logger.info(
-            "Topic score: route=%s topic=%s hybrid=%.4f bm25=%.3f emb=%.4f best=%s score_ms=%.1f",
+            "Topic score: route=%s kb=%s topic=%s hybrid=%.4f bm25=%.3f emb=%.4f best=%s score_ms=%.1f",
             route,
+            sres.get("selected_kb") or sres.get("best_kb") or "-",
             topic or "-",
             sres["best_hybrid_score"],
             sres["best_bm25_max"],
@@ -1843,13 +2288,15 @@ class LoreEngine:
                         "wait_switch": ws_info,
                         "t0": t0,
                     }
+            librarian_question = format_question_with_context(content, thread_context)
+            item_shelf_dir = pathlib.Path(item.get("_shelf_dir") or self.shelf_dir)
             if self.direct_llama_url and self.direct_snapshot_dir is not None:
                 lib = ask_librarian_direct(
                     item,
-                    content,
+                    librarian_question,
                     self.persona_text,
                     self.contract_text,
-                    shelf_dir=self.shelf_dir,
+                    shelf_dir=item_shelf_dir,
                     llama_url=self.direct_llama_url,
                     snapshot_dir=self.direct_snapshot_dir,
                     slot=self.shelf_slot,
@@ -1864,9 +2311,9 @@ class LoreEngine:
                 lib = ask_librarian_standalone(
                     self.delegate_mod,
                     item,
-                    content,
+                    librarian_question,
                     self.persona_text,
-                    shelf_dir=self.shelf_dir,
+                    shelf_dir=item_shelf_dir,
                     gateway_container=self.gateway_container,
                     gateway_snapshot_dir=self.gateway_snapshot_dir,
                     max_tokens=self.max_tokens,
@@ -1889,7 +2336,10 @@ class LoreEngine:
             reply_with_footer, reply_chunks = append_command_footer(answer, limit=1900)
             return {
                 "mode": "shelf_answer",
+                "route": route,
+                "kb": sres.get("selected_kb") or sres.get("best_kb") or item.get("kb"),
                 "topic": topic,
+                "hybrid": sres.get("best_hybrid_score"),
                 "reply": reply_with_footer,
                 "reply_chunks": reply_chunks,
                 "citations": cids,
@@ -1902,7 +2352,10 @@ class LoreEngine:
         if is_greeting(content):
             return {
                 "mode": "greeting",
+                "route": route,
+                "kb": sres.get("selected_kb") or sres.get("best_kb"),
                 "topic": None,
+                "hybrid": sres.get("best_hybrid_score"),
                 "reply": GREETING_REPLY,
                 "citations": [],
                 "slot_erased": None,
@@ -1911,7 +2364,10 @@ class LoreEngine:
 
         return {
             "mode": "out_of_knowledge",
+            "route": route,
+            "kb": sres.get("selected_kb") or sres.get("best_kb"),
             "topic": None,
+            "hybrid": sres.get("best_hybrid_score"),
             "reply": OUT_OF_KNOWLEDGE_REPLY,
             "citations": [],
             "slot_erased": None,
@@ -1970,6 +2426,12 @@ if not TOKEN:
     log.error("LORE_BOT_TOKEN is empty")
     sys.exit(2)
 
+THREAD_HISTORY_FETCH_LIMIT = 12
+THREAD_HISTORY_MAX_MESSAGES = 6
+THREAD_PARTICIPATION_SCAN_LIMIT = 50
+lore_threads = set()
+non_lore_starters = set()
+
 def emit(obj):
     sys.stdout.write(IPC_PREFIX + json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
@@ -1978,62 +2440,226 @@ def strip_bot_mention(content, bot_id):
     cleaned = re.sub(rf"<@!?{bot_id}>", "", content)
     return re.sub(r"\s+", " ", cleaned).strip()
 
-async def resolve_replied_query(message, bot_id):
+def format_history_item(msg, bot_id):
+    raw = getattr(msg, "clean_content", None) or getattr(msg, "content", "") or ""
+    text = strip_bot_mention(raw, bot_id).strip()
+    if not text:
+        return None
+    author = getattr(msg, "author", None)
+    author_id = getattr(author, "id", None)
+    if author_id == bot_id:
+        speaker = "お調べ司書"
+    else:
+        speaker = (
+            getattr(author, "display_name", None)
+            or getattr(author, "name", None)
+            or "ユーザー"
+        ).strip()
+    return {
+        "id": getattr(msg, "id", None),
+        "speaker": speaker,
+        "content": text,
+        "author_id": author_id,
+    }
+
+async def resolve_referenced_message(message):
     ref = getattr(message, "reference", None)
     if ref is None:
-        return ""
-    ref_msg = getattr(ref, "resolved", None)
-    if ref_msg is None or not hasattr(ref_msg, "author"):
-        ref_id = getattr(ref, "message_id", None)
-        fetch_fn = getattr(message.channel, "fetch_message", None)
-        if ref_id and fetch_fn is not None:
-            try:
-                ref_msg = await fetch_fn(ref_id)
-            except Exception:
-                ref_msg = None
-    if ref_msg is None or not hasattr(ref_msg, "author"):
-        return ""
-    # If replying to the bot's own reply, step one hop back to recover the original user query.
-    if getattr(ref_msg.author, "id", None) == bot_id:
-        parent_ref = getattr(ref_msg, "reference", None)
-        parent_msg = getattr(parent_ref, "resolved", None) if parent_ref is not None else None
-        if (parent_msg is None or not hasattr(parent_msg, "author")) and parent_ref is not None:
-            p_id = getattr(parent_ref, "message_id", None)
-            fetch_fn = getattr(message.channel, "fetch_message", None)
-            if p_id and fetch_fn is not None:
-                try:
-                    parent_msg = await fetch_fn(p_id)
-                except Exception:
-                    parent_msg = None
-        if parent_msg is not None and hasattr(parent_msg, "content"):
-            ref_msg = parent_msg
-    raw = getattr(ref_msg, "content", "") or ""
-    return strip_bot_mention(raw, bot_id)
+        return None
+    resolved = getattr(ref, "resolved", None)
+    if resolved is not None and hasattr(resolved, "author"):
+        return resolved
+    ref_msg_id = getattr(ref, "message_id", None)
+    if not ref_msg_id:
+        return None
+    ref_ch_id = getattr(ref, "channel_id", None)
+    msg_ch_id = getattr(getattr(message, "channel", None), "id", None)
+    if ref_ch_id is not None and msg_ch_id is not None and ref_ch_id != msg_ch_id:
+        return None
+    fetch_fn = getattr(message.channel, "fetch_message", None)
+    if fetch_fn is None:
+        return None
+    try:
+        return await fetch_fn(ref_msg_id)
+    except Exception as exc:
+        log.warning(
+            "Failed to resolve referenced message %s in ch=%s: %s",
+            ref_msg_id,
+            msg_ch_id,
+            exc,
+        )
+        return None
 
-async def resolve_thread_top_query(message, bot_id):
-    channel = getattr(message, "channel", None)
-    if not isinstance(channel, discord.Thread):
-        return ""
-    starter = getattr(channel, "starter_message", None)
-    if starter is None:
-        parent = getattr(channel, "parent", None)
-        if parent is not None and hasattr(parent, "fetch_message"):
+def should_trigger(mentioned, in_dedicated, replied_to_bot, in_lore_thread=False, is_human=True):
+    return bool(mentioned or in_dedicated or replied_to_bot or (in_lore_thread and is_human))
+
+async def is_lore_participating_thread(thread, message, bot_id):
+    thread_id = getattr(thread, "id", None)
+    if thread_id is not None and thread_id in lore_threads:
+        return True
+
+    if getattr(thread, "owner_id", None) == bot_id:
+        if thread_id is not None:
+            lore_threads.add(thread_id)
+        log.info("thread_id=%s marked as Lora thread (owner_id match)", thread_id)
+        return True
+
+    starter = getattr(thread, "starter_message", None)
+    if starter is not None:
+        if getattr(getattr(starter, "author", None), "id", None) == bot_id:
+            if thread_id is not None:
+                lore_threads.add(thread_id)
+            log.info("thread_id=%s marked as Lora thread (starter_message cache)", thread_id)
+            return True
+    elif thread_id is not None and thread_id not in non_lore_starters:
+        parent = getattr(thread, "parent", None)
+        fetch_fn = getattr(parent, "fetch_message", None) if parent is not None else None
+        if fetch_fn is not None:
             try:
-                starter = await parent.fetch_message(channel.id)
-            except Exception:
-                starter = None
-    if starter is None and hasattr(channel, "history"):
-        try:
-            async for item in channel.history(limit=3, oldest_first=True):
-                if getattr(item, "content", ""):
-                    starter = item
+                starter_msg = await fetch_fn(thread_id)
+                if getattr(getattr(starter_msg, "author", None), "id", None) == bot_id:
+                    lore_threads.add(thread_id)
+                    log.info("thread_id=%s marked as Lora thread (parent starter fetch)", thread_id)
+                    return True
+                non_lore_starters.add(thread_id)
+            except Exception as exc:
+                non_lore_starters.add(thread_id)
+                log.info("Starter lookup unavailable for thread_id=%s: %s", thread_id, exc)
+
+    try:
+        async for hist_msg in thread.history(
+            limit=THREAD_PARTICIPATION_SCAN_LIMIT,
+            before=message,
+            oldest_first=False,
+        ):
+            if getattr(getattr(hist_msg, "author", None), "id", None) == bot_id:
+                if thread_id is not None:
+                    lore_threads.add(thread_id)
+                log.info("thread_id=%s marked as Lora thread (history reply found)", thread_id)
+                return True
+    except Exception as exc:
+        log.warning("Failed to scan thread history for participation in thread_id=%s: %s", thread_id, exc)
+
+    return False
+
+def merge_context_items(chain_items, tail_items, max_messages=THREAD_HISTORY_MAX_MESSAGES):
+    if max_messages <= 0:
+        return []
+    # Guarantee reply-chain items (newest max_messages) are kept first.
+    chosen = []
+    seen_ids = set()
+    for item in chain_items[-max_messages:]:
+        mid = item.get("id")
+        if mid is not None and mid in seen_ids:
+            continue
+        if mid is not None:
+            seen_ids.add(mid)
+        chosen.append(item)
+
+    # Fill remaining capacity from newest non-duplicate channel/thread tail items.
+    remaining = max_messages - len(chosen)
+    if remaining > 0 and tail_items:
+        tail_pick = []
+        for item in reversed(tail_items):
+            mid = item.get("id")
+            if mid is not None and mid in seen_ids:
+                continue
+            if mid is not None:
+                seen_ids.add(mid)
+            tail_pick.append(item)
+            if len(tail_pick) >= remaining:
+                break
+        tail_pick.reverse()
+        chosen = tail_pick + chosen
+
+    # Sort chronologically by snowflake id when every item has an integer id.
+    if chosen and all(isinstance(it.get("id"), int) for it in chosen):
+        chosen.sort(key=lambda it: it["id"])
+    return chosen
+
+async def walk_reply_chain(
+    message,
+    bot_id,
+    max_messages=THREAD_HISTORY_MAX_MESSAGES,
+    first_resolved=None,
+):
+    items = []
+    seen_ids = set()
+    msg_id = getattr(message, "id", None)
+    if msg_id is not None:
+        seen_ids.add(msg_id)
+
+    cur = message
+    use_first = True
+    hops = 0
+    max_hops = max_messages * 2
+    while len(items) < max_messages and hops < max_hops:
+        hops += 1
+        if use_first and first_resolved is not None:
+            ref_msg = first_resolved
+            use_first = False
+        else:
+            use_first = False
+            ref_msg = await resolve_referenced_message(cur)
+        if ref_msg is None or not hasattr(ref_msg, "author"):
+            break
+        ref_id = getattr(ref_msg, "id", None)
+        if ref_id is not None:
+            if ref_id in seen_ids:
+                break
+            seen_ids.add(ref_id)
+        item = format_history_item(ref_msg, bot_id)
+        if item is not None:
+            items.append(item)
+        cur = ref_msg
+
+    items.reverse()
+    return items
+
+async def fetch_channel_tail(message, bot_id, max_messages=THREAD_HISTORY_MAX_MESSAGES):
+    items = []
+    try:
+        async for hist_msg in message.channel.history(
+            limit=THREAD_HISTORY_FETCH_LIMIT,
+            before=message,
+            oldest_first=False,
+        ):
+            item = format_history_item(hist_msg, bot_id)
+            if item is not None:
+                items.append(item)
+                if len(items) >= max_messages:
                     break
-        except Exception:
-            starter = None
-    if starter is None:
-        return ""
-    raw = getattr(starter, "content", "") or ""
-    return strip_bot_mention(raw, bot_id)
+    except Exception as exc:
+        log.warning("Failed to fetch channel history for ch=%s: %s", message.channel.id, exc)
+        return []
+    items.reverse()
+    return items
+
+async def fetch_thread_history(message, bot_id, first_resolved=None):
+    # Fetch reply chain + recent channel/thread tail for threads or reply messages.
+    is_thread = isinstance(message.channel, discord.Thread)
+    has_reference = getattr(message, "reference", None) is not None
+    if not is_thread and not has_reference:
+        return False, []
+    chain_items = []
+    if has_reference:
+        chain_items = await walk_reply_chain(
+            message,
+            bot_id,
+            max_messages=THREAD_HISTORY_MAX_MESSAGES,
+            first_resolved=first_resolved,
+        )
+    tail_items = await fetch_channel_tail(
+        message,
+        bot_id,
+        max_messages=THREAD_HISTORY_MAX_MESSAGES,
+    )
+    merged = merge_context_items(
+        chain_items,
+        tail_items,
+        max_messages=THREAD_HISTORY_MAX_MESSAGES,
+    )
+    return is_thread, merged
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -2091,54 +2717,204 @@ async def on_ready():
     })
 
 @client.event
+async def on_thread_create(thread):
+    parent_id = getattr(thread, "parent_id", None)
+    thread_id = getattr(thread, "id", None)
+    thread_name = getattr(thread, "name", "")
+    log.info(
+        "on_thread_create thread_id=%s name=%r parent_id=%s",
+        thread_id,
+        thread_name,
+        parent_id,
+    )
+    try:
+        await thread.join()
+        log.info("Joined thread_id=%s parent_id=%s", thread_id, parent_id)
+    except Exception as exc:
+        log.warning("Failed to join thread_id=%s parent_id=%s: %s", thread_id, parent_id, exc)
+
+async def send_reply(message, text, attachment=None, reply_chunks=None):
+    file_obj = None
+    if isinstance(attachment, dict) and attachment.get("filename") and attachment.get("content"):
+        file_obj = discord.File(
+            io.BytesIO(str(attachment["content"]).encode("utf-8")),
+            filename=str(attachment["filename"]),
+        )
+    if isinstance(reply_chunks, list) and reply_chunks:
+        chunks = [str(c) for c in reply_chunks if str(c).strip()]
+    else:
+        chunks = [text[i:i+1900] for i in range(0, len(text), 1900)] if text else []
+    sent_msg = None
+    if not chunks and file_obj is not None:
+        try:
+            return await message.reply(file=file_obj, mention_author=False)
+        except Exception as exc:
+            log.warning("message.reply failed (%s); falling back to channel.send", exc)
+            return await message.channel.send(file=file_obj)
+    for idx, chunk in enumerate(chunks):
+        if idx == 0:
+            kwargs = {"mention_author": False}
+            if file_obj is not None:
+                kwargs["file"] = file_obj
+            try:
+                sent_msg = await message.reply(chunk, **kwargs)
+                continue
+            except Exception as exc:
+                log.warning("message.reply failed (%s); falling back to channel.send", exc)
+                if file_obj is not None:
+                    sent_msg = await message.channel.send(
+                        chunk,
+                        file=discord.File(
+                            io.BytesIO(str(attachment["content"]).encode("utf-8")),
+                            filename=str(attachment["filename"]),
+                        ),
+                    )
+                    continue
+        sent_msg = await message.channel.send(chunk)
+    return sent_msg
+
+@client.event
 async def on_message(message):
     global req_seq
     if client.user is None:
         return
+
+    # 1. Self check
     if message.author.id == client.user.id:
         return
+
+    # 2. Bot check: ignore bots except explicitly allowed ones
     if message.author.bot and message.author.id not in ALLOWED_BOT_IDS:
         return
 
+    ch = message.channel
+    ch_id = getattr(ch, "id", None)
+    ch_type = type(ch).__name__
+    is_thread = isinstance(ch, discord.Thread)
+    parent_id = getattr(ch, "parent_id", None)
+    is_human = not getattr(message.author, "bot", False)
+
+    # 3. Mention check in any visible channel/thread, reply to Lora's own message,
+    #    always-on for human messages in threads where Lora already participated/started,
+    #    OR optional always-on dedicated channel.
     mentioned = (
         client.user in message.mentions
         or f"<@{client.user.id}>" in message.content
         or f"<@!{client.user.id}>" in message.content
     )
-    in_dedicated = DEDICATED_CHANNEL_ID is not None and message.channel.id == DEDICATED_CHANNEL_ID
-    if not mentioned and not in_dedicated:
+    in_dedicated = (
+        DEDICATED_CHANNEL_ID is not None and ch_id == DEDICATED_CHANNEL_ID
+    )
+    first_resolved = None
+    replied_to_bot = False
+    ref = getattr(message, "reference", None)
+    ref_msg_id = getattr(ref, "message_id", None) if ref is not None else None
+    if ref is not None:
+        first_resolved = await resolve_referenced_message(message)
+        if first_resolved is not None and getattr(getattr(first_resolved, "author", None), "id", None) == client.user.id:
+            replied_to_bot = True
+
+    in_lore_thread = False
+    if is_thread and is_human and not (mentioned or in_dedicated or replied_to_bot):
+        in_lore_thread = await is_lore_participating_thread(ch, message, client.user.id)
+
+    triggered = should_trigger(
+        mentioned,
+        in_dedicated,
+        replied_to_bot,
+        in_lore_thread=in_lore_thread,
+        is_human=is_human,
+    )
+    log.info(
+        "candidate msg_id=%s ch=%s type=%s is_thread=%s parent=%s author=%s bot=%s mentioned=%s dedicated=%s replied=%s lora_thread=%s ref=%s trigger=%s",
+        getattr(message, "id", None),
+        ch_id,
+        ch_type,
+        is_thread,
+        parent_id,
+        message.author.id,
+        not is_human,
+        mentioned,
+        in_dedicated,
+        replied_to_bot,
+        in_lore_thread,
+        ref_msg_id,
+        triggered,
+    )
+    if not triggered:
         return
 
     raw_content = message.clean_content if hasattr(message, "clean_content") else message.content
     content = strip_bot_mention(message.content, client.user.id) if mentioned else raw_content.strip()
     if mentioned and not content:
-        content = raw_content.replace(f"@{client.user.display_name}", "").strip()
+        # Check if someone only sent a bare mention
+        stripped_clean = raw_content.replace(f"@{client.user.display_name}", "").strip()
+        content = stripped_clean
 
     author_name = (
         getattr(message.author, "display_name", None)
         or getattr(message.author, "name", None)
-        or "User"
+        or "ユーザー"
     ).strip()
 
     async with message.channel.typing():
         async with turn_lock:
-            replied_query = await resolve_replied_query(message, client.user.id)
-            thread_query = await resolve_thread_top_query(message, client.user.id)
+            is_thread, thread_history = await fetch_thread_history(
+                message,
+                client.user.id,
+                first_resolved=first_resolved,
+            )
+            replied_query = ""
+            if first_resolved is not None and hasattr(first_resolved, "author"):
+                target_msg = first_resolved
+                if replied_to_bot and getattr(first_resolved, "reference", None) is not None:
+                    parent_msg = await resolve_referenced_message(first_resolved)
+                    if parent_msg is not None and hasattr(parent_msg, "content"):
+                        target_msg = parent_msg
+                replied_query = strip_bot_mention(getattr(target_msg, "content", "") or "", client.user.id)
+            thread_query = ""
+            if is_thread and isinstance(message.channel, discord.Thread):
+                starter = getattr(message.channel, "starter_message", None)
+                if starter is None:
+                    parent = getattr(message.channel, "parent", None)
+                    if parent is not None and hasattr(parent, "fetch_message"):
+                        try:
+                            starter = await parent.fetch_message(message.channel.id)
+                        except Exception:
+                            starter = None
+                if starter is None and hasattr(message.channel, "history"):
+                    try:
+                        async for item in message.channel.history(limit=3, oldest_first=True):
+                            if getattr(item, "content", ""):
+                                starter = item
+                                break
+                    except Exception:
+                        starter = None
+                if starter is not None:
+                    thread_query = strip_bot_mention(getattr(starter, "content", "") or "", client.user.id)
             req_seq += 1
             rid = req_seq
             q = asyncio.Queue()
             pending[rid] = q
+            guild = getattr(message, "guild", None)
             emit({
                 "type": "message",
                 "id": rid,
+                "guild_id": getattr(guild, "id", None),
                 "channel_id": message.channel.id,
+                "parent_id": parent_id,
+                "thread_id": ch_id if is_thread else None,
                 "channel_name": getattr(message.channel, "name", str(message.channel.id)),
                 "author": author_name,
                 "author_id": message.author.id,
                 "mentioned": mentioned,
-                "in_dedicated": in_dedicated,
+                "replied_to_bot": replied_to_bot,
                 "replied_query": replied_query,
                 "thread_query": thread_query,
+                "in_lore_thread": in_lore_thread,
+                "in_dedicated": in_dedicated,
+                "is_thread": is_thread,
+                "history": thread_history,
                 "content": content,
             })
             progress_msg = None
@@ -2154,7 +2930,11 @@ async def on_message(message):
                             continue
                         if op == "edit_or_send":
                             if progress_msg is None:
-                                progress_msg = await message.channel.send(text)
+                                try:
+                                    progress_msg = await message.reply(text, mention_author=False)
+                                except Exception as exc:
+                                    log.warning("message.reply failed (%s); falling back to channel.send", exc)
+                                    progress_msg = await message.channel.send(text)
                             else:
                                 await progress_msg.edit(content=text)
                         elif op == "send_new_progress":
@@ -2166,50 +2946,45 @@ async def on_message(message):
                     break
             except asyncio.TimeoutError:
                 log.warning("Timed out waiting for host reply on req_id=%s", rid)
-                await message.channel.send("申し訳ございません。お調べがタイムアウトいたしました。")
+                await send_reply(message, "申し訳ございません。お調べがタイムアウトいたしました。")
                 return
             finally:
                 pending.pop(rid, None)
 
-            if resp is not None and not resp.get("progress_delivered"):
-                reply = (resp.get("reply") or "").strip()
-                attachment = resp.get("attachment")
-                thread_title = (resp.get("thread_title") or "").strip()
-                thread_chunks = resp.get("thread_chunks") or []
-                is_thread = isinstance(message.channel, discord.Thread)
-                file_obj = None
-                if isinstance(attachment, dict) and attachment.get("filename") and attachment.get("content"):
-                    file_obj = discord.File(
-                        io.BytesIO(str(attachment["content"]).encode("utf-8")),
-                        filename=str(attachment["filename"]),
-                    )
-                sent_msg = None
-                if reply:
-                    resp_chunks = resp.get("reply_chunks")
-                    if isinstance(resp_chunks, list) and resp_chunks:
-                        chunks = [str(c) for c in resp_chunks if str(c).strip()]
-                    else:
-                        chunks = [reply[i:i+1900] for i in range(0, len(reply), 1900)]
-                    for idx, chunk in enumerate(chunks):
-                        if idx == 0 and file_obj is not None:
-                            sent_msg = await message.channel.send(chunk, file=file_obj)
-                        else:
-                            sent_msg = await message.channel.send(chunk)
-                elif file_obj is not None:
-                    sent_msg = await message.channel.send(file=file_obj)
-
-                if thread_chunks:
-                    target = message.channel if is_thread else None
-                    if target is None and sent_msg is not None and thread_title:
-                        try:
-                            target = await sent_msg.create_thread(name=thread_title[:95])
-                        except Exception as exc:
-                            log.warning("Failed to create detail thread: %s", exc)
-                    if target is not None:
-                        for tchunk in thread_chunks:
-                            text = str(tchunk or "").strip()
-                            for i in range(0, len(text), 1900):
-                                await target.send(text[i:i+1900])
+            if resp is not None:
+                if resp.get("progress_delivered"):
+                    if is_thread and ch_id is not None:
+                        lore_threads.add(ch_id)
+                else:
+                    reply = (resp.get("reply") or "").strip()
+                    attachment = resp.get("attachment")
+                    thread_title = (resp.get("thread_title") or "").strip()
+                    thread_chunks = resp.get("thread_chunks") or []
+                    sent_msg = None
+                    if reply or attachment:
+                        sent_msg = await send_reply(
+                            message,
+                            reply,
+                            attachment=attachment,
+                            reply_chunks=resp.get("reply_chunks"),
+                        )
+                        if is_thread and ch_id is not None:
+                            lore_threads.add(ch_id)
+                    if thread_chunks:
+                        target = message.channel if is_thread else None
+                        if target is None and sent_msg is not None and thread_title:
+                            try:
+                                target = await sent_msg.create_thread(name=thread_title[:95])
+                                if getattr(target, "id", None) is not None:
+                                    lore_threads.add(target.id)
+                                log.info("Created detail thread_id=%s name=%r", getattr(target, "id", None), thread_title[:95])
+                            except Exception as exc:
+                                log.warning("Failed to create detail thread: %s", exc)
+                        if target is not None:
+                            for tchunk in thread_chunks:
+                                text = str(tchunk or "").strip()
+                                for i in range(0, len(text), 1900):
+                                    await target.send(text[i:i+1900])
 
 threading.Thread(target=stdin_reader, daemon=True).start()
 client.run(TOKEN, log_handler=None)
@@ -2230,6 +3005,7 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
 
     client = discord.Client(intents=intents)
     turn_lock = asyncio.Lock()
+    lore_threads: set[int] = set()
 
     @client.event
     async def on_ready() -> None:
@@ -2246,7 +3022,28 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
     async def on_message(message: discord.Message) -> None:
         if client.user is None:
             return
+        if message.author.id == client.user.id:
+            return
+        if message.author.bot and message.author.id not in allowed_bot_ids:
+            return
         mention_ids = {u.id for u in message.mentions}
+        is_thread = isinstance(message.channel, discord.Thread)
+        replied_to_bot = False
+        ref0 = getattr(message, "reference", None)
+        if ref0 is not None:
+            resolved0 = getattr(ref0, "resolved", None)
+            if resolved0 is not None and getattr(getattr(resolved0, "author", None), "id", None) == client.user.id:
+                replied_to_bot = True
+        in_lore_thread = bool(
+            is_thread
+            and not message.author.bot
+            and (
+                message.channel.id in lore_threads
+                or getattr(message.channel, "owner_id", None) == client.user.id
+                or getattr(getattr(message.channel, "starter_message", None), "author", None) is not None
+                and message.channel.starter_message.author.id == client.user.id
+            )
+        )
         if not should_lore_respond(
             author_id=message.author.id,
             author_is_bot=bool(message.author.bot),
@@ -2256,6 +3053,8 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
             mention_ids=mention_ids,
             dedicated_channel_id=dedicated_channel_id,
             allowed_bot_ids=allowed_bot_ids,
+            replied_to_bot=replied_to_bot,
+            in_lore_thread=in_lore_thread,
         ):
             return
 
@@ -2325,6 +3124,25 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
                                     break
                     if starter is not None:
                         thread_query = strip_bot_mention(getattr(starter, "content", "") or "", client.user.id)
+                history_items: list[dict[str, Any]] = []
+                if is_thread or getattr(message, "reference", None) is not None:
+                    with contextlib.suppress(Exception):
+                        async for hist_msg in message.channel.history(limit=12, before=message, oldest_first=False):
+                            raw_hist = getattr(hist_msg, "clean_content", None) or getattr(hist_msg, "content", "") or ""
+                            text_hist = strip_bot_mention(raw_hist, client.user.id).strip()
+                            if not text_hist:
+                                continue
+                            hist_author = getattr(hist_msg, "author", None)
+                            speaker = (
+                                "お調べ司書"
+                                if getattr(hist_author, "id", None) == client.user.id
+                                else (getattr(hist_author, "display_name", None) or getattr(hist_author, "name", None) or "ユーザー")
+                            )
+                            history_items.append({"id": getattr(hist_msg, "id", None), "speaker": speaker, "content": text_hist})
+                            if len(history_items) >= THREAD_HISTORY_MAX_MESSAGES:
+                                break
+                        history_items.reverse()
+                t_direct0 = time.perf_counter()
                 try:
                     res = await asyncio.to_thread(
                         engine.handle_query,
@@ -2335,10 +3153,31 @@ def _run_direct(cfg: dict[str, Any], token: str, engine: LoreEngine) -> int:
                         mentioned,
                         replied_query,
                         thread_query,
+                        history=history_items or None,
+                        replied_to_bot=replied_to_bot,
+                        in_lore_thread=in_lore_thread,
                         on_progress=_on_progress,
                     )
                     reply = str(res["reply"]).strip()
                     progress_delivered = bool(res.get("progress_delivered", False))
+                    if is_thread:
+                        lore_threads.add(message.channel.id)
+                    append_qa_log(
+                        build_qa_log_entry(
+                            guild_id=getattr(getattr(message, "guild", None), "id", None),
+                            channel_id=getattr(message.channel, "parent_id", None) if is_thread else message.channel.id,
+                            thread_id=message.channel.id if is_thread else None,
+                            question=content,
+                            route=res.get("route") or res.get("mode") or "unknown",
+                            kb=res.get("kb"),
+                            topic=res.get("topic"),
+                            hybrid=res.get("hybrid"),
+                            citations=res.get("citations"),
+                            reply=reply,
+                            latency_s=res.get("latency_s", round(time.perf_counter() - t_direct0, 3)),
+                        ),
+                        engine.qa_log_file,
+                    )
                     logger.info(
                         "Delivered mode=%s topic=%s erased=%s progress_delivered=%s reply=%s",
                         res.get("mode"),
@@ -2487,6 +3326,15 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
             return
         if etype == "message":
             rid = ev["id"]
+            t_ev0 = time.perf_counter()
+            ev_guild_id = ev.get("guild_id")
+            ev_is_thread = bool(ev.get("is_thread", False))
+            ev_parent_id = ev.get("parent_id")
+            ev_ch_id = ev.get("channel_id")
+            ev_thread_id = ev.get("thread_id") if ev_is_thread else None
+            if ev_is_thread and ev_thread_id is None:
+                ev_thread_id = ev_ch_id
+            ev_log_channel_id = ev_parent_id if (ev_is_thread and ev_parent_id is not None) else ev_ch_id
 
             def _send_progress(op_dict: dict[str, str], _rid: Any = rid) -> None:
                 _send_to_worker({"id": _rid, "type": "progress", "op": op_dict["op"], "text": op_dict["text"]})
@@ -2502,6 +3350,9 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
                     mentioned=bool(ev.get("mentioned", False)),
                     replied_query=str(ev.get("replied_query") or ""),
                     thread_query=str(ev.get("thread_query") or ""),
+                    history=ev.get("history"),
+                    replied_to_bot=bool(ev.get("replied_to_bot", False)),
+                    in_lore_thread=bool(ev.get("in_lore_thread", False)),
                     on_progress=_send_progress,
                 )
                 reply = res["reply"]
@@ -2514,6 +3365,22 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
                     final_extra["thread_title"] = res["thread_title"]
                 if res.get("thread_chunks"):
                     final_extra["thread_chunks"] = res["thread_chunks"]
+                append_qa_log(
+                    build_qa_log_entry(
+                        guild_id=ev_guild_id,
+                        channel_id=ev_log_channel_id,
+                        thread_id=ev_thread_id,
+                        question=ev.get("content", ""),
+                        route=res.get("route") or res.get("mode") or "unknown",
+                        kb=res.get("kb"),
+                        topic=res.get("topic"),
+                        hybrid=res.get("hybrid"),
+                        citations=res.get("citations"),
+                        reply=reply,
+                        latency_s=res.get("latency_s", round(time.perf_counter() - t_ev0, 3)),
+                    ),
+                    engine.qa_log_file,
+                )
                 logger.info(
                     "Delivered req_id=%s mode=%s topic=%s erased=%s progress_delivered=%s reply=%s",
                     rid,
@@ -2526,6 +3393,22 @@ def _run_with_container_worker(cfg: dict[str, Any], token: str, engine: LoreEngi
             except Exception as exc:
                 logger.error("Error handling req_id=%s: %s", rid, exc, exc_info=True)
                 reply = ERROR_FALLBACK_REPLY
+                append_qa_log(
+                    build_qa_log_entry(
+                        guild_id=ev_guild_id,
+                        channel_id=ev_log_channel_id,
+                        thread_id=ev_thread_id,
+                        question=ev.get("content", ""),
+                        route="error",
+                        kb=None,
+                        topic=None,
+                        hybrid=None,
+                        citations=[],
+                        reply=reply,
+                        latency_s=round(time.perf_counter() - t_ev0, 3),
+                    ),
+                    engine.qa_log_file,
+                )
             frame_out: dict[str, Any] = {"id": rid, "type": "final", "reply": reply, "progress_delivered": progress_delivered}
             frame_out.update(final_extra)
             _send_to_worker(frame_out)

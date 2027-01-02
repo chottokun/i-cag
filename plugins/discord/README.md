@@ -112,6 +112,13 @@ All IDs, paths, and endpoints are configured via environment variables. Placehol
 | `LORE_SHELF_TTL_SECONDS` | No | unset | Optional maximum age (seconds) for compiled shelf `baked_at` timestamps; expired or undated snapshots trigger Wait Switch escalation and are rejected before restoring. |
 | `LORE_EXPECTED_KB_VERSION` | No | unset | Optional expected KB version string (`kb_version` or `snapshot_sha256`); mismatched snapshots trigger Wait Switch escalation and are rejected before restoring. |
 | `LORE_FAILURES_FILE` | No | unset | Optional `failures.jsonl` path used by `LoreEngine.record_failure()` for append-only failure logging (`miss\|stale\|use\|trigger\|drift`). |
+| `LORE_EXTRA_MANIFEST_PATHS` | No | unset | Optional `os.pathsep`-separated extra shelf manifest paths; their items are merged into the topic index with per-item shelf dirs. |
+| `LORE_KB_SPECS_FILE` | No | unset | Optional JSON list `[{kb, kb_dir, embed_cache}]` enabling multi-KB topic scoring (requires `LORE_EXTRACT_PY` + `LORE_EMBED_PYTHON`). |
+| `LORE_EXTRACT_PY` | No | unset | Concept-extraction module used by the multi-KB scorer subprocess. |
+| `LORE_EMBED_PYTHON` | No | unset | Python interpreter (with embedding deps) for the multi-KB scorer subprocess. |
+| `LORE_QA_LOG_FILE` | No | unset | Optional append-only QA log JSONL (question/route/kb/topic/citations/latency; no usernames or user IDs). |
+| `LORE_DEEP_LLAMA_CONTAINER` | No | unset | When set and `LORE_DEEP_LLAMA_URL` is unset, discover the deep llama-server IP via `docker inspect`. |
+| `LORE_DEEP_LLAMA_PORT` | No | `8086` | Port used with `LORE_DEEP_LLAMA_CONTAINER` discovery. |
 
 > **Dedicated shelf slot note**: Default `docker-compose.yml` configures `-np 2 -c 8192` (`CAG_CHAT_SLOT=0`, `CAG_EXTRACT_SLOT=1`, and `!deep` also defaults to `slot=1`). To enable `LORE_SHELF_DEDICATED_SLOT=1` safely without colliding with chat, extraction, Dreaming, or `!deep` ReACT, run `llama-server` with `-np 3` (scaling `-c`, e.g., `-c 12288`, with `--swa-full` enabled) and assign `LORE_SHELF_SLOT=2` exclusively to Lore.
 
