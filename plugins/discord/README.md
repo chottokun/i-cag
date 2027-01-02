@@ -108,6 +108,10 @@ All IDs, paths, and endpoints are configured via environment variables. Placehol
 | `LORE_DEEP_DEBUG` | No | `0` | Always show debug diagnostics (`ms`, tokens, raw JSON, observations) during `!deep` runs (`!deep --debug <質問>` overrides per turn). |
 | `LORE_DEEP_POST_PER_STEP` | No | `0` | `0` updates one progress message in place via `edit`; `1` posts each step as a separate message. |
 | `LORE_DEEP_TRACE_FILE` | No | unset | Optional JSONL file path to append `StepEvent` traces for `!deep` runs. |
+| `LORE_WAIT_SWITCH` | No | `1` | Enable deterministic 4-trigger Wait Switch on compiled shelf turns (`1` or `0`). When triggered, Lore bypasses the snapshot and escalates to `LORE_DEEP_KB_ROOT` (or returns `thinking_required` if unconfigured). |
+| `LORE_SHELF_TTL_SECONDS` | No | unset | Optional maximum age (seconds) for compiled shelf `baked_at` timestamps; expired or undated snapshots trigger Wait Switch escalation and are rejected before restoring. |
+| `LORE_EXPECTED_KB_VERSION` | No | unset | Optional expected KB version string (`kb_version` or `snapshot_sha256`); mismatched snapshots trigger Wait Switch escalation and are rejected before restoring. |
+| `LORE_FAILURES_FILE` | No | unset | Optional `failures.jsonl` path used by `LoreEngine.record_failure()` for append-only failure logging (`miss\|stale\|use\|trigger\|drift`). |
 
 > **Dedicated shelf slot note**: Default `docker-compose.yml` configures `-np 2 -c 8192` (`CAG_CHAT_SLOT=0`, `CAG_EXTRACT_SLOT=1`, and `!deep` also defaults to `slot=1`). To enable `LORE_SHELF_DEDICATED_SLOT=1` safely without colliding with chat, extraction, Dreaming, or `!deep` ReACT, run `llama-server` with `-np 3` (scaling `-c`, e.g., `-c 12288`, with `--swa-full` enabled) and assign `LORE_SHELF_SLOT=2` exclusively to Lore.
 

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from collections import deque
+from typing import Any
 
 PLUGIN_DIR = pathlib.Path(__file__).resolve().parent
 
@@ -994,6 +995,234 @@ class TestLoreDirectShelfIntegration(unittest.TestCase):
             self.assertEqual(kwargs2["slot"], 2)
             self.assertFalse(kwargs2["erase_after"])
             self.assertTrue(kwargs2["skip_restore_if_loaded"])
+
+
+class TestLoreCognitiveCircuitWiring(unittest.TestCase):
+    """End-to-end wiring tests for Wait Switch, staleness, escalation, and failures.jsonl in LoreEngine."""
+
+    def _setup_env(
+        self,
+        root: pathlib.Path,
+        *,
+        manifest_item: dict[str, Any] | None = None,
+        extra_env: dict[str, str] | None = None,
+        kb_concepts: dict[str, str] | None = None,
+    ) -> tuple[lore_bot.LoreEngine, dict[str, Any], Any]:
+        import json
+
+        shelf_dir = root / "shelf"
+        snap_dir = root / "snapshots"
+        shelf_dir.mkdir(exist_ok=True)
+        snap_dir.mkdir(exist_ok=True)
+        (shelf_dir / "shelf_agents.bin").write_bytes(b"SNAP")
+        (shelf_dir / "agents.txt").write_text("excerpt", encoding="utf-8")
+        item = manifest_item or {
+            "topic": "agents",
+            "snapshot_file": "shelf_agents.bin",
+            "excerpt_file": "agents.txt",
+            "kb_version": "kb-v1",
+            "baked_at": "2027-01-02T00:00:00+00:00",
+        }
+        manifest = shelf_dir / "manifest.json"
+        manifest.write_text(json.dumps({"items": [item]}), encoding="utf-8")
+        persona = root / "persona.txt"
+        persona.write_text("司書です。", encoding="utf-8")
+        contract = root / "contract.txt"
+        contract.write_text("出典を明記。", encoding="utf-8")
+        delegate = root / "delegate.py"
+        delegate.write_text(
+            "def score_utterances(manifest, texts):\n"
+            "    return {'results': [{'route': 'delegate', 'selected_topic': 'agents', "
+            "'best_hybrid_score': 0.9, 'best_bm25_max': 15.0, 'best_emb_max': 0.9, "
+            "'best_candidate': 'agents', 'score_ms': 0.1}]}\n"
+            "def extract_concept_ids(text):\n"
+            "    return ['alloy-main']\n",
+            encoding="utf-8",
+        )
+        env: dict[str, str] = {
+            "LORE_SHELF_DIR": str(shelf_dir),
+            "LORE_MANIFEST_PATH": str(manifest),
+            "LORE_DELEGATE_SCRIPT": str(delegate),
+            "LORE_PERSONA_FILE": str(persona),
+            "LORE_CONTRACT_FILE": str(contract),
+            "LORE_SLOT_LOCK_FILE": str(root / "slot0.lock"),
+            "LORE_LLAMA_URL": "http://127.0.0.1:8086",
+            "LORE_SNAPSHOT_DIR": str(snap_dir),
+            "LORE_SHELF_SLOT": "0",
+        }
+        if kb_concepts:
+            kb_dir = root / "kb-test"
+            concepts_dir = kb_dir / "concepts"
+            concepts_dir.mkdir(parents=True, exist_ok=True)
+            for cid, text in kb_concepts.items():
+                (concepts_dir / f"{cid}.md").write_text(text, encoding="utf-8")
+            env["LORE_DEEP_KB_ROOT"] = str(kb_dir)
+        if extra_env:
+            env.update(extra_env)
+        cfg = lore_bot.load_config(env)
+        engine = lore_bot.LoreEngine(cfg)
+        mods = lore_bot._load_knowledge_shelf_package()
+        return engine, cfg, mods["knowledge_shelf.shelf"]
+
+    def test_load_config_cognitive_env_defaults_and_overrides(self) -> None:
+        cfg_default = lore_bot.load_config({})
+        self.assertTrue(cfg_default["wait_switch_enabled"])
+        self.assertIsNone(cfg_default["shelf_ttl_sec"])
+        self.assertIsNone(cfg_default["expected_kb_version"])
+        self.assertIsNone(cfg_default["failures_file"])
+
+        cfg_set = lore_bot.load_config(
+            {
+                "LORE_WAIT_SWITCH": "0",
+                "LORE_SHELF_TTL_SECONDS": "0",
+                "LORE_EXPECTED_KB_VERSION": "kb-v9",
+                "LORE_FAILURES_FILE": "~/logs/failures.jsonl",
+            }
+        )
+        self.assertFalse(cfg_set["wait_switch_enabled"])
+        self.assertEqual(cfg_set["shelf_ttl_sec"], 0.0)
+        self.assertEqual(cfg_set["expected_kb_version"], "kb-v9")
+        self.assertEqual(cfg_set["failures_file"], pathlib.Path("~/logs/failures.jsonl").expanduser())
+
+    def test_reflex_clean_vs_wait_switch_escalations_and_disable(self) -> None:
+        from unittest import mock
+
+        fake_shelf_res = {
+            "topic": "agents",
+            "answer": "通常回答 (alloy-main)。",
+            "restore_ms": 3.0,
+            "cache_n": 100,
+            "gen_s": 0.1,
+            "total_s": 0.11,
+            "slot_erased": True,
+            "temp_snap_deleted": False,
+            "stage_mode": "hardlink",
+            "restore_skipped": False,
+        }
+
+        # 1. Clean query stays on reflex and forwards staleness args
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine, _cfg, shelf_mod = self._setup_env(
+                pathlib.Path(tmpdir),
+                extra_env={"LORE_EXPECTED_KB_VERSION": "kb-v1"},
+            )
+            with mock.patch.object(shelf_mod, "restore_and_query", return_value=fake_shelf_res) as spy_rq:
+                res = engine.handle_query("合金の概要", "Alice", 1, 10, True)
+            self.assertEqual(res["mode"], "shelf_answer")
+            self.assertFalse(res["wait_switch"]["should_wait"])
+            self.assertEqual(spy_rq.call_args.kwargs["expected_kb_version"], "kb-v1")
+
+        # 2. Negation query escalates to deep_kb_roots without touching shelf
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine, _cfg, shelf_mod = self._setup_env(
+                pathlib.Path(tmpdir),
+                kb_concepts={
+                    "alloy-main": (
+                        "---\ntitle: Fe-Si-B-Nb-Cu Alloy\ndescription: Co-free soft magnetic alloy\n---\n## 主張\nFe-Si-B-Nb-Cu summary.\n"
+                    )
+                },
+            )
+            with (
+                mock.patch.object(shelf_mod, "restore_and_query", side_effect=AssertionError("shelf must not run")),
+                mock.patch.object(lore_bot, "ask_librarian_standalone", side_effect=AssertionError("docker must not run")),
+            ):
+                res = engine.handle_query("Coフリーの Fe-Si-B-Nb-Cu 合金は？", "Alice", 1, 10, True)
+            self.assertEqual(res["mode"], "deep_graph_map")
+            self.assertEqual(res["escalated_from"], "shelf")
+            self.assertTrue(res["bypass_reflex"])
+            self.assertIn("deterministic_calc_or_negation", res["wait_switch"]["reasons"])
+            self.assertIn("Wait Switch", res["reply"])
+            self.assertTrue(all(len(c) <= 1900 for c in res["reply_chunks"]))
+
+        # 3. Stale shelf without deep_kb_roots returns thinking_required safely
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine, _cfg, shelf_mod = self._setup_env(
+                pathlib.Path(tmpdir),
+                manifest_item={
+                    "topic": "agents",
+                    "snapshot_file": "shelf_agents.bin",
+                    "excerpt_file": "agents.txt",
+                    "kb_version": "kb-old",
+                    "baked_at": "2026-01-01T00:00:00+00:00",
+                },
+                extra_env={"LORE_EXPECTED_KB_VERSION": "kb-new"},
+            )
+            with mock.patch.object(shelf_mod, "restore_and_query", side_effect=AssertionError("must not restore stale shelf")):
+                res = engine.handle_query("合金の概要", "Alice", 1, 10, True)
+            self.assertEqual(res["mode"], "thinking_required")
+            self.assertTrue(res["bypass_reflex"])
+            self.assertIn("stale_shelf", res["wait_switch"]["reasons"])
+            self.assertEqual(res["citations"], [])
+
+        # 4. Live OKF x-okfkb-needs-reaudit escalates cleanly with deep_llama_slot=0 and deep_mode=react (no deadlock!)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine, _cfg, shelf_mod = self._setup_env(
+                pathlib.Path(tmpdir),
+                extra_env={"LORE_DEEP_MODE": "react", "LORE_DEEP_LLAMA_SLOT": "0"},
+                kb_concepts={
+                    "alloy-main": (
+                        "---\n"
+                        "title: Alloy Main\n"
+                        "description: Soft magnetic alloy details\n"
+                        "x-okfkb-needs-reaudit:\n"
+                        "  - parent: concepts/base.md\n"
+                        "    reason: correction:spec\n"
+                        '    at: "2027-01-01"\n'
+                        "---\n"
+                        "## 主張\nNeeds reaudit.\n"
+                    )
+                },
+            )
+            ra_mods = lore_bot._load_react_agent_package()
+            llm_mod = ra_mods["react_agent.llm"]
+
+            class _FakeClient:
+                def __init__(self, **_kwargs: Any) -> None:
+                    self.enable_thinking = False
+
+                def complete(self, _messages: Any, **_kwargs: Any) -> Any:
+                    return llm_mod.LLMResponse(
+                        content='{"thought":"done","action":"final","action_input":{},"final_answer":"再監査確認 (alloy-main)。"}',
+                        elapsed_ms=1.0,
+                    )
+
+            with (
+                mock.patch.object(shelf_mod, "restore_and_query", side_effect=AssertionError("shelf must not run")),
+                mock.patch.object(llm_mod, "LlamaHttpClient", _FakeClient),
+            ):
+                res = engine.handle_query("Alloy Main の詳細", "Alice", 1, 10, True)
+            self.assertEqual(res["mode"], "deep_answer")
+            self.assertEqual(res["escalated_from"], "shelf")
+            self.assertTrue(res["bypass_reflex"])
+            self.assertIn("reaudit_or_conflict", res["wait_switch"]["reasons"])
+
+        # 5. LORE_WAIT_SWITCH=0 disables escalation
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine, _cfg, shelf_mod = self._setup_env(
+                pathlib.Path(tmpdir),
+                extra_env={"LORE_WAIT_SWITCH": "0"},
+            )
+            with mock.patch.object(shelf_mod, "restore_and_query", return_value=fake_shelf_res):
+                res = engine.handle_query("Coフリーの合金は？", "Alice", 1, 10, True)
+            self.assertEqual(res["mode"], "shelf_answer")
+            self.assertFalse(res["wait_switch"]["should_wait"])
+
+    def test_record_failure_helper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            engine_unset, _cfg, _shelf = self._setup_env(root)
+            with self.assertRaises(ValueError):
+                engine_unset.record_failure(query="q", got="a", expected="b", cause="miss")
+
+            log_path = root / "failures.jsonl"
+            engine_set, _cfg2, _shelf2 = self._setup_env(root, extra_env={"LORE_FAILURES_FILE": str(log_path)})
+            rec = engine_set.record_failure(query="Coフリー", got="reflex", expected="thinking", cause="trigger")
+            self.assertEqual(rec["cause"], "trigger")
+            self.assertTrue(log_path.exists())
+            mods = lore_bot._load_knowledge_shelf_package()
+            rows = mods["knowledge_shelf.failures"].load_failures(log_path)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["query"], "Coフリー")
 
 
 if __name__ == "__main__":

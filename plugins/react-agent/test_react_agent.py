@@ -1953,5 +1953,148 @@ Clean claim
             self.assertFalse(clean.flag_domain_conflict)
 
 
+class TestCognitiveCircuitWiring(unittest.TestCase):
+    def _write_concept(self, root: pathlib.Path, cid: str, text: str) -> None:
+        path = root / "concepts" / f"{cid}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_evidence_search_broker_graph_map_and_agent_wiring(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_concept(
+                root,
+                "alloy-primary",
+                """---
+title: Alloy Primary Spec
+description: Fe-Si-B-Nb-Cu verified soft magnetic alloy spec
+basis: external
+event_at: "2026-05-01"
+verified:
+  - by: reviewer
+    at: "2026-05-02"
+x-okfkb-needs-reaudit:
+  - parent: concepts/base.md
+    reason: correction:spec
+    at: "2027-01-01"
+flag_domain_conflict: true
+---
+## 主張
+Verified Bs = 1.2 T.
+## 関連概念
+- [alloy-draft](alloy-draft.md)
+""",
+            )
+            self._write_concept(
+                root,
+                "alloy-draft",
+                """---
+title: Alloy Draft Synthesis
+description: Fe-Si-B-Nb-Cu dreaming note
+basis: dreaming
+event_at: "2026-12-01"
+---
+## 主張
+Draft Bs = 0.8 T.
+""",
+            )
+            self._write_concept(
+                root,
+                "clean-node",
+                """---
+title: Clean Node
+description: Ordinary clean reference concept
+---
+## 主張
+Clean summary.
+""",
+            )
+            tk = tools.OkfKbToolkit(root)
+            ev_idx = tk.get_evidence_index()
+            ev_mod = sys.modules["react_agent.evidence_context"]
+
+            # evidence_context formatters surface flags only when set
+            ev_flagged = ev_idx.query("alloy-primary")
+            self.assertIn("NEEDS_REAUDIT", ev_mod.format_evidence_context_text(ev_flagged, tk.concepts))
+            self.assertIn("DOMAIN_CONFLICT", ev_mod.format_evidence_context_text(ev_flagged, tk.concepts))
+            self.assertIn("NEEDS_REAUDIT", ev_mod.format_concept_provenance_block(ev_flagged))
+            self.assertIn("DOMAIN_CONFLICT", ev_mod.format_graph_evidence_block([ev_flagged], tk.concepts))
+
+            ev_clean = ev_idx.query("clean-node")
+            self.assertNotIn("NEEDS_REAUDIT", ev_mod.format_evidence_context_text(ev_clean, tk.concepts))
+            self.assertNotIn("DOMAIN_CONFLICT", ev_mod.format_concept_provenance_block(ev_clean))
+
+            # search_kb surfaces badges & meta; evidence_context meta exposes booleans
+            sr = tk.search_kb("Fe-Si-B-Nb-Cu")
+            self.assertIn("[NEEDS_REAUDIT]", sr.content)
+            self.assertIn("[DOMAIN_CONFLICT]", sr.content)
+            self.assertIn("alloy-primary", sr.meta["needs_reaudit_ids"])
+            self.assertIn("alloy-primary", sr.meta["conflict_ids"])
+
+            ec = tk.evidence_context("alloy-primary")
+            self.assertTrue(ec.meta["provenance"]["needs_reaudit"])
+            self.assertTrue(ec.meta["provenance"]["flag_domain_conflict"])
+
+            # build_broker_context orders primary verified before dreaming derived
+            bundle = tk.build_broker_context(["alloy-draft", "alloy-primary"])
+            self.assertEqual(bundle["ordered_ids"], ["alloy-primary", "alloy-draft"])
+            self.assertEqual(bundle["needs_reaudit_ids"], ["alloy-primary"])
+            self.assertEqual(bundle["domain_conflict_ids"], ["alloy-primary"])
+            self.assertIn("## [権威1] 一次証跡・検証済み正本", bundle["formatted"])
+
+            # graph_map surfaces broker_context, evidence_summary, and compact_card warning footer
+            gm_flagged = graph_map.build_graph_map(tk, "Fe-Si-B-Nb-Cu")
+            self.assertIn("alloy-primary", gm_flagged.evidence_summary["needs_reaudit_ids"])
+            self.assertIn("alloy-primary", gm_flagged.evidence_summary["domain_conflict_ids"])
+            self.assertEqual(gm_flagged.evidence_summary["authority_ordered_ids"][0], "alloy-primary")
+            self.assertIn("NEEDS_REAUDIT=1", gm_flagged.compact_card)
+            self.assertIn("DOMAIN_CONFLICT=1", gm_flagged.compact_card)
+            self.assertIn("## 権威順・時系列コンテキスト (MemoryBroker)", gm_flagged.attachment_markdown)
+            self.assertIn("broker_context", gm_flagged.to_dict())
+
+            # Clean KB gets zero warning footer line on compact_card
+            gm_clean = graph_map.build_graph_map(tk, "Ordinary clean reference")
+            self.assertNotIn("NEEDS_REAUDIT", gm_clean.compact_card)
+            self.assertNotIn("DOMAIN_CONFLICT", gm_clean.compact_card)
+            self.assertNotIn("⚠️ 要確認", gm_clean.compact_card)
+
+            # ReactAgent injects MemoryBroker context into synthesis and forwards cognitive fields
+            reg = tools.ToolRegistry()
+            tk.register_tools(reg)
+            fake_llm = ScriptedLLM(
+                [
+                    json.dumps(
+                        {
+                            "thought": "Search flagged alloy first",
+                            "action": "search_kb",
+                            "action_input": {"query": "Fe-Si-B-Nb-Cu", "top_k": 2},
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "Synthesis answer referencing (alloy-primary) and (alloy-draft).",
+                ]
+            )
+            ra = agent.ReactAgent(
+                fake_llm,
+                reg,
+                agent.AgentConfig(max_steps=1),
+                kb_concept_count=tk.concept_count,
+                concepts=tk.concepts,
+            )
+            result = ra.run("Coフリーの Fe-Si-B-Nb-Cu は？")
+            synth_prompt = fake_llm.calls[-1]["messages"][-1]["content"]
+            self.assertIn("権威順・時系列順の根拠（MemoryBroker）", synth_prompt)
+            self.assertIn("alloy-primary", synth_prompt)
+            self.assertTrue(result.wait_switch["should_wait"])
+            self.assertIn("deterministic_calc_or_negation", result.wait_switch["reasons"])
+            self.assertIn("reaudit_or_conflict", result.wait_switch["reasons"])
+            self.assertEqual(result.needs_reaudit_ids, ["alloy-primary"])
+            self.assertEqual(result.domain_conflict_ids, ["alloy-primary"])
+            self.assertIn("## [権威1] 一次証跡・検証済み正本", result.broker_context)
+            final_ev = [ev for ev in result.events if ev.kind == "final_answer"][-1]
+            self.assertEqual(final_ev.data["needs_reaudit_ids"], ["alloy-primary"])
+            self.assertEqual(final_ev.data["domain_conflict_ids"], ["alloy-primary"])
+
+
 if __name__ == "__main__":
     unittest.main()

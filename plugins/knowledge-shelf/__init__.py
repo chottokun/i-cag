@@ -9,7 +9,10 @@ baking, and shelf manifest/restore management.
 __all__ = [
     "adapters",
     "bake",
+    "broker",
+    "failures",
     "search",
     "select",
     "shelf",
+    "wait_switch",
 ]

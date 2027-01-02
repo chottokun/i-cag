@@ -10,11 +10,31 @@ Supports:
 from __future__ import annotations
 
 import collections
+import importlib.util
 import math
+import sys
 from pathlib import Path
 from typing import Any
 
 from .search import normalize
+
+
+def _load_broker_module() -> Any:
+    """Lazy-load sibling ``broker.py`` without breaking standalone importlib loaders."""
+    pkg_name = __package__ or "knowledge_shelf"
+    mod_name = f"{pkg_name}.broker"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    mod_path = Path(__file__).resolve().parent / "broker.py"
+    spec = importlib.util.spec_from_file_location(mod_name, str(mod_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load module {mod_name} from {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
 
 CARD_FORMATS: tuple[str, ...] = ("compact", "full")
 DEFAULT_TOKEN_BUDGET = 1200
@@ -235,6 +255,20 @@ def render_excerpt(
     return header + "\n\n".join(blocks) + "\n"
 
 
+def render_broker_excerpt(
+    header: str,
+    included_ids: list[str],
+    concepts: dict[str, dict[str, Any]],
+) -> str:
+    """Render included concepts ordered and annotated via ``broker.format_broker_context``."""
+    if not included_ids:
+        return header
+    broker_mod = _load_broker_module()
+    items = broker_mod.memory_items_from_okf_concepts(concepts, included_ids)
+    body = broker_mod.format_broker_context(items)
+    return header + body
+
+
 def build_excerpt_and_manifest(
     topic: str,
     terms: list[str],
@@ -253,39 +287,45 @@ def build_excerpt_and_manifest(
     scoring: str = "hybrid",
     query_text: str | None = None,
     retrieval_meta: dict[str, Any] | None = None,
+    order_mode: str = "hop",
 ) -> tuple[str, dict[str, Any]]:
     """Deterministically pack subgraph concepts into ``token_budget`` and return ``(excerpt, manifest)``."""
-    ordered_ids = sorted(hop_map.keys(), key=lambda cid: (hop_map[cid], cid))
+    if order_mode not in ("hop", "broker"):
+        raise ValueError(f"Unsupported order_mode={order_mode!r}; expected 'hop' or 'broker'")
+
+    if order_mode == "broker":
+        broker_mod = _load_broker_module()
+        raw_items = broker_mod.memory_items_from_okf_concepts(concepts, list(hop_map.keys()))
+        ordered_ids = [it.item_id for it in broker_mod.order_for_presentation(raw_items)]
+    else:
+        ordered_ids = sorted(hop_map.keys(), key=lambda cid: (hop_map[cid], cid))
 
     header = f"# {topic}\n\n"
     max_chars = int(token_budget / tokens_per_char)
+
+    def _render(ids: list[str]) -> str:
+        if order_mode == "broker":
+            return render_broker_excerpt(header, ids, concepts)
+        return render_excerpt(
+            header=header,
+            included_ids=ids,
+            concepts=concepts,
+            all_subgraph_edges=all_subgraph_edges,
+            card_format=card_format,
+            claim_max_chars=claim_max_chars,
+        )
 
     included_ids: list[str] = []
     cut_ids: list[str] = []
 
     for cid in ordered_ids:
         trial_ids = included_ids + [cid]
-        trial_excerpt = render_excerpt(
-            header=header,
-            included_ids=trial_ids,
-            concepts=concepts,
-            all_subgraph_edges=all_subgraph_edges,
-            card_format=card_format,
-            claim_max_chars=claim_max_chars,
-        )
-        if len(trial_excerpt) <= max_chars:
+        if len(_render(trial_ids)) <= max_chars:
             included_ids.append(cid)
         else:
             cut_ids.append(cid)
 
-    excerpt = render_excerpt(
-        header=header,
-        included_ids=included_ids,
-        concepts=concepts,
-        all_subgraph_edges=all_subgraph_edges,
-        card_format=card_format,
-        claim_max_chars=claim_max_chars,
-    )
+    excerpt = _render(included_ids)
     char_count = len(excerpt)
     token_est = round(char_count * tokens_per_char, 1)
 
@@ -294,13 +334,25 @@ def build_excerpt_and_manifest(
     edge_type_counts = dict(sorted(collections.Counter(e["type"] for e in relations_used).items()))
     anchor_score_map = {cid: {"score": s, "matched_terms": m} for cid, s, m in anchors_info}
 
+    reaudit_ids = [cid for cid in included_ids if bool(concepts[cid].get("needs_reaudit"))]
+    conflict_ids = [cid for cid in included_ids if bool(concepts[cid].get("flag_domain_conflict"))]
+
     manifest: dict[str, Any] = {
         "topic": topic,
         "query_terms": terms,
         "query_text": query_text if query_text is not None else " ".join(terms),
         "kb_root": str(kb_root),
+        "needs_reaudit": bool(reaudit_ids),
+        "flag_domain_conflict": bool(conflict_ids),
+        "cognitive_flags": {
+            "needs_reaudit": bool(reaudit_ids),
+            "flag_domain_conflict": bool(conflict_ids),
+            "reaudit_ids": reaudit_ids,
+            "conflict_ids": conflict_ids,
+        },
         "parameters": {
             "card_format": card_format,
+            "order_mode": order_mode,
             "scoring": scoring,
             "term_idf": term_idf,
             "token_budget": token_budget,
@@ -325,6 +377,9 @@ def build_excerpt_and_manifest(
                 "is_anchor": cid in anchor_score_map,
                 "title": concepts[cid]["title"],
                 "path": concepts[cid]["path"],
+                "epistemic_tier": concepts[cid].get("epistemic_tier"),
+                "needs_reaudit": bool(concepts[cid].get("needs_reaudit")),
+                "flag_domain_conflict": bool(concepts[cid].get("flag_domain_conflict")),
             }
             for cid in included_ids
         ],

@@ -18,6 +18,7 @@ or personal identifiers.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import hashlib
 import json
 import os
@@ -168,7 +169,7 @@ def compile_prefix(
 def bake_topics(
     persona_text: str,
     contract_text: str,
-    items: list[dict[str, str]],
+    items: list[dict[str, Any]],
     *,
     llama_url: str = DEFAULT_LLAMA_URL,
     snapshot_dir: pathlib.Path = DEFAULT_SNAPSHOT_DIR,
@@ -209,25 +210,31 @@ def bake_topics(
                 _, save_s = slot_action(llama_url, slot, "save", snap_name)
                 snap_bytes = snap_path.stat().st_size
 
-            baked.append(
-                {
-                    "topic": topic,
-                    "snapshot_name": snap_name,
-                    "snapshot_sha256": sha256_file(snap_path),
-                    "bytes": snap_bytes,
-                    "mib": round(snap_bytes / (1024 * 1024), 2),
-                    "persona_tokens": persona_tokens,
-                    "contract_tokens": contract_tokens,
-                    "knowledge_tokens": kb_tokens,
-                    "system_tokens": sys_tokens,
-                    "prompt_n": comp["prompt_n"],
-                    "prompt_ms": comp["prompt_ms"],
-                    "prompt_per_second": comp["prompt_per_second"],
-                    "compile_wall_s": comp["wall_s"],
-                    "save_ms": round(save_s * 1000.0, 2),
-                    "bake_seconds": round(comp["wall_s"] + save_s, 4),
-                }
-            )
+            entry: dict[str, Any] = {
+                "topic": topic,
+                "snapshot_name": snap_name,
+                "snapshot_sha256": sha256_file(snap_path),
+                "baked_at": datetime.datetime.now(datetime.UTC).isoformat(),
+                "bytes": snap_bytes,
+                "mib": round(snap_bytes / (1024 * 1024), 2),
+                "persona_tokens": persona_tokens,
+                "contract_tokens": contract_tokens,
+                "knowledge_tokens": kb_tokens,
+                "system_tokens": sys_tokens,
+                "prompt_n": comp["prompt_n"],
+                "prompt_ms": comp["prompt_ms"],
+                "prompt_per_second": comp["prompt_per_second"],
+                "compile_wall_s": comp["wall_s"],
+                "save_ms": round(save_s * 1000.0, 2),
+                "bake_seconds": round(comp["wall_s"] + save_s, 4),
+            }
+            if item.get("kb_version") is not None:
+                entry["kb_version"] = str(item["kb_version"])
+            if bool(item.get("needs_reaudit")):
+                entry["needs_reaudit"] = True
+            if bool(item.get("flag_domain_conflict")):
+                entry["flag_domain_conflict"] = True
+            baked.append(entry)
     finally:
         with contextlib.suppress(Exception):
             slot_action(llama_url, slot, "erase")

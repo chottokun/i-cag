@@ -1637,6 +1637,15 @@ def _format_path_steps(steps: tuple[PathStep, ...]) -> str:
     return " ".join(segs)
 
 
+def _format_flag_badges(prov: ConceptProvenance) -> list[str]:
+    badges: list[str] = []
+    if prov.needs_reaudit:
+        badges.append("NEEDS_REAUDIT")
+    if prov.flag_domain_conflict:
+        badges.append("DOMAIN_CONFLICT")
+    return badges
+
+
 def format_evidence_context_text(
     result: EvidenceContextResult,
     concepts: dict[str, dict[str, Any]],
@@ -1652,6 +1661,10 @@ def format_evidence_context_text(
     title = str(concepts.get(result.concept_id, {}).get("title") or result.concept_id)
     lines: list[str] = [f"### 根拠・時間軸コンテキスト: {title} (`{result.concept_id}`)"]
 
+    if prov.needs_reaudit:
+        lines.append("- ⚠ 再監査フラグ: NEEDS_REAUDIT（親概念の更新により要再監査）")
+    if prov.flag_domain_conflict:
+        lines.append("- ⚠ 矛盾フラグ: DOMAIN_CONFLICT（ドメイン制約の矛盾あり）")
     if prov.basis:
         lines.append(f"- 根拠区分: `{prov.basis}`")
     lines.append(f"- {_format_recorded_line(prov)}")
@@ -1756,6 +1769,9 @@ def format_concept_provenance_block(
         return ""
     prov = result.provenance
     lines: list[str] = ["### 根拠・時刻メタ"]
+    badges = _format_flag_badges(prov)
+    if badges:
+        lines.append(f"- ⚠ 状態フラグ: {' / '.join(badges)}")
     meta_parts: list[str] = []
     if prov.basis:
         meta_parts.append(f"根拠区分: `{prov.basis}`")
@@ -1797,6 +1813,9 @@ def format_graph_evidence_block(
         prov = res.provenance
         title = str(concepts.get(res.concept_id, {}).get("title") or res.concept_id)
         lines: list[str] = [f"### {title} (`{res.concept_id}`)"]
+        badges = _format_flag_badges(prov)
+        if badges:
+            lines.append(f"- ⚠ 状態フラグ: {' / '.join(badges)}")
         meta: list[str] = []
         if prov.basis:
             meta.append(f"根拠区分: `{prov.basis}`")
