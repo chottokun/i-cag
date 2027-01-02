@@ -996,5 +996,89 @@ class TestLoreDirectShelfIntegration(unittest.TestCase):
             self.assertTrue(kwargs2["skip_restore_if_loaded"])
 
 
+class TestWaitSwitchAndFailuresWiring(unittest.TestCase):
+    def test_decide_escalation_pure_helper(self) -> None:
+        items = {"agents": {"topic": "agents"}, "serving": {"topic": "serving"}}
+        ws_on = {"should_wait": True, "mode": "thinking", "reasons": ["deterministic_calc_or_negation"]}
+        ws_off = {"should_wait": False, "mode": "reflex", "reasons": []}
+
+        # Escalates direct -> delegate when best_candidate is in items
+        self.assertEqual(
+            lore_bot.decide_escalation("direct", None, "agents", items, ws_on),
+            ("delegate", "agents", True),
+        )
+        # Leaves delegate unchanged
+        self.assertEqual(
+            lore_bot.decide_escalation("delegate", "serving", "agents", items, ws_on),
+            ("delegate", "serving", False),
+        )
+        # Does not escalate when best_candidate missing from items
+        self.assertEqual(
+            lore_bot.decide_escalation("direct", None, "unknown", items, ws_on),
+            ("direct", None, False),
+        )
+        # Does not escalate when should_wait is False or wait_result is None
+        self.assertEqual(
+            lore_bot.decide_escalation("direct", None, "agents", items, ws_off),
+            ("direct", None, False),
+        )
+        self.assertEqual(
+            lore_bot.decide_escalation("direct", None, "agents", items, None),
+            ("direct", None, False),
+        )
+
+    def test_load_config_parses_failures_file(self) -> None:
+        cfg_empty = lore_bot.load_config({})
+        self.assertIsNone(cfg_empty["failures_file"])
+        cfg_set = lore_bot.load_config({"LORE_FAILURES_FILE": "/tmp/test-failures.jsonl"})
+        self.assertEqual(cfg_set["failures_file"], pathlib.Path("/tmp/test-failures.jsonl"))
+
+    def test_record_wait_failure_and_fail_soft(self) -> None:
+        import json
+        from unittest import mock
+
+        failures_mod = lore_bot._load_failures_module()
+        self.assertIsNotNone(failures_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fpath = pathlib.Path(tmp) / "failures.jsonl"
+            ok = lore_bot._record_wait_failure(
+                fpath,
+                failures_mod,
+                query="10 + 20 は？",
+                got="direct",
+                expected="thinking/delegate",
+                cause="trigger",
+            )
+            self.assertTrue(ok)
+            lines = fpath.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            rec = json.loads(lines[0])
+            self.assertEqual(
+                rec,
+                {
+                    "query": "10 + 20 は？",
+                    "got": "direct",
+                    "expected": "thinking/delegate",
+                    "cause": "trigger",
+                },
+            )
+
+            # Fail-soft when module raises
+            broken_mod = mock.Mock()
+            broken_mod.record_failure.side_effect = OSError("disk full")
+            self.assertFalse(
+                lore_bot._record_wait_failure(
+                    fpath,
+                    broken_mod,
+                    query="10 + 20 は？",
+                    got="direct",
+                )
+            )
+            # Fail-soft when disabled
+            self.assertFalse(lore_bot._record_wait_failure(None, failures_mod, query="x", got="direct"))
+            self.assertFalse(lore_bot._record_wait_failure(fpath, None, query="x", got="direct"))
+
+
 if __name__ == "__main__":
     unittest.main()

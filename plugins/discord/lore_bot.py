@@ -9,10 +9,14 @@ Architecture:
 - Loads the Discord bot token from LORE_BOT_TOKEN or LORE_BOT_TOKEN_FILE
   (never printed; redacted in logs).
 - Scores incoming questions with a configurable topic-scoring module
-  (LORE_DELEGATE_SCRIPT), restores the matching compiled shelf snapshot into
-  the i-cag gateway container (LORE_GATEWAY_CONTAINER), queries the librarian
-  persona (LORE_PERSONA_FILE), and erases slot 0 / deletes the temporary
-  snapshot after each turn.
+  (LORE_DELEGATE_SCRIPT), evaluates the deterministic wait switch
+  (plugins/knowledge-shelf/wait_switch.py, fail-soft) to escalate matching
+  queries, restores the matching compiled shelf snapshot into the i-cag gateway
+  container (LORE_GATEWAY_CONTAINER), queries the librarian persona
+  (LORE_PERSONA_FILE), and erases slot 0 / deletes the temporary snapshot after
+  each turn. When LORE_FAILURES_FILE is set, wait-switch
+  queries that could not be escalated (direct/out-of-knowledge) are appended (fail-soft) via
+  plugins/knowledge-shelf/failures.py without ever auto-editing rules.
 - Serializes all turns with a threading.Lock and an fcntl.flock file lock
   (LORE_SLOT_LOCK_FILE) to prevent KV-slot contention with other bots.
 - Connects to Discord directly when discord.py is installed locally, or spawns
@@ -551,6 +555,8 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
     deep_slot_raw = source.get("LORE_DEEP_LLAMA_SLOT", "").strip() or source.get("REACT_LLAMA_SLOT", "").strip()
     deep_trace_raw = source.get("LORE_DEEP_TRACE_FILE", "").strip()
     deep_trace_file = pathlib.Path(deep_trace_raw).expanduser() if deep_trace_raw else None
+    failures_raw = source.get("LORE_FAILURES_FILE", "").strip()
+    failures_file = pathlib.Path(failures_raw).expanduser() if failures_raw else None
 
     llama_url = source.get("LORE_LLAMA_URL", "").strip().rstrip("/")
     snapshot_dir_raw = source.get("LORE_SNAPSHOT_DIR", "").strip()
@@ -625,6 +631,7 @@ def load_config(env: dict[str, str] | os._Environ[str] | None = None) -> dict[st
         ),
         "deep_map_auto_thread": parse_bool_env(source.get("LORE_DEEP_MAP_AUTO_THREAD"), default=True),
         "deep_trace_file": deep_trace_file,
+        "failures_file": failures_file,
     }
 
 
@@ -682,6 +689,94 @@ def _load_delegate_module(delegate_script: pathlib.Path) -> Any:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _load_wait_switch_module() -> Any | None:
+    """Load sibling ``plugins/knowledge-shelf/wait_switch.py`` fail-soft."""
+    mod_path = ROOT.parent / "knowledge-shelf" / "wait_switch.py"
+    try:
+        if not mod_path.exists():
+            logger.warning("wait_switch module not found at %s; continuing without wait switch", mod_path)
+            return None
+        spec = importlib.util.spec_from_file_location("lore_wait_switch", str(mod_path))
+        if spec is None or spec.loader is None:
+            logger.warning("Failed to build module spec for %s; continuing without wait switch", mod_path)
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["lore_wait_switch"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        logger.warning("Failed to load wait_switch module from %s; continuing without wait switch", mod_path, exc_info=True)
+        return None
+
+
+def _load_failures_module() -> Any | None:
+    """Load sibling ``plugins/knowledge-shelf/failures.py`` fail-soft."""
+    mod_path = ROOT.parent / "knowledge-shelf" / "failures.py"
+    try:
+        if not mod_path.exists():
+            logger.warning("failures module not found at %s; failures logging disabled", mod_path)
+            return None
+        spec = importlib.util.spec_from_file_location("lore_failures", str(mod_path))
+        if spec is None or spec.loader is None:
+            logger.warning("Failed to build module spec for %s; failures logging disabled", mod_path)
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["lore_failures"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        logger.warning("Failed to load failures module from %s; failures logging disabled", mod_path, exc_info=True)
+        return None
+
+
+def decide_escalation(
+    route: str,
+    topic: str | None,
+    best_candidate: str | None,
+    items: Any,
+    wait_result: Any,
+) -> tuple[str, str | None, bool]:
+    """Escalate a non-delegated query to ``best_candidate`` when wait_switch fires.
+
+    Pure helper returning ``(new_route, new_topic, escalated)``.
+    """
+    if wait_result is None:
+        return route, topic, False
+    if isinstance(wait_result, dict):
+        should_wait = bool(wait_result.get("should_wait", False))
+    else:
+        should_wait = bool(getattr(wait_result, "should_wait", False))
+    if should_wait and route != "delegate" and best_candidate is not None and best_candidate in items:
+        return "delegate", best_candidate, True
+    return route, topic, False
+
+
+def _record_wait_failure(
+    failures_file: pathlib.Path | None,
+    failures_mod: Any | None,
+    *,
+    query: str,
+    got: str,
+    expected: str = "thinking/delegate",
+    cause: str = "trigger",
+) -> bool:
+    """Append a wait-switch trigger failure via ``failures.record_failure`` (fail-soft)."""
+    if failures_file is None or failures_mod is None:
+        return False
+    try:
+        failures_mod.record_failure(
+            failures_file,
+            query=query,
+            got=got,
+            expected=expected,
+            cause=cause,
+        )
+        return True
+    except Exception:
+        logger.warning("Failed to record wait-switch failure to %s", failures_file, exc_info=True)
+        return False
 
 
 def _pid_is_lore_host(pid: int) -> bool:
@@ -993,6 +1088,10 @@ class LoreEngine:
         self.deep_map_auto_thread: bool = bool(cfg.get("deep_map_auto_thread", True))
         deep_trace_raw = cfg.get("deep_trace_file")
         self.deep_trace_file: pathlib.Path | None = pathlib.Path(deep_trace_raw).expanduser() if deep_trace_raw else None
+        failures_raw = cfg.get("failures_file")
+        self.failures_file: pathlib.Path | None = pathlib.Path(failures_raw).expanduser() if failures_raw else None
+        self.wait_switch_mod = _load_wait_switch_module()
+        self.failures_mod = _load_failures_module() if self.failures_file is not None else None
         if self.shelf_dedicated_slot and self.shelf_slot == self.deep_llama_slot and self.deep_kb_roots and self.deep_mode == "react":
             logger.warning(
                 "LORE_SHELF_DEDICATED_SLOT=1 with LORE_SHELF_SLOT=%s conflicts with !deep ReACT slot=%s",
@@ -1626,6 +1725,31 @@ class LoreEngine:
         sres = scoring_out["results"][0]
         route = sres["route"]
         topic = sres["selected_topic"]
+        best_candidate = sres.get("best_candidate")
+        route_before = route
+        wait_result: Any = None
+        wait_info: dict[str, Any] | None = None
+        if self.wait_switch_mod is not None:
+            try:
+                wait_result = self.wait_switch_mod.evaluate_wait_switch(self.wait_switch_mod.WaitSwitchInput(query=content))
+                wait_info = {
+                    "should_wait": bool(wait_result.should_wait),
+                    "mode": str(wait_result.mode),
+                    "reasons": list(wait_result.reasons),
+                }
+            except Exception:
+                logger.warning("wait_switch evaluation failed; continuing with original route", exc_info=True)
+                wait_result = None
+                wait_info = None
+        route, topic, escalated = decide_escalation(route, topic, best_candidate, self.items_by_topic, wait_result)
+        should_wait = bool(wait_info["should_wait"]) if wait_info is not None else False
+        if escalated and wait_info is not None:
+            logger.info(
+                "Wait switch escalated: route=%s -> delegate topic=%s reasons=%s",
+                route_before,
+                topic,
+                wait_info["reasons"],
+            )
         logger.info(
             "Topic score: route=%s topic=%s hybrid=%.4f bm25=%.3f emb=%.4f best=%s score_ms=%.1f",
             route,
@@ -1633,7 +1757,7 @@ class LoreEngine:
             sres["best_hybrid_score"],
             sres["best_bm25_max"],
             sres["best_emb_max"],
-            sres["best_candidate"],
+            best_candidate,
             sres["score_ms"],
         )
 
@@ -1689,6 +1813,7 @@ class LoreEngine:
                 "citations": cids,
                 "slot_erased": lib.get("slot_erased"),
                 "temp_snap_deleted": lib.get("temp_snap_deleted"),
+                "wait_switch": wait_info,
                 "latency_s": round(time.perf_counter() - t0, 3),
             }
 
@@ -1702,12 +1827,23 @@ class LoreEngine:
                 "latency_s": round(time.perf_counter() - t0, 3),
             }
 
+        if should_wait and not escalated:
+            _record_wait_failure(
+                self.failures_file,
+                self.failures_mod,
+                query=content,
+                got=route_before,
+                expected="thinking/delegate",
+                cause="trigger",
+            )
+
         return {
             "mode": "out_of_knowledge",
             "topic": None,
             "reply": OUT_OF_KNOWLEDGE_REPLY,
             "citations": [],
             "slot_erased": None,
+            "wait_switch": wait_info,
             "latency_s": round(time.perf_counter() - t0, 3),
         }
 

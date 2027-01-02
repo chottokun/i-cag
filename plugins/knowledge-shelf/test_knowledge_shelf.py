@@ -1012,5 +1012,55 @@ class TestShelfStagingCacheAndGc(unittest.TestCase):
             self.assertEqual(src_hl.stat().st_mtime_ns, src_hl_ns)
 
 
+class TestScoreUtteranceWaitSwitch(unittest.TestCase):
+    """Verify score_utterance attaches wait_switch metadata without changing route."""
+
+    def _build_fixture(self):
+        concepts = {
+            "prefix-cache": {
+                "id": "prefix-cache",
+                "title": "Prefix Caching",
+                "aliases": ["Prefillキャッシュ"],
+                "tags": ["serving"],
+                "description": "KV cache reuse across shared prompt prefixes.",
+            }
+        }
+        kb_indices = {
+            "kb-ai": {
+                "bm25_index": search.build_bm25_index(concepts),
+            }
+        }
+        strands = [
+            {
+                "kb": "kb-ai",
+                "topic": "inference-serving",
+                "concept_ids": ["prefix-cache"],
+            }
+        ]
+        return kb_indices, strands
+
+    def test_calc_query_triggers_wait_switch_route_unchanged(self) -> None:
+        kb_indices, strands = self._build_fixture()
+        dec = search.score_utterance("2 + 3 の合計は？", kb_indices, strands, default_kb="kb-ai")
+        self.assertEqual(dec["route"], "direct")
+        self.assertTrue(dec["bypass_reflex"])
+        self.assertEqual(
+            dec["wait_switch"]["should_wait"],
+            True,
+        )
+        self.assertEqual(dec["wait_switch"]["mode"], "thinking")
+        self.assertIn("deterministic_calc_or_negation", dec["wait_switch"]["reasons"])
+
+    def test_plain_query_does_not_trigger_wait_switch_route_unchanged(self) -> None:
+        kb_indices, strands = self._build_fixture()
+        dec = search.score_utterance("Prefix Caching とは", kb_indices, strands, default_kb="kb-ai")
+        self.assertEqual(dec["route"], "direct")
+        self.assertFalse(dec["bypass_reflex"])
+        self.assertEqual(
+            dec["wait_switch"],
+            {"should_wait": False, "mode": "reflex", "reasons": []},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

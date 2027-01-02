@@ -28,6 +28,21 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+try:
+    from .wait_switch import WaitSwitchInput, evaluate_wait_switch
+except ImportError:
+    try:
+        from wait_switch import WaitSwitchInput, evaluate_wait_switch  # type: ignore[no-redef]
+    except ImportError:
+        _ws_path = Path(__file__).resolve().parent / "wait_switch.py"
+        _ws_spec = importlib.util.spec_from_file_location("_ks_wait_switch_fallback", str(_ws_path))
+        if _ws_spec is None or _ws_spec.loader is None:
+            raise
+        _ws_mod = importlib.util.module_from_spec(_ws_spec)
+        _ws_spec.loader.exec_module(_ws_mod)
+        WaitSwitchInput = _ws_mod.WaitSwitchInput  # type: ignore[misc]
+        evaluate_wait_switch = _ws_mod.evaluate_wait_switch  # type: ignore[misc]
+
 DEFAULT_BM25_K1 = 1.5
 DEFAULT_BM25_B = 0.75
 DEFAULT_RRF_K = 60
@@ -664,6 +679,13 @@ def score_utterance(
         bm25_min=bm25_min,
         emb_override=emb_override,
     )
+    wait_result = evaluate_wait_switch(WaitSwitchInput(query=utterance))
+    decision["wait_switch"] = {
+        "should_wait": wait_result.should_wait,
+        "mode": wait_result.mode,
+        "reasons": list(wait_result.reasons),
+    }
+    decision["bypass_reflex"] = wait_result.should_wait
     decision["utterance"] = utterance
     decision["q_tokens"] = q_tokens_all
     decision["score_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
