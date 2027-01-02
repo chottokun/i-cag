@@ -1913,6 +1913,45 @@ Node A claim
         for chunk in gm.thread_chunks:
             self.assertLessEqual(len(chunk), graph_map.THREAD_CHUNK_MAX_CHARS)
 
+    def test_11_reaudit_and_domain_conflict_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_concept(
+                root,
+                "flagged",
+                """---
+title: Flagged Concept
+description: Needs reaudit and has conflict
+x-okfkb-needs-reaudit:
+  - parent: concepts/base.md
+    reason: correction:spec
+    at: "2027-01-01"
+flag_domain_conflict: true
+---
+## 主張
+Flagged claim
+""",
+            )
+            self._write_concept(
+                root,
+                "clean",
+                """---
+title: Clean Concept
+description: Clean
+---
+## 主張
+Clean claim
+""",
+            )
+            tk = tools.OkfKbToolkit(root)
+            idx = tk.get_evidence_index()
+            flagged = idx.get_provenance("flagged")
+            clean = idx.get_provenance("clean")
+            self.assertTrue(flagged.needs_reaudit)
+            self.assertTrue(flagged.flag_domain_conflict)
+            self.assertFalse(clean.needs_reaudit)
+            self.assertFalse(clean.flag_domain_conflict)
+
 
 if __name__ == "__main__":
     unittest.main()
