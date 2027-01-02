@@ -62,6 +62,8 @@ All IDs, paths, and endpoints are configured via environment variables. Placehol
 | `ICAG_API_URL` | No | `http://localhost:8090/v1/chat/completions` | i-cag gateway chat completions URL. |
 | `ICAG_MODEL` | No | `gemma-4-e4b-cag-bot` | Model name sent to the gateway. |
 | `SARA_MENTION_ONLY` | No | `1` | Require mentioning Sara before replying (`1` or `0`). |
+| `SARA_THREAD_SUPPORT` | No | `0` | Opt in to threads under allowed channels: join new threads, keep per-thread history, and reply there only when mentioned or replied to (`1` or `0`). |
+| `SARA_REPLY_TRIGGER` | No | `0` | Treat a reply to one of Sara's messages as a mention-equivalent trigger in allowed channels (`1` or `0`). |
 | `SARA_LORE_BOT_ID` | No | unset | Optional Lore bot user ID; Sara records its posts into history and stays silent on Lore-only mentions. |
 | `SARA_ALLOWED_BOT_IDS` | No | `""` | Optional comma-separated peer bot IDs allowed to trigger Sara. |
 | `SARA_EXPECTED_CLIENT_ID` | No | unset | Optional client ID check logged at startup. |

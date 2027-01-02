@@ -120,6 +120,176 @@ class TestSaraHelpers(unittest.TestCase):
             "reply",
         )
 
+    def test_decide_sara_action_thread_support(self) -> None:
+        common = dict(allowed_channel_ids=(10, 20), bot_id=100, lore_bot_id=200, allowed_bot_ids=(300,))
+        thread = dict(is_thread=True, parent_channel_id=10, thread_support=True)
+        # Mention inside a thread under an allowed parent -> reply
+        self.assertEqual(
+            sara_bot.decide_sara_action(
+                channel_id=555, author_id=1, author_is_bot=False, mention_ids={100}, content="<@100> hi", **common, **thread
+            ),
+            "reply",
+        )
+        # No mention/reply inside a thread -> ignore, even when not mention-only
+        self.assertEqual(
+            sara_bot.decide_sara_action(
+                channel_id=555, author_id=1, author_is_bot=False, mention_ids=set(), content="hi", mention_only=False, **common, **thread
+            ),
+            "ignore",
+        )
+        # Reply to Sara inside a thread -> reply without a mention
+        self.assertEqual(
+            sara_bot.decide_sara_action(
+                channel_id=555,
+                author_id=1,
+                author_is_bot=False,
+                mention_ids=set(),
+                content="thanks",
+                replied_to_sara=True,
+                **common,
+                **thread,
+            ),
+            "reply",
+        )
+        # Thread under a disallowed parent -> ignore even when mentioned
+        self.assertEqual(
+            sara_bot.decide_sara_action(
+                channel_id=555,
+                author_id=1,
+                author_is_bot=False,
+                mention_ids={100},
+                content="<@100> hi",
+                **common,
+                is_thread=True,
+                parent_channel_id=99,
+                thread_support=True,
+            ),
+            "ignore",
+        )
+        # Thread support off -> thread under an allowed parent is still ignored
+        self.assertEqual(
+            sara_bot.decide_sara_action(
+                channel_id=555,
+                author_id=1,
+                author_is_bot=False,
+                mention_ids={100},
+                content="<@100> hi",
+                **common,
+                is_thread=True,
+                parent_channel_id=10,
+                thread_support=False,
+            ),
+            "ignore",
+        )
+        # Lore posting inside an allowed thread is recorded, not answered
+        self.assertEqual(
+            sara_bot.decide_sara_action(
+                channel_id=555, author_id=200, author_is_bot=True, mention_ids=set(), content="fact", **common, **thread
+            ),
+            "record_lore",
+        )
+
+    def test_decide_sara_action_reply_trigger(self) -> None:
+        common = dict(allowed_channel_ids=(10, 20), bot_id=100, lore_bot_id=200, allowed_bot_ids=(300,), mention_only=True)
+        # Reply to Sara satisfies mention-only routing
+        self.assertEqual(
+            sara_bot.decide_sara_action(
+                channel_id=10, author_id=1, author_is_bot=False, mention_ids=set(), content="thanks", replied_to_sara=True, **common
+            ),
+            "reply",
+        )
+        # Mentioning Lore while replying to Sara still replies (Sara is addressed)
+        self.assertEqual(
+            sara_bot.decide_sara_action(
+                channel_id=10,
+                author_id=1,
+                author_is_bot=False,
+                mention_ids={200},
+                content="<@200> see above",
+                replied_to_sara=True,
+                **common,
+            ),
+            "reply",
+        )
+        # Reply flag alone does not open a disallowed channel or unknown bots
+        self.assertEqual(
+            sara_bot.decide_sara_action(
+                channel_id=99, author_id=1, author_is_bot=False, mention_ids=set(), content="thanks", replied_to_sara=True, **common
+            ),
+            "ignore",
+        )
+        self.assertEqual(
+            sara_bot.decide_sara_action(
+                channel_id=10, author_id=999, author_is_bot=True, mention_ids=set(), content="thanks", replied_to_sara=True, **common
+            ),
+            "ignore",
+        )
+
+    def test_load_config_thread_and_reply_defaults(self) -> None:
+        cfg = sara_bot.load_config({})
+        self.assertFalse(cfg["thread_support"])
+        self.assertFalse(cfg["reply_trigger"])
+        cfg_on = sara_bot.load_config({"SARA_THREAD_SUPPORT": "1", "SARA_REPLY_TRIGGER": "true"})
+        self.assertTrue(cfg_on["thread_support"])
+        self.assertTrue(cfg_on["reply_trigger"])
+
+    def test_send_reply_chunks_reply_first_then_send_with_fallback(self) -> None:
+        sent: list[str] = []
+        replies: list[tuple[str, bool]] = []
+
+        class FakeChannel:
+            async def send(self, text: str) -> None:
+                sent.append(text)
+
+        class FakeMessage:
+            channel = FakeChannel()
+
+            async def reply(self, text: str, mention_author: bool = True) -> None:
+                replies.append((text, mention_author))
+
+        long_text = "x" * 2000
+        asyncio.run(sara_bot.send_reply_chunks(FakeMessage(), long_text, use_reply=True))
+        self.assertEqual(replies, [("x" * 1900, False)])
+        self.assertEqual(sent, ["x" * 100])
+
+        sent.clear()
+        asyncio.run(sara_bot.send_reply_chunks(FakeMessage(), "hello", use_reply=False))
+        self.assertEqual(sent, ["hello"])
+        self.assertEqual(len(replies), 1)
+
+        class FailingReplyMessage(FakeMessage):
+            async def reply(self, text: str, mention_author: bool = True) -> None:
+                raise RuntimeError("reply unavailable")
+
+        sent.clear()
+        asyncio.run(sara_bot.send_reply_chunks(FailingReplyMessage(), "fallback", use_reply=True))
+        self.assertEqual(sent, ["fallback"])
+
+    def test_resolve_referenced_message_cached_and_missing(self) -> None:
+        class Author:
+            id = 100
+
+        class Referenced:
+            author = Author()
+
+        class Reference:
+            resolved = Referenced()
+            message_id = 42
+            channel_id = 10
+
+        class Message:
+            reference = Reference()
+            channel = object()
+
+        resolved = asyncio.run(sara_bot.resolve_referenced_message(Message()))
+        self.assertEqual(resolved.author.id, 100)
+
+        class NoReference:
+            reference = None
+            channel = object()
+
+        self.assertIsNone(asyncio.run(sara_bot.resolve_referenced_message(NoReference())))
+
     def test_load_config_uses_env_and_defaults(self) -> None:
         cfg = sara_bot.load_config(
             {
