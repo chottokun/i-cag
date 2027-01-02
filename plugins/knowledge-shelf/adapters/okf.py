@@ -184,6 +184,129 @@ def load_synonyms(kb_root: Path) -> dict[str, list[str]]:
     return dict(alias_map)
 
 
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, list):
+        return bool(val)
+    if isinstance(val, str):
+        norm = val.strip().casefold()
+        if norm in ("", "false", "0", "no", "null", "~", "[]"):
+            return False
+        return True
+    return bool(val)
+
+
+def _extract_block_list_items(lines: list[str], key: str) -> list[str]:
+    """Extract string items from an indented ``key:`` block list or inline list."""
+    found = False
+    base_indent = -1
+    items: list[str] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if not found:
+            if stripped.startswith(f"{key}:"):
+                rest = stripped.split(":", 1)[1].strip()
+                if rest.startswith("[") and rest.endswith("]"):
+                    return parse_inline_list(rest)
+                found = True
+                base_indent = indent
+            continue
+        if indent <= base_indent:
+            break
+        if stripped.startswith("- "):
+            item = strip_quotes(stripped[2:].strip())
+            if item:
+                items.append(item)
+    return items
+
+
+def _parse_x_okfkb_domain(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, list) or not raw:
+        return None
+    category = ""
+    is_negated = False
+    for line in raw:
+        stripped = line.strip()
+        if not stripped or ":" not in stripped or stripped.startswith("- "):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent > 4:
+            continue
+        k, v = stripped.split(":", 1)
+        k = k.strip()
+        v = strip_quotes(v.strip())
+        if k == "category":
+            category = v
+        elif k == "is_negated":
+            is_negated = v.casefold() == "true"
+    chem = _extract_block_list_items(raw, "chemical_symbols")
+    excl = _extract_block_list_items(raw, "excluded_elements")
+    return {
+        "category": category,
+        "chemical_symbols": chem,
+        "excluded_elements": excl,
+        "is_negated": is_negated,
+    }
+
+
+def _extract_verified_flag_and_at(fm: dict[str, Any]) -> tuple[bool, str | None]:
+    raw_ver = fm.get("verified")
+    if isinstance(raw_ver, list) and raw_ver:
+        dates: list[str] = []
+        for entry in raw_ver:
+            s = str(entry).strip()
+            if s.startswith("at:") or s.startswith("- at:"):
+                val = strip_quotes(s.split(":", 1)[1].strip())
+                if val and val.casefold() not in ("null", "~"):
+                    dates.append(val)
+            elif s.startswith("at ") or ":" not in s:
+                val = strip_quotes(s.lstrip("- ").strip())
+                if val and val.casefold() not in ("null", "~"):
+                    dates.append(val)
+        return True, (sorted(dates)[-1] if dates else None)
+    if isinstance(raw_ver, str):
+        val = raw_ver.strip()
+        if val and val.casefold() not in ("false", "0", "null", "~", "[]"):
+            return True, val
+    return False, None
+
+
+def _extract_recorded_at(fm: dict[str, Any], verified_at: str | None) -> str | None:
+    if verified_at:
+        return verified_at
+    ts = str(fm.get("timestamp") or "").strip()
+    if ts and ts.casefold() not in ("null", "~"):
+        return ts
+    x_ver = str(fm.get("x-okfkb-verified-at") or "").strip()
+    if x_ver and x_ver.casefold() not in ("null", "~"):
+        return x_ver
+    raw_gen = fm.get("generated")
+    if isinstance(raw_gen, list):
+        for entry in raw_gen:
+            s = str(entry).strip()
+            if s.startswith("at:"):
+                val = strip_quotes(s.split(":", 1)[1].strip())
+                if val and val.casefold() not in ("null", "~"):
+                    return val
+    elif isinstance(raw_gen, str) and raw_gen.strip().casefold() not in ("", "null", "~"):
+        return raw_gen.strip()
+    return None
+
+
+def _compute_epistemic_tier(basis: str, verified: bool, tags: list[str]) -> int:
+    b = basis.strip().casefold()
+    if verified or b in ("external", "ops-record"):
+        return 0
+    tag_set = {str(t).strip().casefold() for t in tags}
+    if b in ("derived", "dreaming", "candidate") or (tag_set & {"derived", "dreaming", "seed", "draft"}):
+        return 2
+    return 1
+
+
 def load_kb(
     kb_root: Path | str,
     *,
@@ -223,6 +346,18 @@ def load_kb(
         description = str(fm.get("description") or "")
         tags = fm.get("tags") if isinstance(fm.get("tags"), list) else []
         aliases = sorted(set(synonyms.get(cid, [])))
+        basis = str(fm.get("basis") or "").strip()
+        raw_event_at = str(fm.get("event_at") or "").strip()
+        event_at = raw_event_at if raw_event_at and raw_event_at.casefold() not in ("null", "~") else None
+        verified, verified_at = _extract_verified_flag_and_at(fm)
+        recorded_at = _extract_recorded_at(fm, verified_at)
+        needs_reaudit = _is_truthy_flag(fm.get("x-okfkb-needs-reaudit")) or _is_truthy_flag(fm.get("needs_reaudit"))
+        x_okfkb_domain = _parse_x_okfkb_domain(fm.get("x-okfkb-domain"))
+        domain_overlap = bool(x_okfkb_domain and (set(x_okfkb_domain["chemical_symbols"]) & set(x_okfkb_domain["excluded_elements"])))
+        flag_domain_conflict = (
+            _is_truthy_flag(fm.get("flag_domain_conflict")) or _is_truthy_flag(fm.get("x-okfkb-domain-conflict")) or domain_overlap
+        )
+        epistemic_tier = _compute_epistemic_tier(basis, verified, tags)
 
         claim_text = ""
         for sec_name in CLAIM_SECTION_CANDIDATES:
@@ -240,6 +375,14 @@ def load_kb(
             "tags": tags,
             "aliases": aliases,
             "has_fm": bool(fm),
+            "basis": basis,
+            "event_at": event_at,
+            "recorded_at": recorded_at,
+            "verified": verified,
+            "needs_reaudit": needs_reaudit,
+            "flag_domain_conflict": flag_domain_conflict,
+            "x_okfkb_domain": x_okfkb_domain,
+            "epistemic_tier": epistemic_tier,
         }
 
         rel_sec = sections.get("関連概念", "")

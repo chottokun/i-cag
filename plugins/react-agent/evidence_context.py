@@ -96,6 +96,8 @@ class ConceptProvenance:
     recorded_at: TemporalValue | None = None
     event_at: TemporalValue | None = None
     sources: tuple[SourceRecord, ...] = ()
+    needs_reaudit: bool = False
+    flag_domain_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -695,6 +697,20 @@ def parse_evidence_frontmatter(text: str) -> dict[str, Any]:
                         }
                     )
             result["relations"] = rel_entries
+        elif key in ("x-okfkb-needs-reaudit", "needs_reaudit"):
+            norm = _unquote(inline_val).strip().casefold()
+            if children:
+                result["needs_reaudit"] = bool(result.get("needs_reaudit")) or bool(_parse_indented_list(children))
+            elif norm not in ("", "false", "0", "no", "null", "~", "[]"):
+                result["needs_reaudit"] = True
+            else:
+                result.setdefault("needs_reaudit", False)
+        elif key in ("flag_domain_conflict", "x-okfkb-domain-conflict"):
+            norm = _unquote(inline_val).strip().casefold()
+            if norm not in ("", "false", "0", "no", "null", "~"):
+                result["flag_domain_conflict"] = True
+            else:
+                result.setdefault("flag_domain_conflict", False)
 
     return result
 
@@ -1049,6 +1065,8 @@ def _build_provenance(concept_id: str, concept: dict[str, Any], fm: dict[str, An
         recorded_at=recorded_at,
         event_at=event_at,
         sources=tuple(sources_list),
+        needs_reaudit=bool(fm.get("needs_reaudit") or concept.get("needs_reaudit")),
+        flag_domain_conflict=bool(fm.get("flag_domain_conflict") or concept.get("flag_domain_conflict")),
     )
 
 
