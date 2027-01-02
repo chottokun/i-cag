@@ -1030,8 +1030,8 @@ class TestWaitSwitchAndFailuresWiring(unittest.TestCase):
     def test_load_config_parses_failures_file(self) -> None:
         cfg_empty = lore_bot.load_config({})
         self.assertIsNone(cfg_empty["failures_file"])
-        cfg_set = lore_bot.load_config({"LORE_FAILURES_FILE": "/tmp/test-failures.jsonl"})
-        self.assertEqual(cfg_set["failures_file"], pathlib.Path("/tmp/test-failures.jsonl"))
+        cfg_set = lore_bot.load_config({"LORE_FAILURES_FILE": "failures-test.jsonl"})
+        self.assertEqual(cfg_set["failures_file"], pathlib.Path("failures-test.jsonl"))
 
     def test_record_wait_failure_and_fail_soft(self) -> None:
         import json
