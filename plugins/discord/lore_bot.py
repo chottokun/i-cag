@@ -1350,6 +1350,14 @@ class LoreEngine:
         self.embed_python: pathlib.Path | None = pathlib.Path(cfg["embed_python"]) if cfg.get("embed_python") else None
         if self.kb_specs and (self.extract_py is None or self.embed_python is None):
             raise ValueError("LORE_KB_SPECS_FILE requires LORE_EXTRACT_PY and LORE_EMBED_PYTHON")
+        if self.kb_specs:
+            for item in self.all_items:
+                if not item.get("kb"):
+                    item["kb"] = self.kb_specs[0]["kb"]
+            self.kb_counts = {}
+            for item in self.all_items:
+                kb_key = str(item.get("kb") or "-")
+                self.kb_counts[kb_key] = self.kb_counts.get(kb_key, 0) + 1
         self.qa_log_file: pathlib.Path | None = pathlib.Path(cfg["qa_log_file"]) if cfg.get("qa_log_file") else None
         self.slot_lock_file: pathlib.Path = cfg["slot_lock_file"]
         self.gateway_container: str = cfg["gateway_container"]
